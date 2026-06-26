@@ -1,0 +1,595 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import numpy as np
+
+from .vispy_support import (
+    BOX_Z,
+    COV_Z,
+    CURRENT_Z,
+    EGO_Z,
+    GT_Z,
+    LIDAR_COV_Z,
+    LIDAR_EGO_Z,
+    LIDAR_GT_Z,
+    LIDAR_MAP_Z,
+    LIDAR_MARKER_Z,
+    LIDAR_PAST_Z,
+    LIDAR_PRED_Z,
+    MAP_LAYER_STYLES,
+    MAP_Z,
+    PAST_Z,
+    PRED_Z,
+    _box_edge_segments,
+    _dashed_segments,
+    _ellipse_segments,
+    _last_xy,
+    _point3,
+    _preload_image,
+    _preprocess_lidar,
+    _segment_points,
+    _segments_from_polyline,
+    _short,
+    _xy3,
+    agent_class_color,
+    is_image_mode,
+    is_lidar_mode,
+)
+
+
+class FrameDataBuilder:
+    def __init__(self, mode_getter, image_size_getter):
+        self._mode_getter = mode_getter
+        self._image_size_getter = image_size_getter
+        self.mode = ""
+        self.world_origin = np.zeros(3, dtype=np.float32)
+        self.active_image_size = None
+        self.last_ego_origin = None
+        self._map_cache_key = None
+        self._map_cache_value = None
+
+    def reset_origin(self):
+        self.world_origin = np.zeros(3, dtype=np.float32)
+        self.active_image_size = None
+        self.last_ego_origin = None
+        self._map_cache_key = None
+        self._map_cache_value = None
+
+    def clone(self):
+        other = FrameDataBuilder(self._mode_getter, self._image_size_getter)
+        other.mode = self.mode
+        other.world_origin = self.world_origin.copy()
+        other.active_image_size = self.active_image_size
+        other.last_ego_origin = None if self.last_ego_origin is None else self.last_ego_origin.copy()
+        other._map_cache_key = self._map_cache_key
+        other._map_cache_value = self._map_cache_value
+        return other
+
+    def build(self, result, lidar_range, point_size):
+        self.mode = self._mode_from_result(result)
+        image_info = _preload_image(result.get("image_path"))
+        self.active_image_size = (
+            (float(image_info["w"]), float(image_info["h"]))
+            if image_info is not None else None
+        )
+        self.world_origin = self._choose_origin(result)
+
+        ego_pts = np.empty((0, 3), dtype=np.float32)
+        ego_box_pts = np.empty((0, 3), dtype=np.float32)
+        camera_follow_center = None
+        hover_targets = []
+        show_boxes = self._uses_boxes()
+
+        ego_state = result.get("ego_state") or {}
+        if ego_state:
+            ego_raw = ego_state.get("center") or ego_state.get("position")
+            ego_center = self._local_point(ego_raw, z=self._ego_z())
+            if ego_center is not None:
+                camera_follow_center = ego_center
+                ego_pts = np.asarray([ego_center], dtype=np.float32)
+                if show_boxes:
+                    ego_box_pts = _segment_points(self._ego_box_segments(ego_state, ego_center))
+                hover_targets.append({
+                    "point": ego_center,
+                    "text": self._fmt_xy_label(_xy3(ego_raw), "ego"),
+                })
+
+        current_pts = []
+        current_colors = []
+        past_parts = []
+        past_color_parts = []
+        gt_parts = []
+        gt_color_parts = []
+        pred_parts = []
+        pred_color_parts = []
+        cov_segs = []
+        box_parts = []
+        box_color_parts = []
+        for item in result.get("items") or []:
+            agent_class = item.get("agent_class")
+            marker_color = agent_class_color(agent_class, alpha=1.0)
+            past_color = agent_class_color(agent_class, alpha=0.72)
+            trajectory_color = agent_class_color(agent_class, alpha=0.96)
+            box_color = agent_class_color(agent_class, alpha=0.96)
+            current_raw = item.get("current")
+            current_z = self._item_lidar_z(item, self._marker_z())
+            past_z = self._item_lidar_z(item, self._past_z())
+            gt_z = self._item_lidar_z(item, self._gt_z())
+            pred_z = self._item_lidar_z(item, self._pred_z())
+
+            current = self._local_point(current_raw, z=current_z)
+            if current is not None:
+                if camera_follow_center is None:
+                    camera_follow_center = current
+                current_pts.append(current)
+                current_colors.append(marker_color)
+                hover_targets.append({
+                    "point": current,
+                    "text": self._fmt_xy_label(_xy3(current_raw), agent_class),
+                })
+            if show_boxes:
+                box_pts = _segment_points(self._box_segments(item, current))
+                if len(box_pts):
+                    box_parts.append(box_pts)
+                    box_color_parts.append(self._colors_like(box_pts, box_color))
+
+            past = self._local_polyline(item.get("past"))
+            gt = self._with_current(current, self._local_polyline(item.get("ground_truth")))
+            pred = self._with_current(current, self._local_polyline(item.get("prediction")))
+            seg = _dashed_segments(past, past_z)
+            if len(seg):
+                past_parts.append(seg)
+                past_color_parts.append(self._colors_like(seg, past_color))
+            seg = _segments_from_polyline(gt, gt_z)
+            if len(seg):
+                gt_parts.append(seg)
+                gt_color_parts.append(self._colors_like(seg, trajectory_color))
+            seg = _segments_from_polyline(pred, pred_z)
+            if len(seg):
+                pred_parts.append(seg)
+                pred_color_parts.append(self._colors_like(seg, trajectory_color))
+
+            if gt.shape[0] > 0:
+                gt_label = _last_xy(item.get("ground_truth"))
+                if gt_label is None:
+                    gt_label = gt[-1] + self.world_origin[:2]
+                hover_targets.append({
+                    "point": _point3(gt[-1], gt_z),
+                    "text": self._fmt_xy_label(gt_label, agent_class),
+                })
+            if pred.shape[0] > 0:
+                pred_label = _last_xy(item.get("prediction"))
+                if pred_label is None:
+                    pred_label = pred[-1] + self.world_origin[:2]
+                hover_targets.append({
+                    "point": _point3(pred[-1], pred_z),
+                    "text": self._fmt_xy_label(pred_label, agent_class),
+                })
+
+            covariances = item.get("covariance")
+            if covariances is not None and pred.shape[0] > 0 and item.get("target_agent", True):
+                cov_segs.extend(self._covariance_segments(pred, covariances))
+
+        map_static_key, map_layers, map_pts = self._build_map_geometry(result)
+
+        _vstack = lambda parts: np.vstack(parts) if parts else np.empty((0, 3), dtype=np.float32)
+        _vstack_colors = (
+            lambda parts: np.vstack(parts) if parts else np.empty((0, 4), dtype=np.float32)
+        )
+
+        return {
+            "mode": self.mode,
+            "world_origin": self.world_origin,
+            "camera_follow_center": self._camera_follow_center(camera_follow_center),
+            "point_size": float(point_size),
+            "lidar_pts": _preprocess_lidar(result.get("point_cloud"), self.world_origin, lidar_range),
+            "image_info": image_info,
+            "ego_pts": ego_pts,
+            "ego_box_pts": ego_box_pts,
+            "current_pts": (
+                np.asarray(current_pts, dtype=np.float32)
+                if current_pts else np.empty((0, 3), dtype=np.float32)
+            ),
+            "current_colors": (
+                np.asarray(current_colors, dtype=np.float32)
+                if current_colors else np.empty((0, 4), dtype=np.float32)
+            ),
+            "map_static_key": map_static_key,
+            "map_layer_pts": map_layers,
+            "map_pts": map_pts,
+            "past_pts": _vstack(past_parts),
+            "past_colors": _vstack_colors(past_color_parts),
+            "gt_pts": _vstack(gt_parts),
+            "gt_colors": _vstack_colors(gt_color_parts),
+            "pred_pts": _vstack(pred_parts),
+            "pred_colors": _vstack_colors(pred_color_parts),
+            "cov_pts": _segment_points(cov_segs),
+            "box_pts": _vstack(box_parts),
+            "box_colors": _vstack_colors(box_color_parts),
+            "hover_targets": hover_targets,
+        }
+
+    def _mode_from_result(self, result):
+        stats = result.get("stats") or {}
+        return (stats.get("viz_mode") or self._mode_getter() or "").lower()
+
+    @staticmethod
+    def _camera_follow_center(point):
+        if point is None:
+            return np.zeros(3, dtype=np.float32)
+        point = np.asarray(point, dtype=np.float32).reshape(-1)
+        if point.size < 2:
+            return np.zeros(3, dtype=np.float32)
+        return np.asarray([point[0], point[1], 0.0], dtype=np.float32)
+
+    @staticmethod
+    def _colors_like(points, color):
+        points = np.asarray(points)
+        if points.ndim == 0 or points.shape[0] == 0:
+            return np.empty((0, 4), dtype=np.float32)
+        color = np.asarray(color, dtype=np.float32).reshape(1, 4)
+        return np.repeat(color, points.shape[0], axis=0)
+
+    def _build_map_geometry(self, result):
+        cache_key = self._map_geometry_cache_key(result)
+        if cache_key == self._map_cache_key and self._map_cache_value is not None:
+            return cache_key, self._map_cache_value[0], self._map_cache_value[1]
+
+        map_layers = self._build_map_layers(result)
+        map_parts = []
+        if not any(points.shape[0] > 0 for points in map_layers.values()):
+            for poly in result.get("map_polylines") or []:
+                seg = _segments_from_polyline(self._local_polyline(poly), self._map_z())
+                if len(seg):
+                    map_parts.append(seg)
+        map_pts = np.vstack(map_parts) if map_parts else np.empty((0, 3), dtype=np.float32)
+
+        self._map_cache_key = cache_key
+        self._map_cache_value = (map_layers, map_pts)
+        return cache_key, map_layers, map_pts
+
+    def _map_geometry_cache_key(self, result):
+        raw_layers = result.get("map_layers") or {}
+        polylines = result.get("map_polylines") or []
+        if not raw_layers and not polylines:
+            return None
+
+        stats = result.get("stats") or {}
+        source = ((result.get("map_data") or {}).get("source") or {})
+        scene_id = (
+            stats.get("scenario_id")
+            or stats.get("sample_id")
+            or source.get("scenario_id")
+            or source.get("log_id")
+            or source.get("city_name")
+        )
+        origin = tuple(np.round(np.asarray(self.world_origin[:3], dtype=float), 3).tolist())
+        return (self.mode, scene_id, origin, self._map_region_key(result), float(self._map_z()))
+
+    def _map_region_key(self, result):
+        map_data = result.get("map_data") or {}
+        center = _xy3(map_data.get("center"))
+        radius = map_data.get("radius")
+        if center is None:
+            return None
+        try:
+            radius = float(radius)
+        except (TypeError, ValueError):
+            radius = 0.0
+        step = max(radius * 0.5, 25.0)
+        if not np.isfinite(step) or step <= 0.0:
+            step = 25.0
+        tile = np.floor(center[:2] / step).astype(np.int64)
+        return (round(float(step), 3), int(tile[0]), int(tile[1]))
+
+    def _build_map_layers(self, result):
+        raw_layers = result.get("map_layers") or {}
+        layers = {}
+        for key in MAP_LAYER_STYLES:
+            parts = []
+            for polyline in raw_layers.get(key) or []:
+                seg = _segments_from_polyline(self._local_polyline(polyline), self._map_z())
+                if len(seg):
+                    parts.append(seg)
+            layers[key] = np.vstack(parts) if parts else np.empty((0, 3), dtype=np.float32)
+        return layers
+
+    def _is_lidar_mode(self):
+        return is_lidar_mode(self.mode)
+
+    def _is_image_mode(self):
+        return is_image_mode(self.mode)
+
+    def _uses_boxes(self):
+        return self._is_lidar_mode()
+
+    def _map_z(self):
+        return LIDAR_MAP_Z if self._is_lidar_mode() else MAP_Z
+
+    def _past_z(self):
+        return LIDAR_PAST_Z if self._is_lidar_mode() else PAST_Z
+
+    def _gt_z(self):
+        return LIDAR_GT_Z if self._is_lidar_mode() else GT_Z
+
+    def _pred_z(self):
+        return LIDAR_PRED_Z if self._is_lidar_mode() else PRED_Z
+
+    def _cov_z(self):
+        return LIDAR_COV_Z if self._is_lidar_mode() else COV_Z
+
+    def _marker_z(self):
+        return LIDAR_MARKER_Z if self._is_lidar_mode() else CURRENT_Z
+
+    def _ego_z(self):
+        return LIDAR_EGO_Z if self._is_lidar_mode() else EGO_Z
+
+    def _box_z(self):
+        return 0.0 if self._is_lidar_mode() else BOX_Z
+
+    def _item_lidar_z(self, item, offset):
+        if not self._is_lidar_mode():
+            return offset
+
+        current_state = item.get("current_state") or {}
+        state = current_state.get("state") or {}
+        z = current_state.get("z", state.get("z"))
+        if z is None:
+            return offset
+
+        size = None
+        for candidate in (
+            current_state.get("size"),
+            current_state.get("extent"),
+            state.get("size"),
+            state.get("extent"),
+        ):
+            if candidate is not None:
+                size = candidate
+                break
+
+        try:
+            base_z = float(z)
+        except (TypeError, ValueError):
+            return offset
+
+        z_is_bottom = bool(current_state.get("z_is_bottom", state.get("z_is_bottom", True)))
+        if not z_is_bottom and size is not None:
+            try:
+                size = np.asarray(size, dtype=float).reshape(-1)
+                if size.size >= 3 and np.isfinite(size[2]):
+                    base_z -= max(float(size[2]), 0.0) * 0.5
+            except Exception:
+                pass
+
+        return base_z - float(self.world_origin[2]) + float(offset)
+
+    def _choose_origin(self, result):
+        if self._is_image_mode() and self._image_size_for_local() is not None:
+            return np.zeros(3, dtype=np.float32)
+        ego = result.get("ego_state") or {}
+        point = _xy3(ego.get("center") or ego.get("position"), z=ego.get("z", 0.0))
+        if point is not None:
+            if self.last_ego_origin is None:
+                self.last_ego_origin = point
+            return self.last_ego_origin
+        if self.last_ego_origin is not None:
+            return self.last_ego_origin
+        for item in result.get("items") or []:
+            point = _xy3(item.get("current"))
+            if point is not None:
+                return point
+        cloud = result.get("point_cloud")
+        if cloud is not None:
+            cloud = np.asarray(cloud, dtype=float)
+            if cloud.ndim == 2 and cloud.shape[0] > 0 and cloud.shape[1] >= 3:
+                return np.mean(cloud[:, :3], axis=0).astype(np.float32)
+        return np.zeros(3, dtype=np.float32)
+
+    def _local_point(self, point, z=0.0):
+        point = _xy3(point, z=z)
+        if point is None:
+            return None
+        if self._is_image_mode() and self._image_size_for_local() is not None:
+            w, h = self._image_size_for_local()
+            return np.asarray([point[0] - w / 2.0, h / 2.0 - point[1], float(z)], dtype=np.float32)
+        out = point.copy()
+        out -= self.world_origin
+        out[2] = float(z)
+        return out
+
+    def _local_polyline(self, points):
+        if points is None:
+            return np.empty((0, 2), dtype=float)
+        points = np.asarray(points, dtype=float)
+        if points.ndim != 2 or points.shape[0] == 0 or points.shape[1] < 2:
+            return np.empty((0, 2), dtype=float)
+        points = points[:, :2]
+        points = points[np.isfinite(points).all(axis=1)]
+        if self._is_image_mode() and self._image_size_for_local() is not None:
+            w, h = self._image_size_for_local()
+            out = points.copy()
+            out[:, 0] = out[:, 0] - w / 2.0
+            out[:, 1] = h / 2.0 - out[:, 1]
+            return out
+        return points - self.world_origin[:2]
+
+    def _image_size_for_local(self):
+        return self.active_image_size or self._image_size_getter()
+
+    def _with_current(self, current, points):
+        points = np.asarray(points, dtype=float)
+        if current is None:
+            return points
+        current_xy = np.asarray(current[:2], dtype=float)
+        if points.ndim != 2 or points.shape[0] == 0:
+            return current_xy.reshape(1, 2)
+        if np.linalg.norm(points[0] - current_xy) < 1e-6:
+            return points
+        return np.vstack([current_xy.reshape(1, 2), points])
+
+    def _covariance_segments(self, pred, covariances):
+        pred = np.asarray(pred, dtype=float)
+        covariances = np.asarray(covariances, dtype=float)
+        if pred.ndim != 2 or covariances.ndim < 3:
+            return []
+        segments = []
+        last_idx = min(len(pred), len(covariances)) - 1
+        for idx in range(last_idx + 1):
+            if idx != last_idx and idx % 3 != 0:
+                continue
+            segments.extend(_ellipse_segments(pred[idx, :2], covariances[idx], self._cov_z()))
+        return segments
+
+    def _ego_box_segments(self, ego_state, center):
+        if not ego_state:
+            return []
+        bbox = ego_state.get("bbox")
+        segments = self._segments_from_bbox(bbox)
+        if len(segments) > 0:
+            return segments
+
+        size = None
+        for candidate in (ego_state.get("size"), ego_state.get("extent")):
+            if candidate is not None:
+                size = candidate
+                break
+        heading = ego_state.get("heading", ego_state.get("yaw"))
+        z = ego_state.get("z", 0.0)
+        z_is_bottom = bool(ego_state.get("z_is_bottom", True))
+        return self._segments_from_center_size(center, size, heading, z, z_is_bottom=z_is_bottom)
+
+    def _box_segments(self, item, current):
+        current_state = item.get("current_state") or {}
+        bbox = item.get("bbox")
+        if bbox is None:
+            bbox = current_state.get("bbox")
+
+        segments = self._segments_from_bbox(bbox)
+        if len(segments) > 0:
+            return segments
+
+        state = current_state.get("state") or {}
+        size = None
+        for candidate in (
+            current_state.get("size"),
+            current_state.get("extent"),
+            state.get("size"),
+            state.get("extent"),
+        ):
+            if candidate is not None:
+                size = candidate
+                break
+        heading = current_state.get("heading", state.get("heading", state.get("yaw")))
+        z = current_state.get("z", state.get("z", 0.0))
+        z_is_bottom = bool(current_state.get("z_is_bottom", state.get("z_is_bottom", True)))
+        return self._segments_from_center_size(current, size, heading, z, z_is_bottom=z_is_bottom)
+
+    def _segments_from_bbox(self, bbox):
+        if bbox is None:
+            return []
+        if isinstance(bbox, dict):
+            corners = bbox.get("corners")
+            if corners is not None:
+                return self._segments_from_corners(corners)
+            center = bbox.get("center")
+            if center is None:
+                center = bbox.get("position")
+            size = bbox.get("size")
+            if size is None:
+                size = bbox.get("extent")
+            heading = bbox.get("heading", bbox.get("yaw"))
+            z = bbox.get("z", 0.0)
+            z_is_bottom = bool(bbox.get("z_is_bottom", False))
+            return self._segments_from_center_size(
+                self._local_point(center, z=0.0),
+                size,
+                heading,
+                z,
+                z_is_bottom=z_is_bottom,
+            )
+
+        try:
+            values = np.asarray(bbox, dtype=float)
+        except Exception:
+            return []
+        if values.ndim == 2 and values.shape[0] >= 4 and values.shape[1] >= 2:
+            return self._segments_from_corners(values)
+
+        values = values.reshape(-1)
+        if values.size == 4:
+            x1, y1, x2, y2 = values.tolist()
+            corners = np.asarray(
+                [[x1, y1], [x2, y1], [x2, y2], [x1, y2], [x1, y1]],
+                dtype=float,
+            )
+            return _segments_from_polyline(self._local_polyline(corners), self._box_z())
+        if values.size >= 7:
+            center = values[:3].copy()
+            center[:2] -= self.world_origin[:2]
+            center[2] -= self.world_origin[2]
+            return _box_edge_segments(center, values[3:6], float(values[6]), 0.0)
+        return []
+
+    def _segments_from_corners(self, corners):
+        try:
+            corners = np.asarray(corners, dtype=float)
+        except Exception:
+            return []
+        if corners.ndim != 2 or corners.shape[0] < 4 or corners.shape[1] < 2:
+            return []
+        if corners.shape[1] >= 3 and corners.shape[0] >= 8:
+            local = corners[:, :3].copy()
+            local -= self.world_origin[:3]
+            edges = [
+                (0, 1), (1, 2), (2, 3), (3, 0),
+                (4, 5), (5, 6), (6, 7), (7, 4),
+                (0, 4), (1, 5), (2, 6), (3, 7),
+            ]
+            return [[local[a].tolist(), local[b].tolist()] for a, b in edges]
+        points = self._local_polyline(corners[:, :2])
+        if np.linalg.norm(points[0] - points[-1]) > 1e-6:
+            points = np.vstack([points, points[0]])
+        return _segments_from_polyline(points, self._box_z())
+
+    def _segments_from_center_size(self, current, size, heading, z, z_is_bottom=False):
+        if current is None or size is None:
+            return []
+        try:
+            size = np.asarray(size, dtype=float).reshape(-1)
+        except Exception:
+            return []
+        if size.size < 2 or not np.isfinite(size[:2]).all():
+            return []
+        if size.size == 2:
+            size = np.asarray([size[0], size[1], 1.5], dtype=float)
+        else:
+            size = np.asarray([size[0], size[1], max(float(size[2]), 0.05)], dtype=float)
+        try:
+            yaw = float(heading)
+        except (TypeError, ValueError):
+            yaw = 0.0
+        center = np.asarray(current, dtype=float).reshape(-1)
+        if center.size < 2 or not np.isfinite(center[:2]).all():
+            return []
+        if center.size < 3:
+            center = np.asarray([center[0], center[1], 0.0], dtype=float)
+        else:
+            center = center[:3].copy()
+        try:
+            z_value = float(z)
+        except (TypeError, ValueError):
+            z_value = 0.0
+        if z_is_bottom:
+            z_value += float(size[2]) * 0.5
+        center[2] = z_value - float(self.world_origin[2])
+        return _box_edge_segments(center, size, yaw, 0.0)
+
+    def _fmt_xy_label(self, value, agent_class=None):
+        value = np.asarray(value, dtype=float)
+        label = ""
+        if agent_class is not None:
+            label += f"class = {_short(agent_class, 28)}\n"
+        if value.shape[0] >= 2 and np.isfinite(value[:2]).all():
+            return f"{label}x = {value[0]:.2f}\ny = {value[1]:.2f}"
+        return f"{label}x = n/a\ny = n/a"

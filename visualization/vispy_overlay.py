@@ -1,0 +1,762 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import numpy as np
+
+from .vispy_support import (
+    BUTTON_COLOR,
+    BUTTON_DISABLED_COLOR,
+    BUTTON_HOVER_COLOR,
+    BUTTON_PRESSED_COLOR,
+    Control,
+    DROPDOWN_VISIBLE_ITEMS,
+    HOVER_RADIUS_PX,
+    MAX_HOVER_LINES,
+    PANEL_COLOR,
+    TEXT_COLOR,
+    _fmt,
+    _fmt_int,
+    _short,
+)
+
+
+class OverlayController:
+    LEFT_WIDTH = 260
+    RIGHT_WIDTH = 380
+
+    def __init__(self, owner, scene, canvas):
+        self.owner = owner
+        self.scene = scene
+        self.canvas = canvas
+        self.controls = []
+        self.control_visuals = []
+        self.control_text = None
+        self.control_pool_index = 0
+        self.sliders = {}
+        self.slider_visuals = {}
+        self.active_slider_key = None
+        self.pressed_control_key = None
+        self.hovered_control_key = None
+        self.last_pointer_pos = None
+        self.dropdown_open = False
+        self.dropdown_start = 0
+        self.status_message = ""
+        self.hover_text_lines = []
+        self.left_text = None
+        self.right_text = None
+        self.status_line = None
+        self.busy_veil = None
+        self.busy_box = None
+        self.busy_text = None
+        self._control_text_state = None
+        self._build_visuals()
+
+    def _build_visuals(self):
+        self.left_panel = self.scene.visuals.Rectangle(
+            center=(130, 470),
+            width=self.LEFT_WIDTH,
+            height=940,
+            color=PANEL_COLOR,
+            border_color=None,
+            parent=self.canvas.scene,
+        )
+        self.left_panel.order = 0
+        self.right_panel = self.scene.visuals.Rectangle(
+            center=(1490, 470),
+            width=self.RIGHT_WIDTH,
+            height=940,
+            color=PANEL_COLOR,
+            border_color=None,
+            parent=self.canvas.scene,
+        )
+        self.right_panel.order = 0
+        self.control_visuals = []
+        self.control_text = self.scene.visuals.Text(
+            [],
+            color=TEXT_COLOR,
+            font_size=9,
+            anchor_x="center",
+            anchor_y="center",
+            pos=[(0, 0)],
+            parent=self.canvas.scene,
+        )
+        self.control_text.order = 20
+        self.control_text.color = TEXT_COLOR
+        self.control_text.visible = False
+        self.left_text = self.scene.visuals.Text(
+            [],
+            color=TEXT_COLOR,
+            font_size=9,
+            anchor_x="left",
+            anchor_y="center",
+            pos=[(0, 0)],
+            parent=self.canvas.scene,
+        )
+        self.left_text.order = 20
+        self.left_text.visible = False
+        self.right_text = self.scene.visuals.Text(
+            [],
+            color=TEXT_COLOR,
+            font_size=9,
+            anchor_x="left",
+            anchor_y="center",
+            pos=[(0, 0)],
+            parent=self.canvas.scene,
+        )
+        self.right_text.order = 20
+        self.right_text.visible = False
+        self.status_line = self.scene.visuals.Text(
+            "",
+            color=TEXT_COLOR,
+            font_size=9,
+            anchor_x="left",
+            anchor_y="top",
+            parent=self.canvas.scene,
+        )
+        self.status_line.order = 20
+        self.status_line.visible = False
+        self.hover_box = self.scene.visuals.Rectangle(
+            center=(0, 0),
+            width=150,
+            height=58,
+            color=(1.0, 1.0, 1.0, 0.94),
+            border_color=(0.82, 0.82, 0.82, 1.0),
+            parent=self.canvas.scene,
+        )
+        self.hover_box.order = 40
+        self.hover_text_lines = []
+        self.busy_veil = self.scene.visuals.Rectangle(
+            center=(0, 0),
+            width=1,
+            height=1,
+            color=(0.0, 0.0, 0.0, 0.36),
+            border_color=None,
+            parent=self.canvas.scene,
+        )
+        self.busy_veil.order = 90
+        self.busy_box = self.scene.visuals.Rectangle(
+            center=(0, 0),
+            width=320,
+            height=76,
+            color=(0.08, 0.08, 0.08, 0.94),
+            border_color=(0.72, 0.72, 0.72, 0.95),
+            parent=self.canvas.scene,
+        )
+        self.busy_box.order = 91
+        self.busy_text = self.scene.visuals.Text(
+            "",
+            color=TEXT_COLOR,
+            font_size=12,
+            bold=True,
+            anchor_x="center",
+            anchor_y="center",
+            parent=self.canvas.scene,
+        )
+        self.busy_text.order = 92
+        self.hide_hover()
+        self._hide_busy_overlay()
+
+    def layout(self):
+        if self.owner.closed:
+            return
+        width, height = self.owner.canvas_size()
+
+        self.left_panel.center = (self.LEFT_WIDTH / 2.0, height / 2.0)
+        self.left_panel.width = self.LEFT_WIDTH
+        self.left_panel.height = height
+        self.right_panel.center = (width - self.RIGHT_WIDTH / 2.0, height / 2.0)
+        self.right_panel.width = self.RIGHT_WIDTH
+        self.right_panel.height = height
+        self._clear_control_visuals()
+        self._clear_slider_visuals()
+        self.controls = []
+        self.sliders = {}
+
+        y = 42
+        self._add_control(
+            "scenario_box",
+            self._scenario_dropdown_label(),
+            10,
+            y,
+            230,
+            32,
+            self.owner.toggle_dropdown,
+        )
+        y += 38
+
+        if self.dropdown_open:
+            y = self._add_dropdown_options(y)
+            y += 8
+
+        self._add_control("inspect", "Inspect", 10, y, 230, 34, self.owner.inspect_selected)
+        y += 54
+        self._add_control(
+            "context",
+            "All context agents",
+            10,
+            y,
+            230,
+            30,
+            self.owner.toggle_context_agents,
+            checked=self.owner.show_context_agents,
+        )
+        y += 54
+        self._add_control("play", self.owner.play_label(), 10, y, 230, 34, self.owner.toggle_playback)
+        y += 36
+        self._add_control("prev_frame", "Prev Frame", 10, y, 110, 30, self.owner.prev_frame)
+        self._add_control("next_frame", "Next Frame", 130, y, 110, 30, self.owner.next_frame)
+        y += 56
+        self._add_control("top", "Top", 10, y, 110, 30, self.owner.top_view)
+        self._add_control("front", "Front", 130, y, 110, 30, self.owner.front_view)
+        y += 34
+        self._add_control("left", "Left", 10, y, 110, 30, self.owner.left_view)
+        self._add_control("right", "Right", 130, y, 110, 30, self.owner.right_view)
+        if self.owner.uses_lidar_controls():
+            y += 48
+            self._add_slider("point_size", "Point size", 10, y, 230, 2.0, 5.0)
+            y += 36
+            self._add_slider("lidar_range", "Lidar radius", 10, y, 230, 20.0, 200.0)
+
+        pad_x = self.LEFT_WIDTH + 18
+        pad_y = 20
+        self._add_control("move_f", "F", pad_x + 45, pad_y + 26, 32, 32, lambda: self.owner.move_view(0.0, 1.0))
+        self._add_control("move_l", "L", pad_x + 10, pad_y + 62, 32, 32, lambda: self.owner.move_view(-1.0, 0.0))
+        self._add_control("move_r", "R", pad_x + 80, pad_y + 62, 32, 32, lambda: self.owner.move_view(1.0, 0.0))
+        self._add_control("move_b", "B", pad_x + 45, pad_y + 98, 32, 32, lambda: self.owner.move_view(0.0, -1.0))
+        self._add_control("rot_u", "^", pad_x + 170, pad_y + 26, 32, 32, lambda: self.owner.tilt_view(5.0))
+        self._add_control("rot_l", "<", pad_x + 135, pad_y + 62, 32, 32, lambda: self.owner.rotate_view(-15.0))
+        self._add_control("rot_r", ">", pad_x + 205, pad_y + 62, 32, 32, lambda: self.owner.rotate_view(15.0))
+        self._add_control("rot_d", "v", pad_x + 170, pad_y + 98, 32, 32, lambda: self.owner.tilt_view(-5.0))
+
+        self._refresh_hovered_control_from_pointer()
+        self.update_control_states()
+        self.layout_text_lines()
+        self._layout_busy_overlay()
+        self.canvas.update()
+
+    def update(self, status=None):
+        if self.owner.closed:
+            return
+        self.status_message = str(status or "")
+        self.update_control_states()
+        self.layout_text_lines()
+        self._layout_busy_overlay()
+        self.canvas.update()
+
+    def close_dropdown(self):
+        if not self.dropdown_open:
+            return
+        self.dropdown_open = False
+        self.layout()
+
+    def scroll_dropdown(self, step):
+        direction = -1 if float(step) > 0 else 1
+        total = len(self.owner.scene_names)
+        visible = min(DROPDOWN_VISIBLE_ITEMS, total)
+        max_start = max(0, total - visible)
+        self.dropdown_start = max(0, min(max_start, self.dropdown_start + direction))
+        self.layout()
+
+    def control_at(self, pos):
+        x, y = float(pos[0]), float(pos[1])
+        for control in reversed(self.controls):
+            rx, ry, rw, rh = control.rect
+            if rx <= x <= rx + rw and ry <= y <= ry + rh:
+                return control
+        return None
+
+    def slider_at(self, pos):
+        x, y = float(pos[0]), float(pos[1])
+        for key, slider in self.sliders.items():
+            rx, ry, rw, rh = slider["rect"]
+            if rx <= x <= rx + rw and ry <= y <= ry + rh:
+                return key
+        return None
+
+    def press_control(self, control):
+        self.pressed_control_key = control.key
+        self.update_control_states()
+        self.canvas.update()
+
+    def set_hovered_control_at(self, pos):
+        self.last_pointer_pos = np.asarray(pos, dtype=float)
+        control = self.control_at(self.last_pointer_pos)
+        key = control.key if control is not None and control.enabled else None
+        self._set_hovered_control_key(key)
+        return control
+
+    def set_hovered_control(self, control, update=True):
+        key = control.key if control is not None and control.enabled else None
+        if update:
+            self._set_hovered_control_key(key)
+        else:
+            self.hovered_control_key = key
+
+    def _refresh_hovered_control_from_pointer(self):
+        if self.last_pointer_pos is None:
+            self.hovered_control_key = None
+            return
+        control = self.control_at(self.last_pointer_pos)
+        self.hovered_control_key = control.key if control is not None and control.enabled else None
+
+    def _set_hovered_control_key(self, key):
+        if key == self.hovered_control_key:
+            return
+        previous_key = self.hovered_control_key
+        self.hovered_control_key = key
+        for control in self.controls:
+            if control.key == previous_key or control.key == key:
+                self._apply_control_color(control)
+        self.canvas.update()
+
+    def release_control(self):
+        self.active_slider_key = None
+        if self.pressed_control_key is None:
+            return
+        self.pressed_control_key = None
+        self.update_control_states()
+        self.canvas.update()
+
+    def set_slider_from_pos(self, key, pos):
+        slider = self.sliders.get(key)
+        if slider is None:
+            return
+        x, _, w, _ = slider["rect"]
+        x0 = x + 6.0
+        x1 = x + w - 6.0
+        ratio = float(np.clip((float(pos[0]) - x0) / max(x1 - x0, 1e-6), 0.0, 1.0))
+        value = slider["min"] + ratio * (slider["max"] - slider["min"])
+        if key == "point_size":
+            self.owner.point_size = round(float(value), 1)
+        elif key == "lidar_range":
+            self.owner.lidar_range = round(float(value) / 5.0) * 5.0
+        self._layout_slider(key)
+        self.layout_text_lines()
+        self.owner.redraw_lidar_for_slider()
+        self.canvas.update()
+
+    def update_hover(self, mouse_pos, hover_targets, projector):
+        target = None
+        best = float("inf")
+        for candidate in hover_targets:
+            for screen in projector(candidate["point"]):
+                dist = float(np.linalg.norm(screen - mouse_pos))
+                if dist < best:
+                    best = dist
+                    target = candidate
+        if target is None or best > HOVER_RADIUS_PX:
+            self.hide_hover()
+            return
+        self.show_hover(target, mouse_pos)
+
+    def show_hover(self, target, mouse_pos):
+        lines = [line for line in str(target["text"]).splitlines() if line][:MAX_HOVER_LINES]
+        if not lines:
+            self.hide_hover()
+            return
+        self._ensure_hover_text_pool(len(lines))
+        x = float(mouse_pos[0]) + 12
+        y = float(mouse_pos[1]) + 12
+        width, height = self.owner.canvas_size()
+        box_w = 190
+        box_h = 24 + 16 * len(lines)
+        if x + box_w > width - 8:
+            x = float(mouse_pos[0]) - box_w - 12
+        if y + box_h > height - 8:
+            y = float(mouse_pos[1]) - box_h - 12
+        x = max(8, min(width - box_w - 8, x))
+        y = max(8, min(height - box_h - 8, y))
+        self.hover_box.center = (x + box_w / 2.0, y + box_h / 2.0)
+        self.hover_box.width = box_w
+        self.hover_box.height = box_h
+        self.hover_box.visible = True
+        for idx, visual in enumerate(self.hover_text_lines):
+            if idx < len(lines):
+                visual.text = lines[idx]
+                visual.pos = (x + 10, y + 13 + idx * 16)
+                visual.visible = True
+            else:
+                visual.text = ""
+                visual.visible = False
+        self.canvas.update()
+
+    def hide_hover(self):
+        self.hover_box.visible = False
+        for visual in self.hover_text_lines:
+            visual.visible = False
+
+    def _scenario_dropdown_label(self):
+        if self.owner.is_dataset_loading():
+            return "Loading scenarios..."
+        total = len(self.owner.scene_names)
+        scenario = self.owner.selected_scene or "n/a"
+        return f"{self.owner.scene_idx + 1 if total else 0}/{total}  {_short(scenario, 21)}  v"
+
+    def _add_dropdown_options(self, y):
+        total = len(self.owner.scene_names)
+        if total == 0:
+            return y
+
+        visible = min(DROPDOWN_VISIBLE_ITEMS, total)
+        self.dropdown_start = max(0, min(self.dropdown_start, max(0, total - visible)))
+
+        for row, scene_idx in enumerate(range(self.dropdown_start, self.dropdown_start + visible)):
+            checked = scene_idx == self.owner.scene_idx
+            self._add_control(
+                f"scenario_option_{scene_idx}",
+                _short(self.owner.scene_names[scene_idx], 28),
+                10,
+                y + row * 28,
+                230,
+                27,
+                lambda scene_idx=scene_idx: self.owner.select_scene_from_dropdown(scene_idx),
+                checked=checked,
+            )
+
+        if total > visible:
+            hint = f"{self.dropdown_start + 1}-{self.dropdown_start + visible} of {total}  wheel to scroll"
+            self._add_control("scenario_scroll_hint", hint, 10, y + visible * 28, 230, 22, lambda: None)
+            return y + visible * 28 + 22
+
+        return y + visible * 28
+
+    def _add_control(self, key, label, x, y, w, h, callback, checked=False):
+        self._ensure_control_visual(self.control_pool_index + 1)
+        rect = self.control_visuals[self.control_pool_index]
+        self.control_pool_index += 1
+
+        color = BUTTON_COLOR
+        if checked:
+            color = (0.46, 0.60, 0.46, 0.96)
+        rect.center = (x + w / 2.0, y + h / 2.0)
+        rect.width = w
+        rect.height = h
+        rect.color = color
+        rect.visible = True
+        self.controls.append(Control(key, label, (x, y, w, h), callback, True, checked, rect, None))
+
+    def _add_slider(self, key, label, x, y, w, min_value, max_value):
+        value = self._slider_value(key)
+        self.sliders[key] = {
+            "label": label,
+            "rect": (float(x), float(y), float(w), 30.0),
+            "min": float(min_value),
+            "max": float(max_value),
+        }
+        visuals = self._slider_visuals_for(key)
+        visuals["label"].visible = True
+        visuals["track"].visible = True
+        visuals["fill"].visible = True
+        visuals["knob"].visible = True
+        self._layout_slider(key, value)
+
+    def _slider_visuals_for(self, key):
+        visuals = self.slider_visuals.get(key)
+        if visuals is not None:
+            return visuals
+        visuals = {
+            "label": self.scene.visuals.Text(
+                "",
+                color=TEXT_COLOR,
+                font_size=9,
+                anchor_x="left",
+                anchor_y="top",
+                parent=self.canvas.scene,
+            ),
+            "track": self.scene.visuals.Line(parent=self.canvas.scene, method="gl"),
+            "fill": self.scene.visuals.Line(parent=self.canvas.scene, method="gl"),
+            "knob": self.scene.visuals.Rectangle(
+                center=(0, 0),
+                width=12,
+                height=16,
+                color=BUTTON_COLOR,
+                border_color=(0.70, 0.70, 0.70, 1.0),
+                parent=self.canvas.scene,
+            ),
+        }
+        self.slider_visuals[key] = visuals
+        return visuals
+
+    def _clear_slider_visuals(self):
+        for visuals in self.slider_visuals.values():
+            for visual in visuals.values():
+                visual.visible = False
+
+    def _layout_slider(self, key, value=None):
+        slider = self.sliders.get(key)
+        visuals = self.slider_visuals.get(key)
+        if slider is None or visuals is None:
+            return
+        if value is None:
+            value = self._slider_value(key)
+        x, y, w, _ = slider["rect"]
+        min_value = slider["min"]
+        max_value = slider["max"]
+        denom = max(max_value - min_value, 1e-6)
+        ratio = float(np.clip((float(value) - min_value) / denom, 0.0, 1.0))
+        x0 = x + 6.0
+        x1 = x + w - 6.0
+        knob_x = x0 + ratio * (x1 - x0)
+        track_y = y + 18.0
+
+        visuals["label"].text = self._slider_label(key)
+        visuals["label"].pos = (x, y)
+        visuals["track"].set_data(
+            pos=np.asarray([[x0, track_y], [x1, track_y]], dtype=np.float32),
+            color=(0.48, 0.48, 0.48, 0.95),
+            width=4.0,
+        )
+        visuals["fill"].set_data(
+            pos=np.asarray([[x0, track_y], [knob_x, track_y]], dtype=np.float32),
+            color=(0.78, 0.78, 0.78, 1.0),
+            width=4.0,
+        )
+        visuals["knob"].center = (knob_x, track_y)
+
+    def _slider_value(self, key):
+        if key == "point_size":
+            return float(self.owner.point_size)
+        if key == "lidar_range":
+            return float(self.owner.lidar_range)
+        return 0.0
+
+    def _slider_label(self, key):
+        if key == "point_size":
+            return f"Point size: {float(self.owner.point_size):.1f}"
+        if key == "lidar_range":
+            return f"Lidar radius: {float(self.owner.lidar_range):.0f} m"
+        return str(key)
+
+    def _clear_control_visuals(self):
+        self.control_pool_index = 0
+        for rect in self.control_visuals:
+            rect.visible = False
+        if self.control_text is not None:
+            self.control_text.visible = False
+
+    def _ensure_control_visual(self, count):
+        while len(self.control_visuals) < int(count):
+            rect = self.scene.visuals.Rectangle(
+                center=(0, 0),
+                width=1,
+                height=1,
+                color=BUTTON_COLOR,
+                border_color=(0.58, 0.58, 0.58, 0.9),
+                parent=self.canvas.scene,
+            )
+            rect.order = 10
+            rect.visible = False
+            self.control_visuals.append(rect)
+
+    def _refresh_control_text(self):
+        if self.control_text is None:
+            return
+        if not self.controls:
+            self.control_text.text = []
+            self.control_text.visible = False
+            return
+        labels = []
+        positions = []
+        for control in self.controls:
+            rx, ry, rw, rh = control.rect
+            labels.append(str(control.label))
+            positions.append((rx + rw / 2.0, ry + rh / 2.0))
+        state = (tuple(labels), tuple(positions))
+        if state == self._control_text_state and self.control_text.visible:
+            return
+        self._control_text_state = state
+        self.control_text.text = labels
+        self.control_text.pos = positions
+        self.control_text.color = TEXT_COLOR
+        self.control_text.visible = True
+
+    def layout_text_lines(self):
+        width, _ = self.owner.canvas_size()
+        right_x = width - 368
+        self._set_batched_text_lines(self.left_text, self._left_panel_lines(), x=10, y=18, line_height=16)
+        self._set_batched_text_lines(self.right_text, self._right_panel_lines(), x=right_x, y=18, line_height=16)
+        self._layout_status_line()
+
+    def _layout_status_line(self):
+        if self.status_line is None:
+            return
+        if self.status_message == "Rendering..." and self.owner.busy:
+            self.status_line.text = ""
+            self.status_line.visible = False
+            return
+        if self.status_message and not self.owner.should_show_busy_overlay():
+            self.status_line.text = self.status_message
+            self.status_line.pos = (10, 184)
+            self.status_line.visible = True
+        else:
+            self.status_line.text = ""
+            self.status_line.visible = False
+
+    def _ensure_hover_text_pool(self, count):
+        while len(self.hover_text_lines) < int(count):
+            text = self.scene.visuals.Text(
+                "",
+                color=(0.03, 0.03, 0.03, 1.0),
+                font_size=9,
+                anchor_x="left",
+                anchor_y="top",
+                pos=(0, 0),
+                parent=self.canvas.scene,
+            )
+            text.order = 41
+            text.visible = False
+            self.hover_text_lines.append(text)
+
+    def _set_batched_text_lines(self, visual, lines, x, y, line_height):
+        if visual is None:
+            return
+        lines = [str(line) for line in list(lines)]
+        if not lines:
+            visual.text = []
+            visual.visible = False
+            return
+        visual.text = lines
+        visual.pos = [(x, y + idx * line_height) for idx in range(len(lines))]
+        visual.visible = True
+
+    def update_control_states(self):
+        has_video = self.owner.video_loaded
+        is_loading = self.owner.is_dataset_loading()
+        is_blocked = self.owner.is_interaction_blocked()
+        has_scenes = bool(self.owner.scene_names)
+        can_step = has_video and not self.owner.is_playing and not self.owner.playback_finished and not is_blocked
+        can_navigate = has_video and not is_blocked
+
+        for control in self.controls:
+            control.enabled = True
+            if is_blocked or is_loading:
+                control.enabled = False
+                continue
+            if control.key == "inspect":
+                control.enabled = has_scenes
+            if control.key == "scenario_box" or control.key.startswith("scenario_option_"):
+                control.enabled = has_scenes
+            if control.key == "play":
+                control.enabled = has_video
+            if control.key == "context":
+                control.enabled = has_video
+            if control.key in {"prev_frame", "next_frame"}:
+                control.enabled = can_step
+            if control.key in {
+                "top",
+                "front",
+                "left",
+                "right",
+                "move_f",
+                "move_l",
+                "move_r",
+                "move_b",
+                "rot_u",
+                "rot_l",
+                "rot_r",
+                "rot_d",
+            }:
+                control.enabled = can_navigate
+            if control.key == "play":
+                control.label = self.owner.play_label()
+            if control.key == "context":
+                control.checked = self.owner.show_context_agents
+
+        if self.last_pointer_pos is not None:
+            hovered = self.control_at(self.last_pointer_pos)
+            self.hovered_control_key = hovered.key if hovered is not None and hovered.enabled else None
+        else:
+            self.hovered_control_key = None
+
+        for control in self.controls:
+            self._apply_control_color(control)
+        self._refresh_control_text()
+
+    def _apply_control_color(self, control):
+        color = BUTTON_COLOR if control.enabled else BUTTON_DISABLED_COLOR
+        if control.enabled and control.key == self.hovered_control_key:
+            color = BUTTON_HOVER_COLOR
+        if control.checked and control.enabled:
+            color = (0.46, 0.60, 0.46, 0.96)
+        if control.enabled and control.key == self.pressed_control_key:
+            color = BUTTON_PRESSED_COLOR
+        if getattr(control, "_last_color", None) == color:
+            return
+        control._last_color = color
+        try:
+            control.rect_visual.color = color
+        except Exception:
+            pass
+
+    def _layout_busy_overlay(self):
+        if self.busy_veil is None or self.busy_box is None or self.busy_text is None:
+            return
+        if not self.owner.should_show_busy_overlay():
+            self._hide_busy_overlay()
+            return
+
+        width, height = self.owner.canvas_size()
+        center = (width / 2.0, height / 2.0)
+        self.busy_veil.center = center
+        self.busy_veil.width = width
+        self.busy_veil.height = height
+        self.busy_veil.visible = True
+        self.busy_box.center = center
+        self.busy_box.width = 320
+        self.busy_box.height = 76
+        self.busy_box.visible = True
+        self.busy_text.text = self.status_message or self.owner.loading_status_text() or "Rendering..."
+        self.busy_text.pos = center
+        self.busy_text.visible = True
+
+    def _hide_busy_overlay(self):
+        for visual in (self.busy_veil, self.busy_box, self.busy_text):
+            if visual is not None:
+                visual.visible = False
+
+    def _left_panel_lines(self):
+        return ["Scenario"]
+
+    def _right_panel_lines(self):
+        frame_total = max(0, len(self.owner.scene_indices()) - 1)
+        lines = self._format_stats(self.owner.last_stats, frame_total).splitlines()
+        if self.owner.uses_lidar_controls():
+            lines += [
+                "",
+                "Visualization",
+                f"point size: {self.owner.point_size:.1f}",
+                f"lidar range: {int(self.owner.lidar_range)} m",
+            ]
+        return lines
+
+    def _format_stats(self, stats, frame_total):
+        stats = stats or {}
+        worst = stats.get("worst") or {}
+        map_info = stats.get("map_info") or {}
+        lines = [
+            "Statistics",
+            "",
+            f"scenario: {_short(stats.get('scenario_id') or self.owner.selected_scene, 34)}",
+            f"frame: {self.owner.frame_offset} / {frame_total}",
+            f"objects: {stats.get('num_objects', 'n/a')}",
+            f"mean ADE: {_fmt(stats.get('mean_ade'))}",
+            f"mean FDE: {_fmt(stats.get('mean_fde'))}",
+            "",
+            "Worst object",
+            f"track: {_short(worst.get('track_id'), 34)}",
+            f"ADE: {_fmt(worst.get('ade'))}",
+            f"FDE: {_fmt(worst.get('fde'))}",
+            "",
+            "Map",
+            f"radius: {_fmt(map_info.get('radius'))} m",
+            f"lane width: {_fmt(map_info.get('mean_lane_width_meters'))} m",
+            f"lanes: {_fmt_int(map_info.get('num_lanes'))}",
+            f"road lines: {_fmt_int(map_info.get('num_road_lines'))}",
+            f"road edges: {_fmt_int(map_info.get('num_road_edges'))}",
+            f"crosswalks: {_fmt_int(map_info.get('num_crosswalks'))}",
+            f"stop signs: {_fmt_int(map_info.get('num_stop_signs'))}",
+        ]
+        message = stats.get("message")
+        if message:
+            lines.extend(["", _short(message, 45)])
+        return "\n".join(lines)

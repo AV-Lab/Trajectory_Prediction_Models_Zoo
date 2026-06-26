@@ -1,2 +1,51 @@
-*.tfrecord
+# Python caches and build artifacts
+__pycache__/
 */__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Local environments and editor state
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+env/
+.vscode/
+.idea/
+
+# Generated model and evaluation artifacts
+checkpoints/
+outputs/
+output/
+output
+runs/
+wandb/
+*.pth
+*.pt
+*.ckpt
+
+# Converted datasets and large raw dataset files
+convert/**/converted/
+data/raw/
+data/cache/
+*.pkl
+*.tfrecord
+*.parquet
+*.h5
+*.hdf5
+*.pcd
+*/Target_train.pkl
+
+# OS/runtime clutter
+.DS_Store
+Thumbs.db
+*.log
