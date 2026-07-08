@@ -1,0 +1,21 @@
+component_type: dataloader
+name: track
+aliases: []
+class_path: data.dataloaders.track_loader.TrackLoader
+description: Arranges raw samples into a flat track batch.
+
+params:
+  batch_size: {type: int, default: 32}
+  shuffle: {type: bool, default: false}
+  num_workers: {type: int, default: 4}
+  load_sensors: {type: bool, default: false}
+
+contracts:
+  output:
+    layout: track
+    input_shape: [num_tracks, time, xy]
+
+compatibility:
+  preprocessors: [displacement]
+  map:
+    preprocessors: [simple_lane, multi_lane, vectornet_style]

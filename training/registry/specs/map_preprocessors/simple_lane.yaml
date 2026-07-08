@@ -1,0 +1,16 @@
+component_type: map_preprocessor
+name: simple_lane
+aliases: [single_lane]
+class_path: modules.preprocessors.map.SimpleLanePreprocessor
+description: Selects one nearest lane polyline per agent and samples it in agent-local coordinates.
+
+params:
+  num_points: {type: int, default: 20}
+  front_radius_m: {type: float, default: 100.0}
+  side_back_radius_m: {type: float, default: 30.0}
+
+contracts:
+  input:
+    map_data: vector_layers
+  output:
+    keys: [lane_points, lane_mask]

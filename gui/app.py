@@ -3,7 +3,7 @@
 
 from .prediction_inspector import ScenarioInspector
 from .runner import run_gui
-from .dataset_checks import ensure_scenarios_available
+from .validate import ensure_scenarios_available
 
 
 def run_inspection_gui(
@@ -17,7 +17,6 @@ def run_inspection_gui(
     no_lidar=False,
     max_objects=None,
     viz_mode="trajectory",
-    gui_backend="vispy",
 ):
     inspector = ScenarioInspector(
         checkpoint_path=checkpoint_path,
@@ -38,4 +37,4 @@ def run_inspection_gui(
         obs_len=inspector.components["obs_len"],
         pred_len=inspector.components["pred_len"],
     )
-    run_gui(inspector, backend=gui_backend)
+    run_gui(inspector)

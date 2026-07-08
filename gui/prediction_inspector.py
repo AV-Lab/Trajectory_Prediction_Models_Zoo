@@ -4,14 +4,13 @@
 import numpy as np
 import torch
 
-from data.datasets.dataset_factory import build_dataset
-from data.dataloaders.scene_loader import SceneLoader
+from data.dataloaders import TrackLoader
 from evaluation.evaluator import _build_components, _move_batch_to_device, _prepare_inputs_targets, _postprocess_predictions
-from visualization.adapters import build_visualization_context
-from .result_utils import build_scene_index, map_info_from_data
+from training.registry import build_component, component_config
+from .scene_provider import SceneProvider
 
 
-class ScenarioInspector:
+class ScenarioInspector(SceneProvider):
     def __init__(
         self,
         checkpoint_path,
@@ -25,10 +24,12 @@ class ScenarioInspector:
         max_objects=None,
         viz_mode="trajectory",
     ):
+        super().__init__(
+            no_lidar=no_lidar,
+            max_objects=max_objects,
+            viz_mode=viz_mode,
+        )
         self.device = torch.device(device)
-        self.no_lidar = no_lidar
-        self.max_objects = max_objects
-        self.viz_mode = viz_mode
 
         self.components = _build_components(
             checkpoint_path=checkpoint_path,
@@ -37,63 +38,54 @@ class ScenarioInspector:
             pred_len=pred_len,
         )
 
-        self.dataset = build_dataset({
-            "name": dataset_name,
+        dataset_params = {
             "root": data_path,
             "split": split,
             "obs_len": self.components["obs_len"],
             "pred_len": self.components["pred_len"],
             "load_map": True,
-        })
+        }
 
-        self.collator = SceneLoader(
+        self.dataset = build_component("dataset", component_config(
+            "dataset",
+            dataset_name,
+            dataset_params,
+        ))
+
+        self.collator = TrackLoader(
             dataset=self.dataset,
             preprocessor=self.components["preprocessor"],
             batch_size=1,
             shuffle=False,
             num_workers=0,
-            use_sensors_data=True,
         )
 
-        self.scene_to_indices = build_scene_index(self.dataset.samples)
-        self.scene_names = sorted(self.scene_to_indices.keys())
-
-    def inspect_scene(self, scene_name, frame_offset=0):
-        indices = self.scene_to_indices[scene_name]
-        frame_offset = max(0, min(int(frame_offset), len(indices) - 1))
-        sample_idx = indices[frame_offset]
-        return self.inspect_sample(sample_idx, frame_offset=frame_offset, num_scene_frames=len(indices))
+        self.set_dataset(self.dataset)
 
     @torch.no_grad()
     def inspect_sample(self, sample_idx, frame_offset=0, num_scene_frames=1):
         sample = self.dataset[sample_idx]
-        viz_context = build_visualization_context(
-            sample,
-            mode=self.viz_mode,
-            no_lidar=self.no_lidar,
-        )
+        viz_context = self.visualization_context(sample)
         batch = self.collator._collate_fn([sample])
         batch = _move_batch_to_device(batch, self.device)
         obs, target = _prepare_inputs_targets(batch)
 
         if obs.size(0) == 0:
-            return {
-                "items": [],
-                "point_cloud": viz_context["point_cloud"],
-                "map_layers": viz_context["map_layers"],
-                "map_polylines": viz_context["map_polylines"],
-                "map_data": viz_context["map_data"],
-                "image_path": viz_context["image_path"],
-                "ego_state": viz_context["ego_state"],
-                "stats": {
-                    "sample_id": sample.get("sample_id"),
-                    "viz_mode": viz_context["mode"],
-                    "image_path": viz_context["image_path"],
-                    "map_info": map_info_from_data(viz_context["map_data"]),
-                    "messages": viz_context["messages"],
-                    "message": "No valid objects in selected sample.",
-                },
-            }
+            stats = self.common_stats(
+                sample,
+                viz_context,
+                frame_offset=frame_offset,
+                num_scene_frames=num_scene_frames,
+                items=[],
+            )
+            stats.update({
+                "num_objects": 0,
+                "mean_ade": None,
+                "mean_fde": None,
+                "worst": None,
+                "message": "No valid objects in selected sample.",
+            })
+            return self.payload([], viz_context, stats)
 
         raw_output = self.components["model"](obs, target.size(1))
         pred_abs = _postprocess_predictions(raw_output, self.components["postprocessor"], batch)
@@ -105,30 +97,15 @@ class ScenarioInspector:
             future_mask = future_mask.to(device=pred_abs.device, dtype=torch.bool)
 
         items, stats = self._build_items(sample, batch, raw_output, pred_abs, future_mask)
-        stats.update({
-            "sample_id": sample.get("sample_id"),
-            "scenario_id": sample.get("scenario_id"),
-            "metadata": sample.get("metadata"),
-            "frame": sample.get("frame"),
-            "frame_offset": frame_offset,
-            "num_scene_frames": num_scene_frames,
-            "ego_center": viz_context["ego_state"].get("center") if viz_context["ego_state"] else None,
-            "viz_mode": viz_context["mode"],
-            "image_path": viz_context["image_path"],
-            "map_info": map_info_from_data(viz_context["map_data"]),
-            "messages": viz_context["messages"],
-        })
+        stats.update(self.common_stats(
+            sample,
+            viz_context,
+            frame_offset=frame_offset,
+            num_scene_frames=num_scene_frames,
+            items=items,
+        ))
 
-        return {
-            "items": items,
-            "point_cloud": viz_context["point_cloud"],
-            "map_layers": viz_context["map_layers"],
-            "map_polylines": viz_context["map_polylines"],
-            "map_data": viz_context["map_data"],
-            "image_path": viz_context["image_path"],
-            "ego_state": viz_context["ego_state"],
-            "stats": stats,
-        }
+        return self.payload(items, viz_context, stats)
 
     def _build_items(self, sample, batch, raw_output, pred_abs, future_mask):
         object_by_track = {
@@ -173,6 +150,7 @@ class ScenarioInspector:
             track_id = batch["track_ids"][idx]
             source_obj = object_by_track.get(str(track_id), {})
             current_state = source_obj.get("current_state") or {}
+            tags = source_obj.get("tags") or {}
             ade_values.append(ade)
             fde_values.append(fde)
 
@@ -186,6 +164,7 @@ class ScenarioInspector:
             item = {
                 "track_id": track_id,
                 "agent_class": batch["class_names"][idx] if idx < len(batch["class_names"]) else "unknown",
+                "motion_pattern": tags.get("motion_pattern"),
                 "target_agent": bool(target_cpu[idx]) if target_cpu is not None else True,
                 "use_as_context": bool(context_cpu[idx]) if context_cpu is not None else True,
                 "current": current_cpu[idx].numpy().tolist(),

@@ -1,0 +1,15 @@
+component_type: interaction_encoder
+name: directional_grid
+aliases: [directional]
+class_path: models.components.interaction.grid_directional_pooling.DirectionalPooling
+description: Encoder for prepared directional-grid interaction features.
+
+params:
+  grid_size: {type: int, default: 4}
+  embedding_dim: {type: int, default: 32}
+  hidden_dim: {type: any, default: null}
+  dropout: {type: float, default: 0.0}
+
+compatibility:
+  interaction:
+    preprocessors: [directional_grid]

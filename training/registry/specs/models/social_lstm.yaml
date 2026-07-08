@@ -1,0 +1,49 @@
+component_type: model
+name: social_lstm
+aliases: [social_lstm_gaussian, social_lstm_bivariate, social_lstm_bivariate_gaussian]
+class_path: models.sota.social_lstm.SocialLSTM
+description: SocialLSTM with hidden-state social pooling in the recurrent loop.
+
+params:
+  input_dim: {type: int, default: 2}
+  embedding_dim: {type: int, default: 128}
+  hidden_dim: {type: int, default: 256}
+  num_layers: {type: int, default: 2}
+  dropout: {type: float, default: 0.0}
+  output_dim: {type: any, default: null}
+  output_type: {type: str, default: point, choices: [point, gaussian, bivariate_gaussian]}
+  interaction_embedding_dim: {type: int, default: 32}
+  interaction_hidden_dim: {type: any, default: null}
+  grid_size: {type: int, default: 4}
+  cell_size: {type: float, default: 2.0}
+  fusion_dim: {type: any, default: null}
+  social_aggregation: {type: str, default: mean, choices: [mean, sum]}
+
+contracts:
+  input:
+    loader: scene
+    required_keys: [obs_traj, obs_disp, agent_mask, pred_len]
+  output:
+    prediction_space: displacement
+
+compatibility:
+  dataloaders: [scene]
+  preprocessors: [displacement]
+  heads: [point, gaussian, bivariate_gaussian]
+  losses: [mse, nll, bivariate_nll]
+  map:
+    preprocessors: []
+    encoders: []
+  interaction:
+    preprocessors: [hidden_state_grid]
+    encoders: [social_grid]
+
+metadata:
+  allow_extra_params: false
+  alias_params:
+    social_lstm_gaussian:
+      output_type: gaussian
+    social_lstm_bivariate:
+      output_type: bivariate_gaussian
+    social_lstm_bivariate_gaussian:
+      output_type: bivariate_gaussian

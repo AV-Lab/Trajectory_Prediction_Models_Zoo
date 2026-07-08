@@ -3,8 +3,6 @@
 
 from collections import OrderedDict
 
-import numpy as np
-
 from .ego import ego_state_from_sample
 from .image import resolve_image_path
 from .lidar import load_lidar_points
@@ -27,6 +25,7 @@ def build_visualization_context(sample, mode="trajectory", no_lidar=False):
     sensors_data = sample.get("sensors_data") or {}
     map_data = sample.get("map_data") or {}
     mode = _resolve_mode(sample, mode=mode, no_lidar=no_lidar)
+    ego_state = ego_state_from_sample(sample)
 
     image_path = resolve_image_path(sensors_data) if mode == "image" else None
 
@@ -37,14 +36,14 @@ def build_visualization_context(sample, mode="trajectory", no_lidar=False):
         "map_polylines": [],
         "map_data": map_data,
         "image_path": image_path,
-        "ego_state": ego_state_from_sample(sample, sensors_data),
+        "ego_state": ego_state,
         "messages": [],
     }
 
     if _uses_lidar(mode) and no_lidar:
         context["messages"].append("Lidar rendering disabled by --no_lidar.")
     elif _uses_lidar(mode):
-        context["point_cloud"] = load_lidar_points(sensors_data)
+        context["point_cloud"] = load_lidar_points(sensors_data, ego_state=ego_state)
         if context["point_cloud"] is None:
             context["messages"].append("No lidar point cloud available.")
 
@@ -95,9 +94,24 @@ def _cached_map_vectors(map_data):
 def _map_vector_cache_key(map_data):
     map_data = map_data or {}
     source = map_data.get("source") or {}
-    vector = map_data.get("vector") or {}
     source_items = tuple(sorted((str(k), str(v)) for k, v in source.items()))
-    counts = tuple(
+    counts = _map_data_counts(map_data)
+    return (
+        source_items,
+        counts,
+        id(map_data),
+    )
+
+
+def _map_data_counts(map_data):
+    if any(key in map_data for key in ("lanes", "polygons", "polylines")):
+        return tuple(
+            (key, len(map_data.get(key) or []))
+            for key in ("lanes", "polygons", "polylines")
+        )
+
+    vector = map_data.get("vector") or {}
+    return tuple(
         (key, len(vector.get(key) or []))
         for key in (
             "lanes",
@@ -111,31 +125,3 @@ def _map_vector_cache_key(map_data):
             "stop_signs",
         )
     )
-    return (
-        source_items,
-        map_data.get("radius"),
-        _map_region_key(map_data),
-        counts,
-        id(map_data) if not source_items else None,
-    )
-
-
-def _map_region_key(map_data):
-    center = map_data.get("center")
-    if center is None:
-        return None
-    try:
-        center = np.asarray(center, dtype=float).reshape(-1)
-    except (TypeError, ValueError):
-        return None
-    if center.size < 2 or not np.isfinite(center[:2]).all():
-        return None
-    try:
-        radius = float(map_data.get("radius") or 0.0)
-    except (TypeError, ValueError):
-        radius = 0.0
-    step = max(radius * 0.5, 25.0)
-    if not np.isfinite(step) or step <= 0.0:
-        step = 25.0
-    tile = np.floor(center[:2] / step).astype(np.int64)
-    return (round(float(step), 3), int(tile[0]), int(tile[1]))

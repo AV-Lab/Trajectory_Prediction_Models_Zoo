@@ -1,0 +1,16 @@
+component_type: interaction_preprocessor
+name: pairwise_neighbors
+aliases: [pairwise, nearest_neighbor, nearest, nearest_neighbor_mlp, nn]
+class_path: modules.preprocessors.interaction.PairwiseNeighborPreprocessor
+description: Builds nearest-neighbor pairwise interaction features.
+
+params:
+  max_neighbors: {type: int, default: 4}
+  include_displacements: {type: bool, default: true}
+  displacement_mode: {type: str, default: relative, choices: [relative, neighbor]}
+  normalize_displacements: {type: bool, default: false}
+  eps: {type: float, default: 0.00000001}
+
+contracts:
+  input: "positions [B,N,2], agent_mask [B,N], optional displacements [B,N,2]"
+  output: "features [B,N,K,2 or 4], neighbor_mask [B,N,K], agent_mask [B,N], positions [B,N,2]"

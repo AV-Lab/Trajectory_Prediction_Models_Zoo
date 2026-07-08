@@ -1,385 +1,127 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import ast
-import json
 import math
-import mmap
-import os
-import re
-from collections import OrderedDict, defaultdict
 from pathlib import Path
 
 import numpy as np
-from torch.utils.data import Dataset
+
+from .base_dataset import BaseTrajectoryDataset
+from .categories import to_canonical
 
 
-NUSCENES_DEVKIT_INSTALL_COMMAND = "python -m pip install nuscenes-devkit"
-DEFAULT_MAP_RADIUS_METERS = 160.0
-DEFAULT_SCENE_CACHE_SIZE = 3
-NUSCENES_EGO_VEHICLE_SIZE = [4.9, 2.0, 1.7]
+# nuScenes samples (key frames) are annotated at 2 Hz.
+NUSCENES_SAMPLE_RATE_HZ = 2.0
+
+# Camera channels exposed in sensors_data for visualization.
 CAMERA_CHANNELS = (
-    "CAM_FRONT",
-    "CAM_FRONT_LEFT",
-    "CAM_FRONT_RIGHT",
-    "CAM_BACK",
-    "CAM_BACK_LEFT",
-    "CAM_BACK_RIGHT",
+    "CAM_FRONT", "CAM_FRONT_LEFT", "CAM_FRONT_RIGHT",
+    "CAM_BACK", "CAM_BACK_LEFT", "CAM_BACK_RIGHT",
 )
-SENSOR_CHANNELS = ("LIDAR_TOP", *CAMERA_CHANNELS)
-MAX_MAP_FEATURES_PER_LAYER = 1200
-
-
-def _require_nuscenes_devkit():
-    try:
-        import importlib.util
-
-        spec = importlib.util.find_spec("nuscenes")
-    except Exception:
-        spec = None
-
-    if spec is None:
-        raise ImportError(
-            "NuScenesDataset requires the official nuScenes devkit. "
-            "Install it in this Python environment with:\n"
-            f"  {NUSCENES_DEVKIT_INSTALL_COMMAND}"
-        )
-    return spec
-
-
-def _load_quaternion_cls():
-    try:
-        from pyquaternion import Quaternion
-    except ImportError as exc:
-        raise ImportError(
-            "NuScenesDataset requires pyquaternion from nuscenes-devkit. "
-            "Install the official devkit with:\n"
-            f"  {NUSCENES_DEVKIT_INSTALL_COMMAND}"
-        ) from exc
-    return Quaternion
-
-
-def _read_json(path):
-    with open(path, "r") as f:
-        return json.load(f)
-
-
-def iter_json_array(path, chunk_size=1 << 20):
-    """
-    Stream objects from a pretty-printed top-level JSON array.
-
-    nuScenes trainval keeps sample_data, ego_pose, and sample_annotation in
-    very large arrays. Loading them up front makes the GUI feel dead, so the
-    dataset scans only the records needed by the selected scene.
-    """
-    decoder = json.JSONDecoder()
-    buffer = ""
-    eof = False
-    started = False
-    path = Path(path)
-
-    with open(path, "r") as f:
-        while True:
-            if not eof and (not buffer or len(buffer) < chunk_size):
-                chunk = f.read(chunk_size)
-                if chunk:
-                    buffer += chunk
-                else:
-                    eof = True
-
-            index = 0
-            while index < len(buffer) and buffer[index].isspace():
-                index += 1
-
-            if not started:
-                if index >= len(buffer):
-                    if eof:
-                        return
-                    buffer = ""
-                    continue
-                if buffer[index] != "[":
-                    raise ValueError(f"Expected JSON array in {path}")
-                started = True
-                buffer = buffer[index + 1 :]
-                continue
-
-            index = 0
-            while index < len(buffer) and buffer[index].isspace():
-                index += 1
-            if index < len(buffer) and buffer[index] == ",":
-                index += 1
-                while index < len(buffer) and buffer[index].isspace():
-                    index += 1
-
-            if index < len(buffer) and buffer[index] == "]":
-                return
-
-            try:
-                item, end = decoder.raw_decode(buffer, index)
-            except json.JSONDecodeError:
-                if eof:
-                    raise
-                buffer = buffer[index:]
-                continue
-
-            yield item
-            buffer = buffer[end:]
-
-
-def iter_json_objects_matching(path, field, values):
-    values = set(values)
-    if not values:
-        return
-
-    path = Path(path)
-    try:
-        yield from _iter_json_objects_matching_mmap(path, field, values)
-        return
-    except (OSError, ValueError):
-        pass
-
-    yield from _iter_json_objects_matching_lines(path, field, values)
-
-
-def _iter_json_objects_matching_mmap(path, field, values):
-    seen_offsets = set()
-    patterns = [
-        re.escape(f'"{field}": "{value}"'.encode("utf-8"))
-        for value in values
-    ]
-    matcher = re.compile(b"|".join(patterns))
-    with open(path, "rb") as f:
-        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            for match in matcher.finditer(data):
-                pos = match.start()
-                start = data.rfind(b"\n{", 0, pos)
-                if start < 0:
-                    start = data.rfind(b"{", 0, pos)
-                else:
-                    start += 1
-                if start < 0 or start in seen_offsets:
-                    continue
-
-                close = data.find(b"\n}", pos)
-                if close < 0:
-                    continue
-                end = data.find(b"\n", close + 1)
-                if end < 0:
-                    end = len(data)
-
-                raw = bytes(data[start:end]).strip()
-                if raw.endswith(b","):
-                    raw = raw[:-1]
-                seen_offsets.add(start)
-                yield json.loads(raw)
-
-
-def _iter_json_objects_matching_lines(path, field, values):
-    in_object = False
-    object_lines = []
-    matched = False
-
-    with open(path, "r") as f:
-        for line in f:
-            stripped = line.strip()
-            if not in_object:
-                if stripped.startswith("{"):
-                    in_object = True
-                    object_lines = [line]
-                    matched = False
-                    value = _json_line_string_value(stripped, field)
-                    if value in values:
-                        matched = True
-                continue
-
-            object_lines.append(line)
-            value = _json_line_string_value(stripped, field)
-            if value in values:
-                matched = True
-
-            if stripped in {"}", "},"}:
-                if matched:
-                    text = "".join(object_lines).strip()
-                    if text.endswith(","):
-                        text = text[:-1]
-                    yield json.loads(text)
-                in_object = False
-                object_lines = []
-                matched = False
-
-
-def _json_line_string_value(stripped_line, field):
-    prefix = f'"{field}"'
-    if not stripped_line.startswith(prefix):
-        return None
-    try:
-        value_text = stripped_line.split(":", 1)[1].strip()
-        if value_text.endswith(","):
-            value_text = value_text[:-1]
-        return json.loads(value_text)
-    except Exception:
-        return None
-
-
-def _resolve_max_scenarios(max_scenarios):
-    if max_scenarios is None:
-        max_scenarios = os.environ.get("TRAJZOO_MAX_SCENARIOS")
-    if max_scenarios in (None, ""):
-        return None
-    max_scenarios = int(max_scenarios)
-    if max_scenarios <= 0:
-        raise ValueError("max_scenarios must be positive.")
-    return max_scenarios
-
-
-def _resolve_sliding_window(sliding_window):
-    sliding_window = int(sliding_window)
-    if sliding_window <= 0:
-        raise ValueError("sliding_window must be positive.")
-    return sliding_window
-
-
-def _split_alias(split):
-    split = (split or "train").lower()
-    aliases = {
-        "valid": "val",
-        "validation": "val",
-        "training": "train",
-        "testing": "test",
-        "mini": "mini_train",
-    }
-    return aliases.get(split, split)
-
-
-def _split_uses_sensors(viz_mode, no_lidar=False):
-    mode = (viz_mode or "trajectory").lower()
-    if mode == "image":
-        return True
-    if mode in {"lidar", "lidar_hd_map"} and not no_lidar:
-        return True
-    return False
-
-
-def _safe_xy(values):
-    if values is None:
-        return None
-    try:
-        arr = np.asarray(values, dtype=float).reshape(-1)
-    except (TypeError, ValueError):
-        return None
-    if arr.size < 2 or not np.isfinite(arr[:2]).all():
-        return None
-    return [float(arr[0]), float(arr[1])]
 
 
 def _yaw_from_quaternion(rotation):
+    """
+    Extract the yaw angle (rotation about z) from a quaternion.
+
+    Args:
+        rotation (Sequence[float] or None): Quaternion [w, x, y, z].
+
+    Returns:
+        float: Yaw in radians, or 0.0 if rotation is missing/degenerate.
+    """
     if rotation is None or len(rotation) < 4:
         return 0.0
-    w, x, y, z = [float(value) for value in rotation[:4]]
-    return math.atan2(
-        2.0 * (w * z + x * y),
-        1.0 - 2.0 * (y * y + z * z),
+    w, x, y, z = [float(v) for v in rotation[:4]]
+    return math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+
+
+def _rotation_matrix_from_quaternion(rotation):
+    """
+    Convert a nuScenes quaternion [w, x, y, z] to a 3x3 rotation matrix.
+
+    Args:
+        rotation (Sequence[float] or None): Quaternion [w, x, y, z].
+
+    Returns:
+        np.ndarray or None: Rotation matrix, or None for invalid input.
+    """
+    if rotation is None or len(rotation) < 4:
+        return None
+    try:
+        w, x, y, z = [float(v) for v in rotation[:4]]
+    except (TypeError, ValueError):
+        return None
+
+    norm = math.sqrt(w * w + x * x + y * y + z * z)
+    if norm <= 1e-12:
+        return None
+    w, x, y, z = w / norm, x / norm, y / norm, z / norm
+
+    return np.asarray(
+        [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+        ],
+        dtype=float,
     )
 
 
-def _box_size_from_nuscenes(size):
-    if size is None or len(size) < 3:
-        return None
-    # nuScenes stores [width, length, height]; TrajZoo visuals expect
-    # [length, width, height].
-    width, length, height = [max(float(value), 0.0) for value in size[:3]]
-    return [length, width, height]
+def _is_dynamic_agent(category_name):
+    """
+    Return whether a nuScenes category is a movable agent we predict.
 
+    Args:
+        category_name (str): The nuScenes category (e.g. "vehicle.car").
 
-def _category_is_dynamic_agent(category_name):
-    category_name = str(category_name or "")
+    Returns:
+        bool: True for vehicles, pedestrians, and animals; False otherwise
+            (static objects, barriers, cones, etc.).
+    """
+    name = str(category_name or "")
     return (
-        category_name.startswith("vehicle.")
-        or category_name.startswith("human.pedestrian.")
-        or category_name == "animal"
+        name.startswith("vehicle.")
+        or name.startswith("human.pedestrian.")
+        or name == "animal"
     )
 
 
-def _map_bounds(points):
-    if not points:
-        return None, None
-    pts = np.asarray(points, dtype=float)
-    pts = pts[np.isfinite(pts[:, :2]).all(axis=1)]
-    if pts.size == 0:
-        return None, None
-    min_xy = np.min(pts[:, :2], axis=0)
-    max_xy = np.max(pts[:, :2], axis=0)
-    center = ((min_xy + max_xy) * 0.5).tolist()
-    radius = float(np.max(np.linalg.norm(pts[:, :2] - center, axis=1)))
-    return center, max(radius, 1.0)
-
-
-def _closed_polygon(points):
-    points = np.asarray(points, dtype=float)
-    if points.ndim != 2 or points.shape[0] < 3:
-        return None
-    points = points[:, :2]
-    if not np.isfinite(points).all():
-        return None
-    if np.linalg.norm(points[0] - points[-1]) > 1e-6:
-        points = np.vstack([points, points[0]])
-    return points.tolist()
-
-
-def _clean_polyline(points):
-    points = np.asarray(points, dtype=float)
-    if points.ndim != 2 or points.shape[0] < 2:
-        return None
-    points = points[:, :2]
-    points = points[np.isfinite(points).all(axis=1)]
-    if points.shape[0] < 2:
-        return None
-    return points.tolist()
-
-
-def _geometry_in_patch(points, center, radius):
-    points = np.asarray(points, dtype=float)
-    if points.ndim != 2 or points.shape[0] == 0:
-        return False
-    points = points[:, :2]
-    if not np.isfinite(points).all():
-        return False
-
-    center = np.asarray(center[:2], dtype=float)
-    min_xy = np.min(points, axis=0)
-    max_xy = np.max(points, axis=0)
-    patch_min = center - radius
-    patch_max = center + radius
-    return bool(np.all(max_xy >= patch_min) and np.all(min_xy <= patch_max))
-
-
-def _polygon_center(points):
-    points = np.asarray(points, dtype=float)
-    if points.ndim != 2 or points.shape[0] == 0:
-        return None
-    points = points[:, :2]
-    points = points[np.isfinite(points).all(axis=1)]
-    if points.shape[0] == 0:
-        return None
-    return np.mean(points, axis=0).tolist()
-
-
-def _limit_layer(items):
-    if len(items) <= MAX_MAP_FEATURES_PER_LAYER:
-        return items
-    return items[:MAX_MAP_FEATURES_PER_LAYER]
-
-
-class NuScenesDataset(Dataset):
+class NuScenesDataset(BaseTrajectoryDataset):
     """
-    Raw nuScenes reader for visualization/exploration.
+    Native reader for nuScenes, mapped to the TrajZoo unified sample contract.
 
-    This intentionally does not convert nuScenes into a pickle first. It builds
-    a lightweight sample index from small metadata tables, then lazily streams
-    the large annotation/sensor tables only for the scene being inspected.
+    Uses the official nuScenes devkit to load metadata and walk the
+    scene -> sample -> annotation structure. A nuScenes "scene" is a ~20 s clip
+    of key frames sampled at 2 Hz; each key frame is one TrajZoo scene. Scenes
+    have variable length, so window centers are computed per scenario (unlike
+    the fixed-length Argoverse readers).
+
+    Reading is lazy: the sample index is built from the (small) scene/sample
+    tables up front, and per-scene annotations are gathered on demand in
+    `__getitem__` via the devkit.
+
+    Agent flags
+    -----------
+    nuScenes has no built-in focal/scored marker, so every dynamic agent
+    (vehicle, pedestrian, cyclist, ...) is treated as a target. Every dynamic
+    agent is also usable as context; only a target's own history is used for
+    past supervision:
+
+        target agent : target_agent=True, use_as_context=True, use_as_past=True
+
+    Each object's canonical `agent_class` comes from the shared vocabulary; the
+    dataset-native category is preserved in metadata as `raw_class`.
+
+    Categories can be filtered downstream (in the loader/preprocessor) to train
+    or evaluate a category-specific predictor without dropping other agents from
+    the scene context.
     """
 
-    MAP_RADIUS_METERS = DEFAULT_MAP_RADIUS_METERS
+    DATASET_NAME = "nuscenes"
+    COARSE_MAP_RADIUS_METERS = 150.0
+    MAX_MAP_POLYLINES = 1200
+    LANE_RESOLUTION_METERS = 1.0
 
     def __init__(
         self,
@@ -389,820 +131,866 @@ class NuScenesDataset(Dataset):
         pred_len,
         scenario_ids=None,
         max_scenarios=None,
-        sliding_window=1,
         load_map=False,
-        load_sensors=None,
-        viz_mode="trajectory",
-        no_lidar=False,
         version=None,
-        map_radius=DEFAULT_MAP_RADIUS_METERS,
-        scene_cache_size=DEFAULT_SCENE_CACHE_SIZE,
-        sample_obs_len=None,
-        allow_partial_future=False,
-        min_future_len=1,
+        **kwargs,
     ):
+        """
+        Index a nuScenes split for lazy reading.
+
+        Args:
+            root (str or Path): nuScenes dataroot (contains the version folder,
+                maps/, and sensor data).
+            split (str): Split name (e.g. "train", "val", "mini_train").
+            obs_len (int): Full observation length in scenes (see base class).
+            pred_len (int): Prediction horizon in scenes (see base class).
+            scenario_ids (Iterable[str] or None): Restrict to these scene names.
+            max_scenarios (int or None): Optional cap on indexed scenes.
+            load_map (bool): If True, attach local vector map data.
+            version (str or None): nuScenes version folder (e.g. "v1.0-trainval",
+                "v1.0-mini"). Auto-detected from `split` when None.
+            **kwargs: Forwarded to `BaseTrajectoryDataset`.
+
+        Returns:
+            None
+        """
+        super().__init__(obs_len=obs_len, pred_len=pred_len, **kwargs)
+
         self.root = Path(root).expanduser()
-        self.split = _split_alias(split)
-        self.obs_len = int(obs_len)
-        self.pred_len = int(pred_len)
-        self.sample_obs_len = self._resolve_sample_obs_len(sample_obs_len)
-        self.min_obs = self.sample_obs_len - 1
-        self.allow_partial_future = bool(allow_partial_future)
-        self.min_future_len = self._resolve_min_future_len(min_future_len)
-        self.max_scenarios = _resolve_max_scenarios(max_scenarios)
-        self.sliding_window = _resolve_sliding_window(sliding_window)
+        self.split = split.lower()
         self.load_map = bool(load_map)
-        self.load_sensors = _split_uses_sensors(viz_mode, no_lidar) if load_sensors is None else bool(load_sensors)
-        self.map_radius = float(map_radius or DEFAULT_MAP_RADIUS_METERS)
-        self.scene_cache_size = max(0, int(scene_cache_size or 0))
-        self._devkit_spec = _require_nuscenes_devkit()
-        self.Quaternion = _load_quaternion_cls()
+        self.max_scenarios = self._resolve_max_scenarios(max_scenarios)
+        self._map_cache = {}
+        self._map_errors = {}
 
-        self.version = self._resolve_version(version)
-        self.table_root = self.root / self.version
-        if not self.table_root.is_dir():
-            raise FileNotFoundError(f"Missing nuScenes metadata directory: {self.table_root}")
-
+        self.version = version or self._default_version(self.split)
+        self.nusc = self._load_devkit()
         self.has_future = not self.version.endswith("test")
-        self._annotation_cache = OrderedDict()
-        self._sensor_cache = OrderedDict()
-        self._map_json_cache = OrderedDict()
-        self._map_data_cache = OrderedDict()
 
-        self.scene = self._load_table("scene")
-        self.sample = self._load_table("sample")
-        self.log = self._load_table("log")
-        self.map = self._load_table("map")
-        self.instance = self._load_table("instance")
-        self.category = self._load_table("category")
-        self.sensor = self._load_table("sensor")
-        self.calibrated_sensor = self._load_table("calibrated_sensor")
-
-        self.sample_by_token = {record["token"]: record for record in self.sample}
-        self.scene_by_token = {record["token"]: record for record in self.scene}
-        self.log_by_token = {record["token"]: record for record in self.log}
-        self.category_by_token = {record["token"]: record for record in self.category}
-        self.instance_by_token = {record["token"]: record for record in self.instance}
-        self.sensor_by_token = {record["token"]: record for record in self.sensor}
-        self.calibrated_sensor_by_token = {
-            record["token"]: record
-            for record in self.calibrated_sensor
-        }
-
-        self.scene_sample_tokens = {}
-        self.scene_sample_timestamps = {}
-        self.scene_location = {}
+        # Index: one reference per (scene, window center).
         self.samples = self._build_index(scenario_ids)
 
-    def _resolve_sample_obs_len(self, sample_obs_len):
-        if sample_obs_len is None:
-            sample_obs_len = self.obs_len
-        sample_obs_len = int(sample_obs_len)
-        if sample_obs_len < 2:
-            raise ValueError("sample_obs_len must be at least 2.")
-        if sample_obs_len > self.obs_len:
-            raise ValueError("sample_obs_len cannot be greater than obs_len.")
-        return sample_obs_len
+    @staticmethod
+    def _resolve_max_scenarios(max_scenarios):
+        """
+        Validate the optional cap on number of indexed scenes.
 
-    def _resolve_min_future_len(self, min_future_len):
-        min_future_len = int(min_future_len)
-        if min_future_len < 1:
-            raise ValueError("min_future_len must be at least 1.")
-        if min_future_len > self.pred_len:
-            raise ValueError("min_future_len cannot be greater than pred_len.")
-        return min_future_len
+        Args:
+            max_scenarios (int or None): Requested cap, or None for no cap.
 
-    def _resolve_version(self, version):
-        if version:
-            version = str(version)
-            if (self.root / version).is_dir():
-                return version
-            raise FileNotFoundError(f"Requested nuScenes version not found: {self.root / version}")
+        Returns:
+            int or None: The validated positive cap, or None.
 
-        candidates = []
-        if self.split in {"mini_train", "mini_val"}:
-            candidates.append("v1.0-mini")
-        elif self.split == "test":
-            candidates.extend(["v1.0-test", "v1.0-trainval"])
-        else:
-            candidates.extend(["v1.0-trainval", "v1.0-mini"])
+        Raises:
+            ValueError: If a non-positive cap is given.
+        """
+        if max_scenarios is None:
+            return None
+        max_scenarios = int(max_scenarios)
+        if max_scenarios <= 0:
+            raise ValueError("max_scenarios must be positive.")
+        return max_scenarios
 
-        for candidate in candidates:
-            if (self.root / candidate).is_dir():
-                return candidate
+    @staticmethod
+    def _default_version(split):
+        """
+        Choose a nuScenes version folder from the split name.
 
-        available = sorted(path.name for path in self.root.glob("v*.0-*") if path.is_dir())
-        if available:
-            return available[0]
-        raise FileNotFoundError(f"Could not find a nuScenes metadata folder under {self.root}")
+        Args:
+            split (str): The split name.
 
-    def _load_table(self, name):
-        path = self.table_root / f"{name}.json"
-        if not path.is_file():
-            raise FileNotFoundError(f"Missing nuScenes table: {path}")
-        return _read_json(path)
+        Returns:
+            str: A nuScenes version string.
+        """
+        if split.startswith("mini"):
+            return "v1.0-mini"
+        if split == "test":
+            return "v1.0-test"
+        return "v1.0-trainval"
 
-    def _build_index(self, scenario_ids=None):
-        scenario_ids = {str(value) for value in scenario_ids} if scenario_ids is not None else None
-        split_scene_names = self._split_scene_names()
-        samples = []
-        scene_count = 0
+    def _load_devkit(self):
+        """
+        Instantiate the nuScenes devkit for the configured version.
 
-        for scene in self.scene:
-            scene_name = str(scene.get("name"))
-            scene_token = str(scene.get("token"))
-            if split_scene_names is not None and scene_name not in split_scene_names:
-                continue
-            if scenario_ids is not None and scene_name not in scenario_ids and scene_token not in scenario_ids:
-                continue
+        Args:
+            None
 
-            sample_tokens = self._sample_tokens_for_scene(scene)
-            if not sample_tokens:
-                continue
+        Returns:
+            NuScenes: A loaded devkit instance.
 
-            current_indices = list(self._window_current_indices(len(sample_tokens)))
-            if not current_indices:
-                continue
+        Raises:
+            ImportError: If the nuScenes devkit is not installed.
+        """
+        try:
+            from nuscenes.nuscenes import NuScenes
+        except ImportError as exc:
+            raise ImportError(
+                "NuScenesDataset requires the nuScenes devkit. "
+                "Install it with: pip install nuscenes-devkit"
+            ) from exc
+        return NuScenes(version=self.version, dataroot=str(self.root), verbose=False)
 
-            self.scene_sample_tokens[scene_token] = sample_tokens
-            self.scene_sample_timestamps[scene_token] = [
-                int((self.sample_by_token.get(token) or {}).get("timestamp", idx))
-                for idx, token in enumerate(sample_tokens)
-            ]
-            self.scene_location[scene_token] = self._location_for_scene(scene)
-
-            for window_id, current_idx in enumerate(current_indices):
-                samples.append({
-                    "scene_token": scene_token,
-                    "scene_name": scene_name,
-                    "scene_id": scene_name,
-                    "scenario_id": scene_name,
-                    "current_idx": int(current_idx),
-                    "window_id": int(window_id),
-                })
-
-            scene_count += 1
-            if self.max_scenarios is not None and scene_count >= self.max_scenarios:
-                break
-
-        return samples
+    # ------------------------------------------------------------------ #
+    # Indexing                                                           #
+    # ------------------------------------------------------------------ #
 
     def _split_scene_names(self):
-        if self.split in {"all", "trainval"}:
+        """
+        Return the set of scene names in the configured split.
+
+        Args:
+            None
+
+        Returns:
+            set[str] or None: Scene names for the split, or None to use every
+                scene loaded in this version.
+        """
+        try:
+            from nuscenes.utils.splits import create_splits_scenes
+        except ImportError:
             return None
-        splits = self._load_devkit_scene_splits()
-        if self.split in splits:
-            return set(splits[self.split])
-        return None
-
-    def _load_devkit_scene_splits(self):
-        package_dirs = list(getattr(self._devkit_spec, "submodule_search_locations", []) or [])
-        if not package_dirs:
-            return {}
-
-        splits_path = Path(package_dirs[0]) / "utils" / "splits.py"
-        if not splits_path.is_file():
-            return {}
-
-        wanted = {"train_detect", "train_track", "train", "val", "test", "mini_train", "mini_val"}
-        env = {"list": list, "sorted": sorted, "set": set}
-        out = {}
-        tree = ast.parse(splits_path.read_text())
-        for node in tree.body:
-            if not isinstance(node, ast.Assign):
-                continue
-            names = [target.id for target in node.targets if isinstance(target, ast.Name)]
-            if not names or names[0] not in wanted:
-                continue
-            value = eval(compile(ast.Expression(node.value), str(splits_path), "eval"), {"__builtins__": {}}, env)
-            env[names[0]] = value
-            out[names[0]] = value
-        return out
+        splits = create_splits_scenes()
+        return set(splits.get(self.split, [])) or None
 
     def _sample_tokens_for_scene(self, scene):
-        token = scene.get("first_sample_token")
-        last = scene.get("last_sample_token")
-        sample_tokens = []
-        seen = set()
-        while token and token not in seen:
-            seen.add(token)
-            sample_tokens.append(token)
-            if token == last:
-                break
-            sample = self.sample_by_token.get(token)
-            token = sample.get("next") if sample else ""
-        return sample_tokens
+        """
+        Walk a scene's linked list of sample (key-frame) tokens in order.
 
-    def _location_for_scene(self, scene):
-        log = self.log_by_token.get(scene.get("log_token")) or {}
-        return log.get("location")
+        Args:
+            scene (dict): A nuScenes scene record.
 
-    def _window_current_indices(self, num_steps):
-        if num_steps < self.sample_obs_len:
+        Returns:
+            list[str]: Ordered sample tokens for the scene.
+        """
+        tokens = []
+        token = scene["first_sample_token"]
+        while token:
+            tokens.append(token)
+            token = self.nusc.get("sample", token)["next"]
+        return tokens
+
+    def _build_index(self, scenario_ids):
+        """
+        Build the sample index: one reference per (scene, window center).
+
+        Args:
+            scenario_ids (Iterable[str] or None): Restrict to these scene names,
+                or None for all scenes in the split.
+
+        Returns:
+            list[dict]: Sample references with "scene_token", "scene_name",
+                "sample_tokens", and "current_index".
+        """
+        split_names = self._split_scene_names()
+        wanted_ids = {str(s) for s in scenario_ids} if scenario_ids is not None else None
+
+        scenes = []
+        for scene in sorted(self.nusc.scene, key=lambda s: s["name"]):
+            name = scene["name"]
+            if split_names is not None and name not in split_names:
+                continue
+            if wanted_ids is not None and name not in wanted_ids:
+                continue
+            scenes.append(scene)
+
+        scenes = self.select_fraction(scenes)
+        if self.max_scenarios is not None:
+            scenes = scenes[: self.max_scenarios]
+
+        samples = []
+        for scene in scenes:
+            sample_tokens = self._sample_tokens_for_scene(scene)
+            centers = self._scene_window_centers(len(sample_tokens))
+            for current_index in centers:
+                samples.append({
+                    "scene_token": scene["token"],
+                    "scenario_id": scene["name"],
+                    "scene_name": scene["name"],
+                    "sample_tokens": sample_tokens,
+                    "current_index": current_index,
+                })
+        return samples
+
+    def _scene_window_centers(self, num_scenes):
+        """
+        Window-center indices for a scene of `num_scenes` key frames.
+
+        Args:
+            num_scenes (int): Number of key frames in the scene.
+
+        Returns:
+            list[int]: Valid current-scene indices for this scene.
+        """
+        if self.has_future:
+            return self.window_current_indices(num_scenes)
+        if num_scenes < self.sample_obs_len:
             return []
-        if self.has_future:
-            required_future_len = self.min_future_len if self.allow_partial_future else self.pred_len
-            if num_steps < self.sample_obs_len + required_future_len:
-                return []
-            last_current_idx = num_steps - required_future_len - 1
-        else:
-            last_current_idx = num_steps - 1
-        return range(self.min_obs, last_current_idx + 1, self.sliding_window)
+        return list(range(self.num_past, num_scenes, self.sliding_window))
 
-    def __len__(self):
-        return len(self.samples)
+    # ------------------------------------------------------------------ #
+    # Sample construction                                                #
+    # ------------------------------------------------------------------ #
 
-    def __getitem__(self, idx):
-        sample_ref = self.samples[idx]
-        scene_token = sample_ref["scene_token"]
-        scene = self.scene_by_token[scene_token]
-        sample_tokens = self.scene_sample_tokens[scene_token]
-        timestamps = self.scene_sample_timestamps[scene_token]
-        current_idx = int(sample_ref["current_idx"])
-        current_sample_token = sample_tokens[current_idx]
-        current_sample = self.sample_by_token[current_sample_token]
+    def _build_sample(self, sample_ref):
+        """
+        Build the output sample for one window of one scene.
 
-        past_indices = list(range(current_idx - self.min_obs, current_idx))
-        if self.has_future:
-            future_stop = min(len(sample_tokens), current_idx + self.pred_len + 1)
-            future_indices = list(range(current_idx + 1, future_stop))
-        else:
-            future_indices = [current_idx for _ in range(self.pred_len)]
+        Args:
+            sample_ref (dict): A sample reference (see `_build_index`).
 
-        annotation_cache = self._load_scene_annotation_cache(scene_token)
-        sensor_cache = self._load_scene_sensor_cache(scene_token) if self.load_sensors else None
-        sensors_data, ego_state = self._build_sensors_data(current_sample_token, sensor_cache)
+        Returns:
+            dict: The unified output sample.
+        """
+        sample_tokens = sample_ref["sample_tokens"]
+        current_index = sample_ref["current_index"]
 
+        past_idx = self.past_indices(current_index)
+        future_idx = self.future_indices(len(sample_tokens), current_index) if self.has_future else []
+        if self.has_future and future_idx is None:
+            future_idx = []
+        window_idx = past_idx + [current_index] + future_idx
+
+        # Gather annotations per tracked instance across the window, plus the
+        # per-scene timestamps used for velocity finite-differencing.
+        tracks, timestamps = self._collect_tracks(sample_tokens, window_idx)
+
+        num_past = len(past_idx)
         objects = []
-        for instance_token, track in annotation_cache["tracks"].items():
+        for instance_token, ann_by_index in tracks.items():
             obj = self._build_object(
-                scene=scene,
-                instance_token=instance_token,
-                track=track,
-                past_indices=past_indices,
-                current_idx=current_idx,
-                future_indices=future_indices,
-                timestamps=timestamps,
+                instance_token, ann_by_index, past_idx, current_index, future_idx, timestamps
             )
             if obj is not None:
                 objects.append(obj)
 
-        if ego_state is None:
-            ego_state = self._ego_state_from_objects(objects)
-
-        map_data = self._build_map_data(scene, ego_state=ego_state, objects=objects)
+        current_token = sample_tokens[current_index]
+        ego_state = self._ego_state(current_token)
+        sensors_data = self._sensors_data(current_token)
 
         return {
-            "sample_id": f"nuscenes_{self.split}_{scene['name']}_{current_idx:03d}",
-            "scenario_id": scene["name"],
-            "scene_id": scene["name"],
-            "frame": current_idx,
-            "timestamp": float(current_sample.get("timestamp", 0)) * 1e-6,
+            "sample_id": f"nuscenes_{self.split}_{sample_ref['scene_name']}_{current_index:03d}",
+            "scenario_id": sample_ref["scene_name"],
+            "scene_id": str(current_index),
             "ego_state": ego_state,
             "sensors_data": sensors_data,
-            "map_data": map_data,
-            "has_future": self.has_future,
+            "map_data": self._build_map_data(sample_ref, ego_state, objects) if self.load_map else None,
             "metadata": {
-                "dataset": "nuscenes",
+                "dataset": self.DATASET_NAME,
                 "version": self.version,
-                "source_scene_id": scene["name"],
-                "scene_token": scene_token,
-                "sample_token": current_sample_token,
-                "location": self.scene_location.get(scene_token),
-                "frame_index": current_idx,
-                "window_id": int(sample_ref["window_id"]),
-                "description": scene.get("description"),
+                "scene_token": sample_ref["scene_token"],
+                "sample_token": current_token,
             },
             "objects": objects,
         }
 
-    def _load_scene_annotation_cache(self, scene_token):
-        cached = self._annotation_cache.get(scene_token)
-        if cached is not None:
-            self._annotation_cache.move_to_end(scene_token)
-            return cached
+    def _collect_tracks(self, sample_tokens, window_idx):
+        """
+        Collect dynamic-agent annotations for the window, keyed by instance.
 
-        sample_tokens = self.scene_sample_tokens[scene_token]
-        sample_token_set = set(sample_tokens)
-        sample_index = {token: idx for idx, token in enumerate(sample_tokens)}
-        tracks = defaultdict(dict)
-        table_path = self.table_root / "sample_annotation.json"
+        Args:
+            sample_tokens (list[str]): All sample tokens of the scene.
+            window_idx (list[int]): The scene indices in this window.
 
-        for ann in iter_json_objects_matching(table_path, "sample_token", sample_token_set):
-            token = ann.get("sample_token")
-            if token not in sample_token_set:
-                continue
+        Returns:
+            tuple:
+                tracks (dict[str, dict[int, dict]]): instance_token ->
+                    {scene_index: annotation record (with "category_name")}.
+                timestamps (dict[int, float]): scene_index -> timestamp seconds.
+        """
+        tracks = {}
+        timestamps = {}
+        for index in window_idx:
+            sample = self.nusc.get("sample", sample_tokens[index])
+            timestamps[index] = float(sample["timestamp"]) * 1e-6
+            for ann_token in sample["anns"]:
+                ann = self.nusc.get("sample_annotation", ann_token)
+                category_name = ann["category_name"]
+                if not _is_dynamic_agent(category_name):
+                    continue
+                tracks.setdefault(ann["instance_token"], {})[index] = ann
+        return tracks, timestamps
 
-            instance_token = ann.get("instance_token")
-            category_name = self._category_name(instance_token)
-            if not _category_is_dynamic_agent(category_name):
-                continue
+    def _build_object(self, instance_token, ann_by_index, past_idx, current_index, future_idx, timestamps):
+        """
+        Build one output object from an instance's annotations across the window.
 
-            ann = dict(ann)
-            ann["category_name"] = category_name
-            tracks[instance_token][sample_index[token]] = ann
+        Args:
+            instance_token (str): The instance (track) token.
+            ann_by_index (dict[int, dict]): scene_index -> annotation record.
+            past_idx (list[int]): Past-scene indices (current excluded).
+            current_index (int): Current-scene index.
+            future_idx (list[int]): Candidate future-scene indices.
+            timestamps (dict[int, float]): scene_index -> timestamp seconds.
 
-        value = {"tracks": dict(tracks)}
-        self._remember_cache(self._annotation_cache, scene_token, value)
-        return value
+        Returns:
+            dict or None: The output object, or None if the instance is missing
+                a required past/current annotation. Future is truncated at the
+                first missing index.
+        """
+        # Past and current presence are mandatory.
+        for index in past_idx + [current_index]:
+            if index not in ann_by_index:
+                return None
 
-    def _load_scene_sensor_cache(self, scene_token):
-        cached = self._sensor_cache.get(scene_token)
-        if cached is not None:
-            self._sensor_cache.move_to_end(scene_token)
-            return cached
+        # Keep future up to the first missing index.
+        kept_future = []
+        for index in future_idx:
+            if index not in ann_by_index:
+                break
+            kept_future.append(index)
 
-        sample_tokens = self.scene_sample_tokens[scene_token]
-        sample_token_set = set(sample_tokens)
-        records_by_sample = defaultdict(dict)
-        ego_pose_tokens = set()
-        sample_data_path = self.table_root / "sample_data.json"
-
-        for record in iter_json_objects_matching(sample_data_path, "sample_token", sample_token_set):
-            sample_token = record.get("sample_token")
-            if sample_token not in sample_token_set or not bool(record.get("is_key_frame")):
-                continue
-            channel = self._sample_data_channel(record)
-            if channel not in SENSOR_CHANNELS:
-                continue
-            records_by_sample[sample_token][channel] = record
-            ego_pose_token = record.get("ego_pose_token")
-            if ego_pose_token:
-                ego_pose_tokens.add(ego_pose_token)
-
-        ego_poses = {}
-        if ego_pose_tokens:
-            ego_pose_path = self.table_root / "ego_pose.json"
-            for record in iter_json_objects_matching(ego_pose_path, "token", ego_pose_tokens):
-                token = record.get("token")
-                if token in ego_pose_tokens:
-                    ego_poses[token] = record
-                    if len(ego_poses) >= len(ego_pose_tokens):
-                        break
-
-        value = {
-            "sample_data_by_sample": dict(records_by_sample),
-            "ego_pose_by_token": ego_poses,
-        }
-        self._remember_cache(self._sensor_cache, scene_token, value)
-        return value
-
-    def _remember_cache(self, cache, key, value):
-        if self.scene_cache_size <= 0:
-            return
-        cache[key] = value
-        cache.move_to_end(key)
-        while len(cache) > self.scene_cache_size:
-            cache.popitem(last=False)
-
-    def _sample_data_channel(self, record):
-        calibrated = self.calibrated_sensor_by_token.get(record.get("calibrated_sensor_token")) or {}
-        sensor = self.sensor_by_token.get(calibrated.get("sensor_token")) or {}
-        return sensor.get("channel")
-
-    def _category_name(self, instance_token):
-        instance = self.instance_by_token.get(instance_token) or {}
-        category = self.category_by_token.get(instance.get("category_token")) or {}
-        return category.get("name", "unknown")
-
-    def _build_sensors_data(self, sample_token, sensor_cache):
-        if not sensor_cache:
-            return {}, None
-
-        records = sensor_cache["sample_data_by_sample"].get(sample_token) or {}
-        ego_poses = sensor_cache["ego_pose_by_token"]
-        lidar_record = records.get("LIDAR_TOP")
-        primary_record = lidar_record or next(iter(records.values()), None)
-        ego_pose = ego_poses.get(primary_record.get("ego_pose_token")) if primary_record else None
-        ego_state = self._ego_state_from_pose(ego_pose)
-
-        images = {}
-        for channel in CAMERA_CHANNELS:
-            record = records.get(channel)
-            if record is not None:
-                images[channel] = str(self.root / record["filename"])
-
-        sensors_data = {
-            "dataset": "nuscenes",
-            "sample_token": sample_token,
-            "images": images,
-            "ego_state": ego_state,
-        }
-        if "CAM_FRONT" in images:
-            sensors_data["image"] = images["CAM_FRONT"]
-        elif images:
-            sensors_data["image"] = next(iter(images.values()))
-
-        if lidar_record is not None:
-            sensors_data["lidar"] = str(self.root / lidar_record["filename"])
-            sensors_data["lidar_pose"] = self._sensor_global_pose(lidar_record, ego_poses)
-
-        return sensors_data, ego_state
-
-    def _ego_state_from_pose(self, ego_pose):
-        if not ego_pose:
-            return None
-        translation = ego_pose.get("translation") or [0.0, 0.0, 0.0]
-        yaw = _yaw_from_quaternion(ego_pose.get("rotation"))
-        center = [float(translation[0]), float(translation[1])]
-        return {
-            "position": center,
-            "center": center,
-            "z": float(translation[2]) if len(translation) > 2 else 0.0,
-            "size": list(NUSCENES_EGO_VEHICLE_SIZE),
-            "size_source": "nuscenes_visual_default",
-            "heading": yaw,
-            "yaw": yaw,
-            "z_is_bottom": True,
-        }
-
-    def _sensor_global_pose(self, sample_data_record, ego_poses):
-        ego_pose = ego_poses.get(sample_data_record.get("ego_pose_token"))
-        calibrated = self.calibrated_sensor_by_token.get(sample_data_record.get("calibrated_sensor_token"))
-        if ego_pose is None or calibrated is None:
-            return None
-
-        ego_q = self.Quaternion(ego_pose["rotation"])
-        sensor_q = self.Quaternion(calibrated["rotation"])
-        ego_t = np.asarray(ego_pose["translation"], dtype=float)
-        sensor_t = np.asarray(calibrated["translation"], dtype=float)
-        global_t = ego_t + ego_q.rotate(sensor_t)
-        global_q = ego_q * sensor_q
-        yaw = float(global_q.yaw_pitch_roll[0])
-        return {
-            "position": [float(global_t[0]), float(global_t[1])],
-            "center": [float(global_t[0]), float(global_t[1])],
-            "z": float(global_t[2]),
-            "rotation_matrix": np.asarray(global_q.rotation_matrix, dtype=float).tolist(),
-            "heading": yaw,
-            "yaw": yaw,
-            "z_is_bottom": False,
-        }
-
-    def _build_object(self, scene, instance_token, track, past_indices, current_idx, future_indices, timestamps):
-        needed = list(past_indices) + [current_idx]
-        if any(idx not in track for idx in needed):
-            return None
-        future_indices = self._object_future_indices(track, future_indices)
-        if future_indices is None:
-            return None
-
-        current_ann = track[current_idx]
-        category_name = current_ann.get("category_name", self._category_name(instance_token))
-        current_state = self._annotation_state(track, current_idx, timestamps)
+        current_ann = ann_by_index[current_index]
+        raw_class = current_ann["category_name"]
 
         return {
-            "track_id": f"{scene['name']}#{instance_token}",
-            "agent_class": category_name,
+            "track_id": instance_token,
+            "agent_class": to_canonical(raw_class, self.DATASET_NAME),
             "target_agent": True,
             "use_as_context": True,
             "use_as_past": True,
-            "past_traj": [
-                _safe_xy(track[idx].get("translation"))
-                for idx in past_indices
-            ],
-            "past_heading": [
-                _yaw_from_quaternion(track[idx].get("rotation"))
-                for idx in past_indices
-            ],
-            "past_velocity": [
-                self._track_velocity(track, idx, timestamps)
-                for idx in past_indices
-            ],
-            "current_state": current_state,
-            "future_traj": [
-                _safe_xy(track[idx].get("translation"))
-                for idx in future_indices
-            ],
-            "future_heading": [
-                _yaw_from_quaternion(track[idx].get("rotation"))
-                for idx in future_indices
-            ],
-            "future_velocity": [
-                self._track_velocity(track, idx, timestamps)
-                for idx in future_indices
-            ],
-            "metadata": {
-                "class": category_name,
-                "category": category_name,
-                "instance_token": instance_token,
-                "annotation_token": current_ann.get("token"),
-                "num_lidar_pts": current_ann.get("num_lidar_pts"),
-                "num_radar_pts": current_ann.get("num_radar_pts"),
+            "past_traj": [self._center(ann_by_index[i]) for i in past_idx],
+            "past_heading": [_yaw_from_quaternion(ann_by_index[i]["rotation"]) for i in past_idx],
+            "past_velocity": [self._velocity(ann_by_index, i, timestamps) for i in past_idx],
+            "current_state": {
+                "center": self._center(current_ann),
+                "heading": _yaw_from_quaternion(current_ann["rotation"]),
+                "velocity": self._velocity(ann_by_index, current_index, timestamps),
+                "bbox": [
+                    float(current_ann["translation"][0]),
+                    float(current_ann["translation"][1]),
+                    float(current_ann["translation"][2]),
+                    float(current_ann["size"][1]),   # length (nuScenes size is [w, l, h])
+                    float(current_ann["size"][0]),   # width
+                    float(current_ann["size"][2]),   # height
+                ],
             },
-        }
-
-    def _object_future_indices(self, track, candidate_indices):
-        if not self.has_future:
-            return list(candidate_indices)
-
-        if not self.allow_partial_future:
-            future_indices = list(candidate_indices)
-            if len(future_indices) != self.pred_len:
-                return None
-            if any(idx not in track for idx in future_indices):
-                return None
-            return future_indices
-
-        future_indices = []
-        for idx in candidate_indices:
-            if idx not in track:
-                break
-            future_indices.append(idx)
-            if len(future_indices) >= self.pred_len:
-                break
-        if len(future_indices) < self.min_future_len:
-            return None
-        return future_indices
-
-    def _annotation_state(self, track, idx, timestamps):
-        ann = track[idx]
-        center = _safe_xy(ann.get("translation"))
-        translation = ann.get("translation") or [0.0, 0.0, 0.0]
-        heading = _yaw_from_quaternion(ann.get("rotation"))
-        size = _box_size_from_nuscenes(ann.get("size"))
-        velocity = self._track_velocity(track, idx, timestamps)
-        return {
-            "center": center,
-            "bbox": None,
-            "heading": heading,
-            "yaw": heading,
-            "velocity": velocity,
-            "z": float(translation[2]) if len(translation) > 2 else 0.0,
-            "z_is_bottom": False,
-            "size": size,
-            "state": {
-                "z": float(translation[2]) if len(translation) > 2 else 0.0,
-                "z_is_bottom": False,
-                "heading": heading,
-                "yaw": heading,
-                "velocity": velocity,
-                "speed": float(math.hypot(*velocity)),
-                "size": size,
+            "future_traj": [self._center(ann_by_index[i]) for i in kept_future],
+            "future_heading": [_yaw_from_quaternion(ann_by_index[i]["rotation"]) for i in kept_future],
+            "future_velocity": [self._velocity(ann_by_index, i, timestamps) for i in kept_future],
+            "metadata": {
+                "raw_class": raw_class,
+                "instance_token": instance_token,
             },
         }
 
     @staticmethod
-    def _track_velocity(track, idx, timestamps):
-        current = _safe_xy(track[idx].get("translation"))
-        if current is None:
-            return [0.0, 0.0]
+    def _center(ann):
+        """
+        Return an annotation's global [x, y] center.
 
-        keys = sorted(track.keys())
-        prev_idx = max((key for key in keys if key < idx), default=None)
-        next_idx = min((key for key in keys if key > idx), default=None)
+        Args:
+            ann (dict): A sample_annotation record.
 
-        if prev_idx is not None and next_idx is not None:
-            a_idx, b_idx = prev_idx, next_idx
-        elif prev_idx is not None:
-            a_idx, b_idx = prev_idx, idx
-        elif next_idx is not None:
-            a_idx, b_idx = idx, next_idx
+        Returns:
+            list[float]: The [x, y] translation.
+        """
+        translation = ann["translation"]
+        return [float(translation[0]), float(translation[1])]
+
+    def _velocity(self, ann_by_index, index, timestamps):
+        """
+        Estimate velocity at `index` by central difference of positions.
+
+        Args:
+            ann_by_index (dict[int, dict]): scene_index -> annotation record.
+            index (int): The scene index to estimate velocity at.
+            timestamps (dict[int, float]): scene_index -> timestamp seconds.
+
+        Returns:
+            list[float]: The [vx, vy] velocity, or [0.0, 0.0] if it cannot be
+                estimated (isolated annotation or zero time delta).
+        """
+        indices = sorted(ann_by_index.keys())
+        prev_index = max((i for i in indices if i < index), default=None)
+        next_index = min((i for i in indices if i > index), default=None)
+
+        if prev_index is not None and next_index is not None:
+            a, b = prev_index, next_index
+        elif prev_index is not None:
+            a, b = prev_index, index
+        elif next_index is not None:
+            a, b = index, next_index
         else:
             return [0.0, 0.0]
 
-        a = _safe_xy(track[a_idx].get("translation"))
-        b = _safe_xy(track[b_idx].get("translation"))
-        if a is None or b is None:
-            return [0.0, 0.0]
-
-        dt = (float(timestamps[b_idx]) - float(timestamps[a_idx])) * 1e-6
+        pa = self._center(ann_by_index[a])
+        pb = self._center(ann_by_index[b])
+        dt = timestamps[b] - timestamps[a]
         if abs(dt) <= 1e-9:
             return [0.0, 0.0]
-        return [(b[0] - a[0]) / dt, (b[1] - a[1]) / dt]
+        return [(pb[0] - pa[0]) / dt, (pb[1] - pa[1]) / dt]
 
-    @staticmethod
-    def _ego_state_from_objects(objects):
-        centers = [
-            (obj.get("current_state") or {}).get("center")
-            for obj in objects
-            if (obj.get("current_state") or {}).get("center") is not None
-        ]
-        if not centers:
+    def _ego_state(self, sample_token):
+        """
+        Build the ego state from the LIDAR_TOP ego pose at the current sample.
+
+        Ego uses the same `state` shape as objects, accessed via
+        `ego_state["state"]["center"]`.
+
+        Args:
+            sample_token (str): The current sample token.
+
+        Returns:
+            dict or None: {"state": {"center", "heading"}}, or None if the ego
+                pose cannot be resolved.
+        """
+        sample = self.nusc.get("sample", sample_token)
+        lidar_token = sample["data"].get("LIDAR_TOP")
+        if lidar_token is None:
             return None
-        center = np.mean(np.asarray(centers, dtype=float), axis=0).tolist()
+        sample_data = self.nusc.get("sample_data", lidar_token)
+        ego_pose = self.nusc.get("ego_pose", sample_data["ego_pose_token"])
+        translation = ego_pose["translation"]
         return {
-            "position": center,
-            "center": center,
-            "z": 0.0,
-            "heading": 0.0,
-            "yaw": 0.0,
-            "z_is_bottom": False,
+            "state": {
+                "center": [float(translation[0]), float(translation[1])],
+                "heading": _yaw_from_quaternion(ego_pose["rotation"]),
+            }
         }
 
-    def _build_map_data(self, scene, ego_state=None, objects=None):
-        if not self.load_map:
+    def _sensors_data(self, sample_token):
+        """
+        Collect camera/lidar file paths for the current sample (visualization).
+
+        Args:
+            sample_token (str): The current sample token.
+
+        Returns:
+            dict: Sensor paths and optional lidar pose for world-frame rendering.
+        """
+        sample = self.nusc.get("sample", sample_token)
+        images = {}
+        for channel in CAMERA_CHANNELS:
+            token = sample["data"].get(channel)
+            if token is not None:
+                images[channel] = str(self.root / self.nusc.get("sample_data", token)["filename"])
+
+        lidar = None
+        lidar_pose = None
+        lidar_token = sample["data"].get("LIDAR_TOP")
+        if lidar_token is not None:
+            lidar_data = self.nusc.get("sample_data", lidar_token)
+            lidar = str(self.root / lidar_data["filename"])
+            lidar_pose = self._lidar_pose(lidar_data)
+
+        return {"images": images, "lidar": lidar, "lidar_pose": lidar_pose}
+
+    def _lidar_pose(self, lidar_data):
+        """
+        Build the LIDAR_TOP sensor-to-global pose for point-cloud rendering.
+
+        Args:
+            lidar_data (dict): nuScenes sample_data record for LIDAR_TOP.
+
+        Returns:
+            dict or None: {"position", "z", "rotation_matrix"} in global frame.
+        """
+        try:
+            ego_pose = self.nusc.get("ego_pose", lidar_data["ego_pose_token"])
+            calibrated = self.nusc.get("calibrated_sensor", lidar_data["calibrated_sensor_token"])
+        except (KeyError, TypeError):
             return None
 
+        ego_rotation = _rotation_matrix_from_quaternion(ego_pose.get("rotation"))
+        sensor_rotation = _rotation_matrix_from_quaternion(calibrated.get("rotation"))
+        if ego_rotation is None or sensor_rotation is None:
+            return None
+
+        try:
+            ego_translation = np.asarray(ego_pose["translation"], dtype=float).reshape(3)
+            sensor_translation = np.asarray(calibrated["translation"], dtype=float).reshape(3)
+        except (KeyError, TypeError, ValueError):
+            return None
+
+        rotation_matrix = ego_rotation @ sensor_rotation
+        translation = ego_rotation @ sensor_translation + ego_translation
+        return {
+            "position": [float(translation[0]), float(translation[1])],
+            "z": float(translation[2]),
+            "rotation_matrix": rotation_matrix.tolist(),
+        }
+
+    # ------------------------------------------------------------------ #
+    # Map data                                                           #
+    # ------------------------------------------------------------------ #
+
+    def _build_map_data(self, sample_ref, ego_state, objects):
+        """
+        Build a local nuScenes map block in the unified map_data format.
+
+        Args:
+            sample_ref (dict): A sample reference (see `_build_index`).
+            ego_state (dict or None): Current ego state.
+            objects (list[dict]): Built objects for the current sample.
+
+        Returns:
+            dict: A structured `map_data` payload.
+        """
         center = self._map_center(ego_state, objects or [])
-        map_name = self.scene_location.get(scene["token"]) or self._location_for_scene(scene)
+        location = self._scene_location(sample_ref.get("scene_token"))
         map_data = {
             "available": False,
-            "type": "hd_map",
             "coordinate_frame": "global",
-            "map_name": map_name,
-            "center": center,
-            "radius": self.map_radius,
-            "vector": None,
+            "lanes": [],
+            "polygons": [],
+            "polylines": [],
             "source": {
-                "dataset": "nuscenes",
-                "scene": scene.get("name"),
-                "map_name": map_name,
-                "vector_map": None,
+                "dataset": self.DATASET_NAME,
+                "map_name": location,
+                "map_root": str(self.root / "maps" / "expansion"),
             },
         }
 
-        if center is None or not map_name:
+        if center is None or location is None:
             return map_data
 
-        map_path = self.root / "maps" / "expansion" / f"{map_name}.json"
-        map_data["source"]["vector_map"] = str(map_path)
-        if not map_path.is_file():
+        nusc_map = self._load_map(location)
+        if nusc_map is None:
+            error = self._map_errors.get(location)
+            if error:
+                map_data["source"]["error"] = error
             return map_data
 
-        cache_key = self._map_cache_key(map_name, center)
-        cached = self._map_data_cache.get(cache_key)
-        if cached is not None:
-            self._map_data_cache.move_to_end(cache_key)
-            return cached
-
-        vector = self._build_local_vector_map(map_name, center)
+        vector = self._build_local_vector_map(nusc_map, center)
         if self._has_vector_content(vector):
             map_data["available"] = True
-            map_data["vector"] = vector
-
-        self._remember_cache(self._map_data_cache, cache_key, map_data)
+            map_data["lanes"] = vector["lanes"]
+            map_data["polygons"] = vector["polygons"]
+            map_data["polylines"] = vector["polylines"]
         return map_data
 
-    def _map_cache_key(self, map_name, center):
+    def _scene_location(self, scene_token):
+        """
+        Resolve the nuScenes map location for a scene.
+
+        Args:
+            scene_token (str): nuScenes scene token.
+
+        Returns:
+            str or None: Map name such as "boston-seaport".
+        """
+        if scene_token is None:
+            return None
+        try:
+            scene = self.nusc.get("scene", scene_token)
+            log = self.nusc.get("log", scene["log_token"])
+        except (KeyError, TypeError):
+            return None
+        return log.get("location")
+
+    def _load_map(self, location):
+        """
+        Load and cache a nuScenes vector map for `location`.
+
+        Args:
+            location (str): nuScenes map name.
+
+        Returns:
+            NuScenesMap or None: Cached map object, or None if unavailable.
+        """
+        if location in self._map_cache:
+            return self._map_cache[location]
+
+        try:
+            from nuscenes.map_expansion.map_api import NuScenesMap
+
+            self._map_cache[location] = NuScenesMap(
+                dataroot=str(self.root),
+                map_name=location,
+            )
+        except Exception as exc:
+            self._map_cache[location] = None
+            self._map_errors[location] = str(exc)
+        return self._map_cache[location]
+
+    def _build_local_vector_map(self, nusc_map, center):
+        """
+        Query and convert local nuScenes map records around `center`.
+
+        Args:
+            nusc_map (NuScenesMap): Loaded nuScenes map API object.
+            center (Sequence[float]): [x, y] map center.
+
+        Returns:
+            dict: Unified lanes, polygons, and polylines.
+        """
         center = np.asarray(center[:2], dtype=float)
-        step = max(self.map_radius * 0.5, 25.0)
-        tile = np.floor(center / step).astype(np.int64)
-        return (map_name, round(float(self.map_radius), 3), int(tile[0]), int(tile[1]))
+        if center.shape[0] < 2 or not np.isfinite(center[:2]).all():
+            return None
+
+        records = nusc_map.get_records_in_radius(
+            float(center[0]),
+            float(center[1]),
+            self.COARSE_MAP_RADIUS_METERS,
+            [
+                "lane",
+                "lane_connector",
+                "road_divider",
+                "lane_divider",
+                "ped_crossing",
+                "drivable_area",
+                "road_segment",
+            ],
+            mode="intersect",
+        )
+
+        lanes = self._build_map_lanes(nusc_map, records)
+        road_lines = self._build_map_lines(
+            nusc_map,
+            records,
+            ("road_divider", "lane_divider"),
+            "road_line",
+        )
+        road_edges = self._build_map_polygons(
+            nusc_map,
+            records,
+            "road_segment",
+            "road_edge",
+            as_polyline=True,
+        )
+        crosswalks = self._build_map_polygons(nusc_map, records, "ped_crossing", "crosswalk")
+        driveable_areas = self._build_map_polygons(
+            nusc_map,
+            records,
+            "drivable_area",
+            "drivable_area",
+        )
+
+        return {
+            "lanes": lanes,
+            "polygons": crosswalks + driveable_areas,
+            "polylines": road_lines + road_edges,
+        }
+
+    def _build_map_lanes(self, nusc_map, records):
+        """
+        Build lane centerline records from nuScenes lane/lane_connector tokens.
+
+        Args:
+            nusc_map (NuScenesMap): Loaded map API object.
+            records (dict): Layer tokens from `get_records_in_radius`.
+
+        Returns:
+            list[dict]: Unified lane records with centerline geometry.
+        """
+        tokens = list(records.get("lane") or []) + list(records.get("lane_connector") or [])
+        lanes = []
+        for token, points in nusc_map.discretize_lanes(tokens, self.LANE_RESOLUTION_METERS).items():
+            polyline = self._xy_list(points)
+            if len(polyline) < 2:
+                continue
+            lanes.append({
+                "id": str(token),
+                "centerline": polyline,
+                "predecessors": [],
+                "successors": [],
+                "left_neighbor": None,
+                "right_neighbor": None,
+                "is_intersection": None,
+                "has_traffic_control": None,
+                "turn_direction": None,
+            })
+            if len(lanes) >= self.MAX_MAP_POLYLINES:
+                break
+        return lanes
+
+    def _build_map_lines(self, nusc_map, records, layer_names, output_type):
+        """
+        Build line layer records.
+
+        Args:
+            nusc_map (NuScenesMap): Loaded map API object.
+            records (dict): Layer tokens from `get_records_in_radius`.
+            layer_names (Iterable[str]): nuScenes line layer names.
+            output_type (str): Unified polyline type.
+
+        Returns:
+            list[dict]: Line records with polyline geometry.
+        """
+        lines = []
+        for layer_name in layer_names:
+            for token in records.get(layer_name) or []:
+                record = nusc_map.get(layer_name, token)
+                polyline = self._line_xy(nusc_map, record.get("line_token"))
+                if len(polyline) < 2:
+                    continue
+                lines.append({
+                    "id": str(token),
+                    "type": output_type,
+                    "polyline": polyline,
+                })
+                if len(lines) >= self.MAX_MAP_POLYLINES:
+                    return lines
+        return lines
+
+    def _build_map_polygons(self, nusc_map, records, layer_name, output_type, as_polyline=False):
+        """
+        Build polygon layer records.
+
+        Args:
+            nusc_map (NuScenesMap): Loaded map API object.
+            records (dict): Layer tokens from `get_records_in_radius`.
+            layer_name (str): nuScenes polygon layer name.
+            output_type (str): Unified geometry type.
+            as_polyline (bool): Store geometry under `polyline` instead of
+                `polygon` for layers rendered as lines.
+
+        Returns:
+            list[dict]: Polygon records.
+        """
+        items = []
+        for token in records.get(layer_name) or []:
+            record = nusc_map.get(layer_name, token)
+            for polygon in self._record_polygons(nusc_map, record, layer_name):
+                if len(polygon) < 3:
+                    continue
+                key = "polyline" if as_polyline else "polygon"
+                items.append({
+                    "id": str(token),
+                    "type": output_type,
+                    key: polygon,
+                })
+                if len(items) >= self.MAX_MAP_POLYLINES:
+                    return items
+        return items
+
+    def _record_polygons(self, nusc_map, record, layer_name):
+        """
+        Extract polygon coordinate lists from a nuScenes map record.
+
+        Args:
+            nusc_map (NuScenesMap): Loaded map API object.
+            record (dict): Map layer record.
+            layer_name (str): nuScenes polygon layer name.
+
+        Returns:
+            list[list[list[float]]]: Polygon exterior coordinates.
+        """
+        if layer_name == "drivable_area":
+            polygon_tokens = record.get("polygon_tokens") or []
+        else:
+            polygon_tokens = [record.get("polygon_token")]
+
+        polygons = []
+        for polygon_token in polygon_tokens:
+            if polygon_token is None:
+                continue
+            polygon = self._polygon_xy(nusc_map.extract_polygon(polygon_token))
+            if len(polygon) >= 3:
+                polygons.append(polygon)
+        return polygons
+
+    def _line_xy(self, nusc_map, line_token):
+        """
+        Extract line coordinates from a nuScenes line token.
+
+        Args:
+            nusc_map (NuScenesMap): Loaded map API object.
+            line_token (str): Map line token.
+
+        Returns:
+            list[list[float]]: XY coordinates.
+        """
+        if line_token is None:
+            return []
+        line = nusc_map.extract_line(line_token)
+        return self._xy_list(line.coords)
+
+    @staticmethod
+    def _polygon_xy(polygon):
+        """
+        Convert a shapely polygon exterior to an XY list.
+
+        Args:
+            polygon: Shapely Polygon.
+
+        Returns:
+            list[list[float]]: Closed exterior coordinates.
+        """
+        if polygon is None or polygon.is_empty:
+            return []
+        return NuScenesDataset._xy_list(polygon.exterior.coords)
+
+    @staticmethod
+    def _xy_list(points):
+        """
+        Convert a sequence of XY/XYZ points to a finite XY list.
+
+        Args:
+            points: Sequence of coordinate points.
+
+        Returns:
+            list[list[float]]: Finite XY coordinates.
+        """
+        points = np.asarray(points, dtype=float)
+        if points.ndim != 2 or points.shape[0] == 0 or points.shape[1] < 2:
+            return []
+        points = points[:, :2]
+        points = points[np.isfinite(points).all(axis=1)]
+        if points.shape[0] < 2:
+            return []
+        return points.tolist()
+
+    @staticmethod
+    def _has_vector_content(vector):
+        """
+        Return whether a parsed vector map holds any usable geometry.
+
+        Args:
+            vector (dict or None): Local vector map block.
+
+        Returns:
+            bool: True if at least one rendered layer has data.
+        """
+        if not isinstance(vector, dict):
+            return False
+        return any(vector.get(name) for name in ("lanes", "polygons", "polylines"))
 
     @staticmethod
     def _map_center(ego_state, objects):
+        """
+        Choose the map center: ego if available, else mean of current objects.
+
+        Args:
+            ego_state (dict or None): Current ego state.
+            objects (list[dict]): Built sample objects.
+
+        Returns:
+            list[float] or None: [x, y] center.
+        """
         if ego_state is not None:
-            center = _safe_xy(ego_state.get("position", ego_state.get("center")))
+            center = ego_state.get("state", {}).get("center")
             if center is not None:
                 return center
 
-        centers = []
-        for obj in objects:
-            center = (obj.get("current_state") or {}).get("center")
-            center = _safe_xy(center)
-            if center is not None:
-                centers.append(center)
+        centers = [
+            obj["current_state"]["center"]
+            for obj in objects
+            if obj.get("target_agent") and obj["current_state"].get("center") is not None
+        ]
+        if not centers:
+            centers = [
+                obj["current_state"]["center"]
+                for obj in objects
+                if obj["current_state"].get("center") is not None
+            ]
         if not centers:
             return None
         return np.mean(np.asarray(centers, dtype=float), axis=0).tolist()
 
-    @staticmethod
-    def _has_vector_content(vector):
-        if not isinstance(vector, dict):
-            return False
-        return any(vector.get(key) for key in (
-            "lanes",
-            "road_lines",
-            "road_edges",
-            "crosswalks",
-            "driveable_areas",
-            "stop_signs",
-        ))
+    # ------------------------------------------------------------------ #
+    # Dataset protocol                                                   #
+    # ------------------------------------------------------------------ #
 
-    def _build_local_vector_map(self, map_name, center):
-        full_map = self._load_parsed_map(map_name)
-        center = np.asarray(center[:2], dtype=float)
+    def __getitem__(self, index):
+        """
+        Read and build the sample at `index`.
 
-        vector = {}
-        for key, items in full_map.items():
-            selected = []
-            for item in items:
-                geometry = item.get("polyline") or item.get("polygon") or item.get("centerline")
-                if geometry is None and item.get("position") is not None:
-                    geometry = [item["position"]]
-                if geometry is not None and _geometry_in_patch(geometry, center, self.map_radius):
-                    selected.append(item)
-                    if len(selected) >= MAX_MAP_FEATURES_PER_LAYER:
-                        break
-            vector[key] = selected
-        return vector
+        Args:
+            index (int): Sample index in [0, len(self)).
 
-    def _load_parsed_map(self, map_name):
-        cached = self._map_json_cache.get(map_name)
-        if cached is not None:
-            self._map_json_cache.move_to_end(map_name)
-            return cached
-
-        path = self.root / "maps" / "expansion" / f"{map_name}.json"
-        parsed = self._parse_map_json(_read_json(path))
-        self._map_json_cache[map_name] = parsed
-        self._map_json_cache.move_to_end(map_name)
-        while len(self._map_json_cache) > 4:
-            self._map_json_cache.popitem(last=False)
-        return parsed
-
-    def _parse_map_json(self, data):
-        nodes = {
-            record["token"]: [float(record["x"]), float(record["y"])]
-            for record in data.get("node", [])
-        }
-        lines = {}
-        for record in data.get("line", []):
-            polyline = _clean_polyline([nodes[token] for token in record.get("node_tokens", []) if token in nodes])
-            if polyline is not None:
-                lines[record["token"]] = polyline
-
-        polygons = {}
-        for record in data.get("polygon", []):
-            polygon = _closed_polygon([nodes[token] for token in record.get("exterior_node_tokens", []) if token in nodes])
-            if polygon is not None:
-                polygons[record["token"]] = polygon
-
-        lanes = []
-        for layer_name in ("lane", "lane_connector"):
-            for record in data.get(layer_name, []):
-                polygon = polygons.get(record.get("polygon_token"))
-                if polygon is None:
-                    continue
-                lanes.append({
-                    "id": record.get("token"),
-                    "polyline": polygon,
-                    "lane_type": record.get("lane_type", layer_name),
-                    "map_feature_type": layer_name,
-                    "lane_width_meters": None,
-                })
-
-        road_lines = []
-        for layer_name in ("road_divider", "lane_divider"):
-            for record in data.get(layer_name, []):
-                polyline = lines.get(record.get("line_token"))
-                if polyline is None:
-                    continue
-                road_lines.append({
-                    "id": record.get("token"),
-                    "polyline": polyline,
-                    "map_feature_type": layer_name,
-                    "line_type": layer_name,
-                })
-
-        road_edges = []
-        driveable_areas = []
-        for record in data.get("road_segment", []):
-            polygon = polygons.get(record.get("polygon_token"))
-            if polygon is None:
-                continue
-            item = {
-                "id": record.get("token"),
-                "polygon": polygon,
-                "map_feature_type": "road_segment",
-                "is_intersection": bool(record.get("is_intersection", False)),
-            }
-            road_edges.append(item)
-            driveable_areas.append(item)
-
-        crosswalks = []
-        for record in data.get("ped_crossing", []):
-            polygon = polygons.get(record.get("polygon_token"))
-            if polygon is not None:
-                crosswalks.append({
-                    "id": record.get("token"),
-                    "polygon": polygon,
-                    "map_feature_type": "ped_crossing",
-                })
-
-        driveways = []
-        for record in data.get("walkway", []):
-            polygon = polygons.get(record.get("polygon_token"))
-            if polygon is not None:
-                driveways.append({
-                    "id": record.get("token"),
-                    "polygon": polygon,
-                    "map_feature_type": "walkway",
-                })
-
-        stop_signs = []
-        for record in data.get("stop_line", []):
-            stop_line_type = record.get("stop_line_type")
-            if stop_line_type not in {"STOP_SIGN", "YIELD"}:
-                continue
-            polygon = polygons.get(record.get("polygon_token"))
-            center = _polygon_center(polygon)
-            if center is not None:
-                stop_signs.append({
-                    "id": record.get("token"),
-                    "position": center,
-                    "map_feature_type": "stop_line",
-                    "stop_line_type": stop_line_type,
-                })
-
-        return {
-            "lanes": _limit_layer(lanes),
-            "road_lines": _limit_layer(road_lines),
-            "road_edges": _limit_layer(road_edges),
-            "crosswalks": _limit_layer(crosswalks),
-            "speed_bumps": [],
-            "driveways": _limit_layer(driveways),
-            "driveable_areas": _limit_layer(driveable_areas),
-            "stop_signs": _limit_layer(stop_signs),
-        }
+        Returns:
+            dict: The unified output sample.
+        """
+        sample = self._build_sample(self.samples[index])
+        return self._apply_trajectory_tags(sample)

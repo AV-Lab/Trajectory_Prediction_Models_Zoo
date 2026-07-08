@@ -3,10 +3,10 @@
 
 import math
 from dataclasses import dataclass
-from pathlib import Path
 
-import imageio.v3 as iio
 import numpy as np
+
+from data.sensors.sensor_io import read_image_file
 
 
 PAST_COLOR = (1.0, 0.22, 0.18, 0.72)
@@ -83,6 +83,12 @@ class Control:
     checked: bool = False
     rect_visual: object = None
     text_visual: object = None
+    state_getter: object = None
+
+    def is_set(self):
+        if self.state_getter is None:
+            return bool(self.checked)
+        return bool(self.state_getter())
 
 
 def require_vispy(backend="glfw"):
@@ -315,10 +321,10 @@ def _preprocess_lidar(point_cloud, world_origin, lidar_range):
 
 
 def _preload_image(image_path):
-    if not image_path or not Path(image_path).is_file():
+    if not image_path:
         return None
     try:
-        data = iio.imread(image_path)
+        data = read_image_file(image_path)
         h, w = data.shape[:2]
         return {"data": data, "h": h, "w": w}
     except Exception:

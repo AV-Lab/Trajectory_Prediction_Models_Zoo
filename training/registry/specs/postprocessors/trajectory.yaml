@@ -1,0 +1,20 @@
+component_type: postprocessor
+name: trajectory
+aliases: []
+class_path: modules.postprocessors.absolute.AbsolutePostprocessor
+description: Converts model outputs into absolute future trajectories.
+
+params: {}
+
+contracts:
+  input:
+    prediction: tensor_or_dict
+    last_position: tensor
+  output:
+    prediction: absolute_trajectory
+
+compatibility:
+  heads: [point, gaussian, bivariate_gaussian, multimodal_mlp]
+
+metadata:
+  allow_extra_params: false

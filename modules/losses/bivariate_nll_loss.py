@@ -5,6 +5,8 @@ import math
 import torch
 import torch.nn as nn
 
+from modules.losses.loss_utils import apply_masked_reduction, mask_from_output, target_from_output
+
 
 class BivariateNLLLoss(nn.Module):
     def __init__(self, eps=1e-6, reduction="mean"):
@@ -12,11 +14,14 @@ class BivariateNLLLoss(nn.Module):
         self.eps = eps
         self.reduction = reduction
 
-    def forward(self, pred, target):
+    def forward(self, pred, output):
         """
         pred: (..., 5) -> [mu_x, mu_y, log_sx, log_sy, rho_raw]
         target: (..., 2)
         """
+        target = target_from_output(output)
+        mask = mask_from_output(output)
+
         mu_x = pred[..., 0]
         mu_y = pred[..., 1]
         log_sx = pred[..., 2]
@@ -43,8 +48,4 @@ class BivariateNLLLoss(nn.Module):
             math.log(2 * math.pi)
         )
 
-        if self.reduction == "mean":
-            return loss.mean()
-        if self.reduction == "sum":
-            return loss.sum()
-        return loss
+        return apply_masked_reduction(loss, mask=mask, reduction=self.reduction)

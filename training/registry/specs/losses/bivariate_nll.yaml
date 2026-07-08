@@ -1,0 +1,11 @@
+component_type: loss
+name: bivariate_nll
+aliases: []
+class_path: modules.losses.bivariate_nll_loss.BivariateNLLLoss
+description: Bivariate Gaussian negative log likelihood loss.
+
+params:
+  reduction: {type: str, default: mean, choices: [mean, sum, none]}
+
+compatibility:
+  heads: [bivariate_gaussian]

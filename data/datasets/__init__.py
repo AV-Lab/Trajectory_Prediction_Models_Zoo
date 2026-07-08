@@ -1,8 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+from .base_dataset import BaseTrajectoryDataset
 from .argoverse1_dataset import Argoverse1Dataset
-from .dataset_factory import build_dataset
+from .argoverse2_dataset import Argoverse2Dataset
+from .nuscenes_dataset import NuScenesDataset
 from .trajzoo_dataset import TrajZooDataset
+from .waymo_dataset import WaymoMotionDataset
 
-__all__ = ["Argoverse1Dataset", "TrajZooDataset", "build_dataset"] 
+__all__ = [
+    "BaseTrajectoryDataset",
+    "Argoverse1Dataset",
+    "Argoverse2Dataset",
+    "NuScenesDataset",
+    "TrajZooDataset",
+    "WaymoMotionDataset",
+]

@@ -1,0 +1,11 @@
+component_type: loss
+name: nll
+aliases: []
+class_path: modules.losses.nll_loss.NLLLoss
+description: Gaussian negative log likelihood loss.
+
+params:
+  reduction: {type: str, default: mean, choices: [mean, sum, none]}
+
+compatibility:
+  heads: [gaussian]

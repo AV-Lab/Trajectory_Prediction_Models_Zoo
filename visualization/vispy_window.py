@@ -8,7 +8,6 @@ from collections import OrderedDict
 
 import numpy as np
 
-from gui.debug_timing import GuiDebugTimer
 from visualization.vispy_camera import CameraController
 from visualization.vispy_frame import FrameDataBuilder
 from visualization.vispy_overlay import OverlayController
@@ -45,18 +44,26 @@ class VispyInspectionWindow:
     VISUAL_COMMIT_STEP_BUDGET_SECONDS = 1.0 / 120.0
     HOVER_UPDATE_INTERVAL_SECONDS = 1.0 / 20.0
     HOVER_UPDATE_MIN_PIXELS = 4.0
+    CATEGORY_FILTERS = (
+        ("vehicle", "vehicle", ("vehicle",)),
+        ("vru", "VRU", ("pedestrian", "cyclist")),
+        ("motorcyclist", "motorcyclist", ("motorcyclist",)),
+    )
+    TRAJECTORY_FILTERS = (
+        ("stationary", "stationary"),
+        ("straight", "straight"),
+        ("turn_left_mild", "left mild"),
+        ("turn_left_sharp", "left sharp"),
+        ("turn_right_mild", "right mild"),
+        ("turn_right_sharp", "right sharp"),
+        ("u_turn", "u-turn"),
+        ("merge_left", "merge left"),
+        ("merge_right", "merge right"),
+    )
 
     def __init__(self, inspector, width=1680, height=940, backend="glfw"):
-        self.debug = GuiDebugTimer("trajzoo-gui")
-        self._last_debug_loading_state = None
-        init_started = time.perf_counter()
-        self.debug.log("window init begin")
-
-        step_started = time.perf_counter()
         self.app, self.scene, self.STTransform = require_vispy(backend)
-        self.debug.log(f"require_vispy backend={backend}", step_started)
 
-        step_started = time.perf_counter()
         self.inspector = inspector
         self.scene_names = list(inspector.scene_names)
         self.scene_idx = 0
@@ -76,6 +83,8 @@ class VispyInspectionWindow:
         self.last_result = None
         self.last_unfiltered_result = None
         self.last_stats = {}
+        self.selected_category_filters = set()
+        self.selected_motion_filters = set()
         self.point_size = float(self.POINT_SIZE)
         self.lidar_range = float(self.LIDAR_RANGE)
         self.closed = False
@@ -87,17 +96,15 @@ class VispyInspectionWindow:
         self.worker = None
         self.prefetch_worker = None
         self.visual_commit = None
-        self.inspector_loading_started = False
+        self.loading_started = False
+        self.last_loader_state = None
         self.buffer_generation = 0
-        self.first_draw_logged = False
         self.frame_result_cache = OrderedDict()
         self.draw_payload_cache = OrderedDict()
         self.frame_cache_lock = threading.Lock()
         self.draw_cache_lock = threading.Lock()
         self.frame_builder_lock = threading.Lock()
-        self.debug.log(f"python state init scenes={len(self.scene_names)}", step_started)
 
-        step_started = time.perf_counter()
         self.canvas = self.scene.SceneCanvas(
             keys=None,
             show=False,
@@ -106,9 +113,7 @@ class VispyInspectionWindow:
             title="TrajZoo Inspection",
         )
         disable_scene_picking(self.canvas)
-        self.debug.log("SceneCanvas created", step_started)
 
-        step_started = time.perf_counter()
         self.view = self.canvas.central_widget.add_view()
         self.view.camera = self.scene.cameras.TurntableCamera(
             fov=60.0,
@@ -117,9 +122,7 @@ class VispyInspectionWindow:
             distance=self.DEFAULT_CAMERA_DISTANCE,
             center=(0.0, 0.0, 0.0),
         )
-        self.debug.log("view and camera created", step_started)
 
-        step_started = time.perf_counter()
         self.camera = CameraController(self.view, self.canvas, self.canvas_size)
         self.scene_layer = SceneVisualLayer(
             self.scene,
@@ -128,38 +131,21 @@ class VispyInspectionWindow:
             self.STTransform,
             self.camera,
         )
-        self.debug.log("scene layer created", step_started)
 
-        step_started = time.perf_counter()
         self.frame_builder = FrameDataBuilder(self.current_viz_mode, lambda: self.scene_layer.image_size)
         self.overlay = OverlayController(self, self.scene, self.canvas)
-        self.debug.log("frame builder and overlay created", step_started)
 
-        step_started = time.perf_counter()
         self._connect_events()
         self.overlay.layout()
         self.overlay.update(status=self.loading_status_text())
-        self.debug.log("events connected and overlay painted", step_started)
 
-        step_started = time.perf_counter()
         self.timer = self.app.Timer(self.UI_TICK_SECONDS, connect=self._on_timer)
         self.timer.start()
-        self.debug.log("timer started", step_started)
-        self.debug.log("window init complete", init_started)
 
     def run(self):
         try:
-            step_started = time.perf_counter()
             self.canvas.show()
-            self.debug.log("canvas.show", step_started)
-
-            step_started = time.perf_counter()
-            self._start_inspector_loading_if_needed()
-            self.debug.log("start inspector loading", step_started)
-
-            self.debug.log("app.run enter")
             self.app.run()
-            self.debug.log("app.run exit")
         except KeyboardInterrupt:
             self._shutdown_app()
             raise
@@ -168,8 +154,6 @@ class VispyInspectionWindow:
 
     def _connect_events(self):
         self.canvas.events.resize.connect(lambda event: self.overlay.layout())
-        if hasattr(self.canvas.events, "draw"):
-            self.canvas.events.draw.connect(self._on_canvas_draw)
         if hasattr(self.canvas.events, "close"):
             self.canvas.events.close.connect(self._on_close)
         self.canvas.events.key_press.connect(self._on_key_press)
@@ -177,15 +161,6 @@ class VispyInspectionWindow:
         self.canvas.events.mouse_release.connect(self._on_mouse_release)
         self.canvas.events.mouse_move.connect(self._on_mouse_move)
         self.canvas.events.mouse_wheel.connect(self._on_mouse_wheel)
-
-    def _on_canvas_draw(self, event=None):
-        if self.first_draw_logged:
-            return
-        self.first_draw_logged = True
-        self.debug.log(
-            f"first canvas draw controls={len(getattr(self.overlay, 'control_visuals', []))} "
-            f"batched_text=control,left,right,status,busy"
-        )
 
     def _on_close(self, event=None):
         self.closed = True
@@ -211,16 +186,15 @@ class VispyInspectionWindow:
         except Exception:
             pass
 
-    def _start_inspector_loading_if_needed(self):
-        if self.inspector_loading_started:
+    def _start_loading(self):
+        if self.loading_started:
             return
         start_loading = getattr(self.inspector, "start_loading", None)
         if start_loading is None:
             return
-        self.inspector_loading_started = True
+        self.loading_started = True
         try:
             start_loading()
-            self._debug_loading_state("after start_loading")
         except Exception as exc:
             try:
                 self.inspector.loading_error = str(exc)
@@ -308,12 +282,7 @@ class VispyInspectionWindow:
             self.busy_started_at = None
 
     def toggle_context_agents(self):
-        self.debug.log(
-            f"context toggle requested video_loaded={self.video_loaded} "
-            f"busy={self.busy} current={self.show_context_agents}"
-        )
         if not self.video_loaded or self.busy:
-            self.debug.log("context toggle ignored")
             return
         self.is_playing = False
         self.playback_buffering = False
@@ -322,9 +291,79 @@ class VispyInspectionWindow:
         self.playback_finished = False
         self._clear_pending_results()
         self.show_context_agents = not self.show_context_agents
-        self.debug.log(f"context toggle applied current={self.show_context_agents}")
         self._request_draw_current(reset_camera=False, agent_only=True)
         self.update_overlay()
+
+    def category_filter_options(self):
+        return self.CATEGORY_FILTERS
+
+    def trajectory_filter_options(self):
+        return self.TRAJECTORY_FILTERS
+
+    def category_filter_all_active(self):
+        return not self.selected_category_filters
+
+    def trajectory_filter_all_active(self):
+        return not self.selected_motion_filters
+
+    def is_category_filter_checked(self, key):
+        if key == "all":
+            return self.category_filter_all_active()
+        return str(key) in self.selected_category_filters
+
+    def is_trajectory_filter_checked(self, key):
+        if key == "all":
+            return self.trajectory_filter_all_active()
+        return str(key) in self.selected_motion_filters
+
+    def toggle_category_filter(self, key):
+        if self.busy:
+            return
+        key = str(key)
+        valid = {name for name, _, _ in self.CATEGORY_FILTERS}
+        if key == "all":
+            self.selected_category_filters.clear()
+        elif key in valid:
+            if key in self.selected_category_filters:
+                self.selected_category_filters.remove(key)
+            else:
+                self.selected_category_filters.add(key)
+        self._refresh_filter_controls()
+        self._redraw_after_filter_change()
+
+    def toggle_trajectory_filter(self, key):
+        if self.busy:
+            return
+        key = str(key)
+        valid = {name for name, _ in self.TRAJECTORY_FILTERS}
+        if key == "all":
+            self.selected_motion_filters.clear()
+        elif key in valid:
+            if key in self.selected_motion_filters:
+                self.selected_motion_filters.remove(key)
+            else:
+                self.selected_motion_filters.add(key)
+        self._refresh_filter_controls()
+        self._redraw_after_filter_change()
+
+    def _refresh_filter_controls(self):
+        self.overlay.update_control_states()
+        self.canvas.update()
+        self.app.process_events()
+
+    def _redraw_after_filter_change(self):
+        if self.busy:
+            return
+        self.is_playing = False
+        self.playback_buffering = False
+        self.autoplay_generation = None
+        self.next_playback_time = None
+        self.playback_finished = False
+        self._clear_pending_results()
+        if self.video_loaded:
+            self._request_draw_current(reset_camera=False, agent_only=True)
+        else:
+            self.update_overlay()
 
     def toggle_playback(self):
         if not self.video_loaded:
@@ -395,8 +434,7 @@ class VispyInspectionWindow:
 
     def _on_timer(self, event):
         self._sync_inspector_state()
-        self._start_inspector_loading_if_needed()
-        self._debug_loading_state("timer")
+        self._start_loading()
         if self.visual_commit is not None:
             self._advance_visual_commit()
             if self.busy:
@@ -441,10 +479,6 @@ class VispyInspectionWindow:
             return
         if self._should_buffer_before_next_frame():
             self.playback_buffering = True
-            self.debug.log(
-                f"playback buffering frame={self.frame_offset + 1} "
-                f"ready={self._cached_contiguous_frames_ahead(self.frame_offset + 1, bool(self.show_context_agents))}"
-            )
             self.update_overlay(status="Buffering...")
             self._schedule_prefetch()
             return
@@ -454,10 +488,6 @@ class VispyInspectionWindow:
     def _request_draw_current(self, reset_camera=False, autoplay=False, agent_only=False):
         if self.closed or self.selected_scene is None or self.busy:
             return
-        self.debug.log(
-            f"request draw scene={self.selected_scene} frame={self.frame_offset} "
-            f"context={self.show_context_agents} autoplay={autoplay} agent_only={agent_only}"
-        )
         self.draw_generation += 1
         generation = self.draw_generation
         self.autoplay_generation = generation if autoplay else None
@@ -469,10 +499,6 @@ class VispyInspectionWindow:
 
         cached = self._cached_draw_payload(scene_name, frame_offset)
         if cached is not None:
-            self.debug.log(
-                f"draw cache hit scene={scene_name} frame={frame_offset} "
-                f"context={self.show_context_agents}"
-            )
             payload = {
                 "generation": generation,
                 "reset_camera": reset_camera,
@@ -508,6 +534,7 @@ class VispyInspectionWindow:
             str(scene_name),
             int(frame_offset),
             bool(show_context),
+            self._filter_signature(),
             self.current_viz_mode(),
             round(float(self.lidar_range), 3),
             round(float(self.point_size), 3),
@@ -564,14 +591,7 @@ class VispyInspectionWindow:
             self._ensure_draw_payload(scene_name, frame_offset, builder, show_context)
 
     def _prepare_frame_worker(self, generation, scene_name, frame_offset, reset_camera, autoplay, agent_only):
-        worker_started = time.perf_counter()
-        self.debug.log(
-            f"prepare frame worker begin generation={generation} "
-            f"frame={frame_offset} agent_only={agent_only}"
-        )
         try:
-            # PyTorch on CPU uses all cores via MKL/OpenMP, which starves the glfw
-            # event loop. Cap threads so the UI stays responsive.
             import torch
             if torch.get_num_threads() > 1:
                 torch.set_num_threads(1)
@@ -580,9 +600,7 @@ class VispyInspectionWindow:
         try:
             cached = self._cached_draw_payload(scene_name, frame_offset)
             if cached is None:
-                step_started = time.perf_counter()
                 cached = self._build_draw_payload(scene_name, frame_offset)
-                self.debug.log(f"build draw payload frame={frame_offset}", step_started)
                 self._store_draw_payload(scene_name, frame_offset, cached)
             payload = {
                 "generation": generation,
@@ -602,7 +620,6 @@ class VispyInspectionWindow:
                 "agent_only": agent_only,
                 "error": exc,
             }
-        self.debug.log(f"prepare frame worker enqueue generation={generation}", worker_started)
         self.pending_results.put(payload)
 
     def _consume_pending_result(self):
@@ -616,10 +633,6 @@ class VispyInspectionWindow:
                 break
         if latest is None:
             return
-        self.debug.log(
-            f"consume result generation={latest.get('generation')} "
-            f"kind={latest.get('kind', 'frame')} error={latest.get('error') is not None}"
-        )
         if int(latest["generation"]) != self.draw_generation:
             worker = getattr(self, "worker", None)
             if worker is None or not worker.is_alive():
@@ -688,8 +701,17 @@ class VispyInspectionWindow:
 
     def _sync_inspector_state(self):
         scene_names = list(getattr(self.inspector, "scene_names", []) or [])
-        if scene_names != self.scene_names:
-            self.debug.log(f"scene list changed {len(self.scene_names)} -> {len(scene_names)}")
+        loading_error = getattr(self.inspector, "loading_error", None)
+        loader_state = (
+            bool(getattr(self.inspector, "is_loading", False)),
+            str(loading_error or ""),
+            len(scene_names),
+        )
+        loader_state_changed = loader_state != self.last_loader_state
+        self.last_loader_state = loader_state
+
+        scene_names_changed = scene_names != self.scene_names
+        if scene_names_changed:
             previous = self.selected_scene
             self.scene_names = scene_names
             if previous in self.scene_names:
@@ -702,27 +724,12 @@ class VispyInspectionWindow:
                 self.scene_idx = 0
                 self.selected_scene = None
             self.overlay.dropdown_open = False
+
+        if loading_error and not self.scene_names:
+            self.last_stats = {"message": str(loading_error)}
+
+        if scene_names_changed or loader_state_changed:
             self.overlay.layout()
-
-        error = getattr(self.inspector, "loading_error", None)
-        if error and not self.scene_names:
-            self.last_stats = {"message": str(error)}
-
-    def _debug_loading_state(self, source):
-        state = (
-            bool(getattr(self.inspector, "is_loading", False)),
-            len(getattr(self.inspector, "scene_names", []) or []),
-            str(getattr(self.inspector, "loading_message", "") or ""),
-            str(getattr(self.inspector, "loading_error", "") or ""),
-        )
-        if state == self._last_debug_loading_state:
-            return
-        self._last_debug_loading_state = state
-        is_loading, scene_count, message, error = state
-        self.debug.log(
-            f"loading state {source}: loading={is_loading} scenes={scene_count} "
-            f"message={message!r} error={error!r}"
-        )
 
     def is_dataset_loading(self):
         return bool(getattr(self.inspector, "is_loading", False))
@@ -739,7 +746,6 @@ class VispyInspectionWindow:
         generation = int(latest["generation"])
         agent_only = bool(latest.get("agent_only")) and not bool(latest.get("reset_camera"))
         if agent_only and self.scene_layer.can_apply_agent_data(latest["arrays"]):
-            self.debug.log("visual commit agent_only=True immediate=True")
             try:
                 self.scene_layer.apply_agent_data(latest["arrays"])
             except Exception as exc:
@@ -756,7 +762,6 @@ class VispyInspectionWindow:
             reset_camera=bool(latest.get("reset_camera")),
             lidar_visible=self.drag_button is None,
         )
-        self.debug.log(f"visual commit agent_only={agent_only} immediate=False")
         self.visual_commit = {
             "generation": generation,
             "autoplay": bool(latest.get("autoplay")),
@@ -859,14 +864,8 @@ class VispyInspectionWindow:
         if not indices:
             return
         end_offset = min(len(indices), int(start_offset) + max(self.PREFETCH_FRAMES, self.PLAYBACK_BUFFER_HIGH_WATERMARK) + 1)
-        self.debug.log(
-            f"prefetch begin scene={scene_name} frames={int(start_offset)}:{end_offset} "
-            f"primary_context={show_context}"
-        )
-        prepared = 0
         for frame_offset in range(max(0, int(start_offset)), end_offset):
             if self.closed or int(generation) != self.buffer_generation:
-                self.debug.log("prefetch canceled")
                 return
             try:
                 self._ensure_draw_payload_variants(
@@ -875,23 +874,8 @@ class VispyInspectionWindow:
                     builder,
                     primary_context=show_context,
                 )
-                prepared += 1
             except Exception:
-                self.debug.log(f"prefetch failed frame={frame_offset}")
                 return
-        target_ready = self._cached_frames_in_range(scene_name, start_offset, end_offset, show_context=False)
-        context_ready = self._cached_frames_in_range(scene_name, start_offset, end_offset, show_context=True)
-        self.debug.log(
-            f"prefetch complete frames={prepared} "
-            f"cache target_only={target_ready} context={context_ready}"
-        )
-
-    def _cached_frames_in_range(self, scene_name, start_offset, end_offset, show_context):
-        ready = 0
-        for frame_offset in range(max(0, int(start_offset)), int(end_offset)):
-            if self._cached_draw_payload(scene_name, frame_offset, show_context=show_context) is not None:
-                ready += 1
-        return ready
 
     def _drain_ui_events(self):
         try:
@@ -912,9 +896,36 @@ class VispyInspectionWindow:
             ]
         else:
             items = [item for item in items if bool(item.get("target_agent", True))]
+        items = [
+            item for item in items
+            if self._category_filter_matches(item) and self._motion_filter_matches(item)
+        ]
         result["items"] = items
         result["stats"] = self._stats_for_items(result.get("stats") or {}, items)
         return result
+
+    def _filter_signature(self):
+        return (
+            tuple(sorted(self.selected_category_filters)),
+            tuple(sorted(self.selected_motion_filters)),
+        )
+
+    def _category_filter_matches(self, item):
+        if not self.selected_category_filters:
+            return True
+        agent_class = str(item.get("agent_class") or "").lower()
+        for key, _, class_names in self.CATEGORY_FILTERS:
+            if key in self.selected_category_filters and agent_class in class_names:
+                return True
+        return False
+
+    def _motion_filter_matches(self, item):
+        if not self.selected_motion_filters:
+            return True
+        motion_pattern = item.get("motion_pattern")
+        if motion_pattern is None:
+            return False
+        return str(motion_pattern) in self.selected_motion_filters
 
     def _stats_for_items(self, stats, items):
         stats = dict(stats or {})

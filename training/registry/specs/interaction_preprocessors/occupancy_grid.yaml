@@ -1,0 +1,13 @@
+component_type: interaction_preprocessor
+name: occupancy_grid
+aliases: [occupancy]
+class_path: modules.preprocessors.interaction.OccupancyGridPreprocessor
+description: Builds binary target-centered occupancy grids from scene-agent tensors.
+
+params:
+  grid_size: {type: int, default: 4}
+  cell_size: {type: float, default: 2.0}
+
+contracts:
+  input: "positions [B,N,2], agent_mask [B,N]"
+  output: "grid [B,N,grid_size*grid_size], agent_mask [B,N]"

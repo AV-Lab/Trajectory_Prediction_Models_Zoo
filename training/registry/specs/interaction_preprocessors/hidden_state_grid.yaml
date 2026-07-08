@@ -1,0 +1,15 @@
+component_type: interaction_preprocessor
+name: hidden_state_grid
+aliases: [social_grid, hidden_state_pooling]
+class_path: modules.preprocessors.interaction.HiddenStateGridPreprocessor
+description: Builds target-centered grids with pooled neighbor hidden states.
+
+params:
+  grid_size: {type: int, default: 4}
+  cell_size: {type: float, default: 2.0}
+  hidden_state_dim: {type: int, default: 256}
+  aggregation: {type: str, default: mean, choices: [mean, sum]}
+
+contracts:
+  input: "positions [B,N,2], agent_mask [B,N], hidden_states [B,N,H]"
+  output: "grid [B,N,grid_size*grid_size,H], agent_mask [B,N]"

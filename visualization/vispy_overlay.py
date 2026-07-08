@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import textwrap
+
 import numpy as np
 
 from .vispy_support import (
@@ -23,6 +25,16 @@ from .vispy_support import (
 class OverlayController:
     LEFT_WIDTH = 260
     RIGHT_WIDTH = 380
+    PANEL_ORDER = 1000
+    CONTROL_ORDER = 1010
+    TEXT_ORDER = 1020
+    HOVER_ORDER = 1040
+    BUSY_ORDER = 1090
+    CHECKED_BUTTON_COLOR = (0.68, 0.68, 0.68, 1.0)
+    CHECKED_BUTTON_HOVER_COLOR = (0.78, 0.78, 0.78, 1.0)
+    CHECKED_BUTTON_DISABLED_COLOR = (0.62, 0.62, 0.62, 0.88)
+    SECTION_TOP_MARGIN = 26
+    SECTION_LABEL_TO_CONTENT_GAP = 18
 
     def __init__(self, owner, scene, canvas):
         self.owner = owner
@@ -30,8 +42,10 @@ class OverlayController:
         self.canvas = canvas
         self.controls = []
         self.control_visuals = []
+        self.label_visuals = []
         self.control_text = None
         self.control_pool_index = 0
+        self.label_pool_index = 0
         self.sliders = {}
         self.slider_visuals = {}
         self.active_slider_key = None
@@ -51,6 +65,17 @@ class OverlayController:
         self._control_text_state = None
         self._build_visuals()
 
+    def _configure_overlay_visual(self, visual, order):
+        visual.order = order
+        try:
+            visual.set_gl_state("translucent", depth_test=False)
+        except Exception:
+            try:
+                visual.set_gl_state(depth_test=False)
+            except Exception:
+                pass
+        return visual
+
     def _build_visuals(self):
         self.left_panel = self.scene.visuals.Rectangle(
             center=(130, 470),
@@ -60,7 +85,7 @@ class OverlayController:
             border_color=None,
             parent=self.canvas.scene,
         )
-        self.left_panel.order = 0
+        self._configure_overlay_visual(self.left_panel, self.PANEL_ORDER)
         self.right_panel = self.scene.visuals.Rectangle(
             center=(1490, 470),
             width=self.RIGHT_WIDTH,
@@ -69,7 +94,7 @@ class OverlayController:
             border_color=None,
             parent=self.canvas.scene,
         )
-        self.right_panel.order = 0
+        self._configure_overlay_visual(self.right_panel, self.PANEL_ORDER)
         self.control_visuals = []
         self.control_text = self.scene.visuals.Text(
             [],
@@ -80,7 +105,7 @@ class OverlayController:
             pos=[(0, 0)],
             parent=self.canvas.scene,
         )
-        self.control_text.order = 20
+        self._configure_overlay_visual(self.control_text, self.TEXT_ORDER)
         self.control_text.color = TEXT_COLOR
         self.control_text.visible = False
         self.left_text = self.scene.visuals.Text(
@@ -92,7 +117,7 @@ class OverlayController:
             pos=[(0, 0)],
             parent=self.canvas.scene,
         )
-        self.left_text.order = 20
+        self._configure_overlay_visual(self.left_text, self.TEXT_ORDER)
         self.left_text.visible = False
         self.right_text = self.scene.visuals.Text(
             [],
@@ -103,7 +128,7 @@ class OverlayController:
             pos=[(0, 0)],
             parent=self.canvas.scene,
         )
-        self.right_text.order = 20
+        self._configure_overlay_visual(self.right_text, self.TEXT_ORDER)
         self.right_text.visible = False
         self.status_line = self.scene.visuals.Text(
             "",
@@ -113,7 +138,7 @@ class OverlayController:
             anchor_y="top",
             parent=self.canvas.scene,
         )
-        self.status_line.order = 20
+        self._configure_overlay_visual(self.status_line, self.TEXT_ORDER)
         self.status_line.visible = False
         self.hover_box = self.scene.visuals.Rectangle(
             center=(0, 0),
@@ -123,7 +148,7 @@ class OverlayController:
             border_color=(0.82, 0.82, 0.82, 1.0),
             parent=self.canvas.scene,
         )
-        self.hover_box.order = 40
+        self._configure_overlay_visual(self.hover_box, self.HOVER_ORDER)
         self.hover_text_lines = []
         self.busy_veil = self.scene.visuals.Rectangle(
             center=(0, 0),
@@ -133,7 +158,7 @@ class OverlayController:
             border_color=None,
             parent=self.canvas.scene,
         )
-        self.busy_veil.order = 90
+        self._configure_overlay_visual(self.busy_veil, self.BUSY_ORDER)
         self.busy_box = self.scene.visuals.Rectangle(
             center=(0, 0),
             width=320,
@@ -142,7 +167,7 @@ class OverlayController:
             border_color=(0.72, 0.72, 0.72, 0.95),
             parent=self.canvas.scene,
         )
-        self.busy_box.order = 91
+        self._configure_overlay_visual(self.busy_box, self.BUSY_ORDER + 1)
         self.busy_text = self.scene.visuals.Text(
             "",
             color=TEXT_COLOR,
@@ -152,7 +177,7 @@ class OverlayController:
             anchor_y="center",
             parent=self.canvas.scene,
         )
-        self.busy_text.order = 92
+        self._configure_overlay_visual(self.busy_text, self.BUSY_ORDER + 2)
         self.hide_hover()
         self._hide_busy_overlay()
 
@@ -168,6 +193,7 @@ class OverlayController:
         self.right_panel.width = self.RIGHT_WIDTH
         self.right_panel.height = height
         self._clear_control_visuals()
+        self._clear_label_visuals()
         self._clear_slider_visuals()
         self.controls = []
         self.sliders = {}
@@ -199,8 +225,11 @@ class OverlayController:
             30,
             self.owner.toggle_context_agents,
             checked=self.owner.show_context_agents,
+            is_set=lambda: self.owner.show_context_agents,
         )
-        y += 54
+        y += 44
+        y = self._add_filter_sections(y)
+        y += 10
         self._add_control("play", self.owner.play_label(), 10, y, 230, 34, self.owner.toggle_playback)
         y += 36
         self._add_control("prev_frame", "Prev Frame", 10, y, 110, 30, self.owner.prev_frame)
@@ -388,6 +417,8 @@ class OverlayController:
     def _scenario_dropdown_label(self):
         if self.owner.is_dataset_loading():
             return "Loading scenarios..."
+        if getattr(self.owner.inspector, "loading_error", None) and not self.owner.scene_names:
+            return "Load failed"
         total = len(self.owner.scene_names)
         scenario = self.owner.selected_scene or "n/a"
         return f"{self.owner.scene_idx + 1 if total else 0}/{total}  {_short(scenario, 21)}  v"
@@ -411,6 +442,7 @@ class OverlayController:
                 27,
                 lambda scene_idx=scene_idx: self.owner.select_scene_from_dropdown(scene_idx),
                 checked=checked,
+                is_set=lambda scene_idx=scene_idx: scene_idx == self.owner.scene_idx,
             )
 
         if total > visible:
@@ -420,20 +452,104 @@ class OverlayController:
 
         return y + visible * 28
 
-    def _add_control(self, key, label, x, y, w, h, callback, checked=False):
+    def _add_filter_sections(self, y):
+        filters_ready = self._filters_ready
+        y = self._add_section_label("Categories", y)
+        self._add_control(
+            "category_filter_all",
+            "All",
+            10,
+            y,
+            52,
+            24,
+            lambda: self.owner.toggle_category_filter("all"),
+            checked=filters_ready() and self.owner.is_category_filter_checked("all"),
+            is_set=lambda: filters_ready() and self.owner.is_category_filter_checked("all"),
+        )
+        self._add_control(
+            "category_filter_vehicle",
+            "vehicle",
+            68,
+            y,
+            86,
+            24,
+            lambda: self.owner.toggle_category_filter("vehicle"),
+            checked=filters_ready() and self.owner.is_category_filter_checked("vehicle"),
+            is_set=lambda: filters_ready() and self.owner.is_category_filter_checked("vehicle"),
+        )
+        self._add_control(
+            "category_filter_vru",
+            "VRU",
+            160,
+            y,
+            80,
+            24,
+            lambda: self.owner.toggle_category_filter("vru"),
+            checked=filters_ready() and self.owner.is_category_filter_checked("vru"),
+            is_set=lambda: filters_ready() and self.owner.is_category_filter_checked("vru"),
+        )
+        y += 28
+        self._add_control(
+            "category_filter_motorcyclist",
+            "motorcyclist",
+            10,
+            y,
+            230,
+            24,
+            lambda: self.owner.toggle_category_filter("motorcyclist"),
+            checked=filters_ready() and self.owner.is_category_filter_checked("motorcyclist"),
+            is_set=lambda: filters_ready() and self.owner.is_category_filter_checked("motorcyclist"),
+        )
+        y += 28
+
+        y = self._add_section_label("Trajectory", y)
+        buttons = [("all", "All"), *self.owner.trajectory_filter_options()]
+        for index, (key, label) in enumerate(buttons):
+            row = index // 2
+            col = index % 2
+            x = 10 + col * 116
+            self._add_control(
+                f"trajectory_filter_{key}",
+                label,
+                x,
+                y + row * 26,
+                110,
+                24,
+                lambda key=key: self.owner.toggle_trajectory_filter(key),
+                checked=filters_ready() and self.owner.is_trajectory_filter_checked(key),
+                is_set=lambda key=key: filters_ready() and self.owner.is_trajectory_filter_checked(key),
+            )
+        return y + ((len(buttons) + 1) // 2) * 26
+
+    def _add_section_label(self, label, y):
+        y += self.SECTION_TOP_MARGIN
+        self._add_label(label, 10, y)
+        return y + self.SECTION_LABEL_TO_CONTENT_GAP
+
+    def _filters_ready(self):
+        return bool(self.owner.selected_scene) and not self.owner.is_dataset_loading()
+
+    def _add_control(self, key, label, x, y, w, h, callback, checked=False, is_set=None):
         self._ensure_control_visual(self.control_pool_index + 1)
         rect = self.control_visuals[self.control_pool_index]
         self.control_pool_index += 1
 
-        color = BUTTON_COLOR
-        if checked:
-            color = (0.46, 0.60, 0.46, 0.96)
+        color = self.CHECKED_BUTTON_COLOR if checked else BUTTON_COLOR
         rect.center = (x + w / 2.0, y + h / 2.0)
         rect.width = w
         rect.height = h
         rect.color = color
+        rect.update()
         rect.visible = True
-        self.controls.append(Control(key, label, (x, y, w, h), callback, True, checked, rect, None))
+        self.controls.append(Control(key, label, (x, y, w, h), callback, True, checked, rect, None, is_set))
+
+    def _add_label(self, label, x, y):
+        self._ensure_label_visual(self.label_pool_index + 1)
+        visual = self.label_visuals[self.label_pool_index]
+        self.label_pool_index += 1
+        visual.text = str(label)
+        visual.pos = (float(x), float(y))
+        visual.visible = True
 
     def _add_slider(self, key, label, x, y, w, min_value, max_value):
         value = self._slider_value(key)
@@ -474,6 +590,10 @@ class OverlayController:
                 parent=self.canvas.scene,
             ),
         }
+        self._configure_overlay_visual(visuals["label"], self.TEXT_ORDER)
+        self._configure_overlay_visual(visuals["track"], self.CONTROL_ORDER)
+        self._configure_overlay_visual(visuals["fill"], self.CONTROL_ORDER + 1)
+        self._configure_overlay_visual(visuals["knob"], self.CONTROL_ORDER + 2)
         self.slider_visuals[key] = visuals
         return visuals
 
@@ -534,6 +654,11 @@ class OverlayController:
         if self.control_text is not None:
             self.control_text.visible = False
 
+    def _clear_label_visuals(self):
+        self.label_pool_index = 0
+        for visual in self.label_visuals:
+            visual.visible = False
+
     def _ensure_control_visual(self, count):
         while len(self.control_visuals) < int(count):
             rect = self.scene.visuals.Rectangle(
@@ -544,9 +669,24 @@ class OverlayController:
                 border_color=(0.58, 0.58, 0.58, 0.9),
                 parent=self.canvas.scene,
             )
-            rect.order = 10
+            self._configure_overlay_visual(rect, self.CONTROL_ORDER)
             rect.visible = False
             self.control_visuals.append(rect)
+
+    def _ensure_label_visual(self, count):
+        while len(self.label_visuals) < int(count):
+            text = self.scene.visuals.Text(
+                "",
+                color=TEXT_COLOR,
+                font_size=9,
+                bold=True,
+                anchor_x="left",
+                anchor_y="top",
+                parent=self.canvas.scene,
+            )
+            self._configure_overlay_visual(text, self.TEXT_ORDER)
+            text.visible = False
+            self.label_visuals.append(text)
 
     def _refresh_control_text(self):
         if self.control_text is None:
@@ -603,7 +743,7 @@ class OverlayController:
                 pos=(0, 0),
                 parent=self.canvas.scene,
             )
-            text.order = 41
+            self._configure_overlay_visual(text, self.HOVER_ORDER + 1)
             text.visible = False
             self.hover_text_lines.append(text)
 
@@ -624,10 +764,12 @@ class OverlayController:
         is_loading = self.owner.is_dataset_loading()
         is_blocked = self.owner.is_interaction_blocked()
         has_scenes = bool(self.owner.scene_names)
+        filters_ready = self._filters_ready()
         can_step = has_video and not self.owner.is_playing and not self.owner.playback_finished and not is_blocked
         can_navigate = has_video and not is_blocked
 
         for control in self.controls:
+            control.checked = control.is_set()
             control.enabled = True
             if is_blocked or is_loading:
                 control.enabled = False
@@ -640,6 +782,8 @@ class OverlayController:
                 control.enabled = has_video
             if control.key == "context":
                 control.enabled = has_video
+            if control.key.startswith("category_filter_") or control.key.startswith("trajectory_filter_"):
+                control.enabled = filters_ready
             if control.key in {"prev_frame", "next_frame"}:
                 control.enabled = can_step
             if control.key in {
@@ -659,8 +803,6 @@ class OverlayController:
                 control.enabled = can_navigate
             if control.key == "play":
                 control.label = self.owner.play_label()
-            if control.key == "context":
-                control.checked = self.owner.show_context_agents
 
         if self.last_pointer_pos is not None:
             hovered = self.control_at(self.last_pointer_pos)
@@ -674,19 +816,14 @@ class OverlayController:
 
     def _apply_control_color(self, control):
         color = BUTTON_COLOR if control.enabled else BUTTON_DISABLED_COLOR
+        if control.checked:
+            color = self.CHECKED_BUTTON_COLOR if control.enabled else self.CHECKED_BUTTON_DISABLED_COLOR
         if control.enabled and control.key == self.hovered_control_key:
-            color = BUTTON_HOVER_COLOR
-        if control.checked and control.enabled:
-            color = (0.46, 0.60, 0.46, 0.96)
-        if control.enabled and control.key == self.pressed_control_key:
+            color = self.CHECKED_BUTTON_HOVER_COLOR if control.checked else BUTTON_HOVER_COLOR
+        if control.enabled and control.key == self.pressed_control_key and not control.checked:
             color = BUTTON_PRESSED_COLOR
-        if getattr(control, "_last_color", None) == color:
-            return
-        control._last_color = color
-        try:
-            control.rect_visual.color = color
-        except Exception:
-            pass
+        control.rect_visual.color = color
+        control.rect_visual.update()
 
     def _layout_busy_overlay(self):
         if self.busy_veil is None or self.busy_box is None or self.busy_text is None:
@@ -758,5 +895,6 @@ class OverlayController:
         ]
         message = stats.get("message")
         if message:
-            lines.extend(["", _short(message, 45)])
+            lines.append("")
+            lines.extend(textwrap.wrap(str(message), width=45) or [str(message)])
         return "\n".join(lines)

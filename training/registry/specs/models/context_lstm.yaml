@@ -1,0 +1,64 @@
+component_type: model
+name: context_lstm
+aliases: [context_lstm_gaussian, context_lstm_bivariate, context_lstm_bivariate_gaussian]
+class_path: models.neural.lstm.context_lstm.ContextLSTM
+description: Scene-level LSTM with optional interaction and map context encoders.
+
+params:
+  input_dim: {type: int, default: 2}
+  embedding_dim: {type: int, default: 128}
+  hidden_dim: {type: int, default: 256}
+  num_layers: {type: int, default: 2}
+  dropout: {type: float, default: 0.0}
+  head_type: {type: str, default: point, choices: [point, gaussian, bivariate_gaussian, multimodal_mlp]}
+  output_dim: {type: any, default: null}
+  pred_len: {type: int, default: 20}
+  num_modes: {type: int, default: 6}
+  head_hidden_dim: {type: any, default: null}
+  head_num_layers: {type: int, default: 2}
+  interaction_preprocessor: {type: str, default: occupancy_grid, choices: [none, occupancy_grid, directional_grid, pairwise_neighbors]}
+  interaction_encoder: {type: str, default: occupancy_grid, choices: [none, occupancy_grid, directional_grid, nearest_neighbor]}
+  interaction_embedding_dim: {type: int, default: 32}
+  interaction_hidden_dim: {type: any, default: null}
+  grid_size: {type: int, default: 4}
+  cell_size: {type: float, default: 2.0}
+  fusion_dim: {type: any, default: null}
+  directional_value_mode: {type: str, default: relative, choices: [relative, neighbor]}
+  directional_normalize: {type: bool, default: false}
+  num_neighbors: {type: int, default: 4}
+  pairwise_include_displacements: {type: bool, default: true}
+  pairwise_displacement_mode: {type: str, default: relative, choices: [relative, neighbor]}
+  pairwise_normalize_displacements: {type: bool, default: false}
+  map_encoder_type: {type: str, default: none, choices: [none, simple_lane, multi_lane, vectornet_style]}
+  map_embedding_dim: {type: int, default: 32}
+  map_hidden_dim: {type: any, default: null}
+  map_num_layers: {type: int, default: 2}
+
+contracts:
+  input:
+    loader: scene
+    required_keys: [obs_traj, obs_disp, agent_mask, pred_len]
+  output:
+    prediction_space: displacement
+
+compatibility:
+  dataloaders: [scene]
+  preprocessors: [displacement]
+  heads: [point, gaussian, bivariate_gaussian, multimodal_mlp]
+  losses: [mse, nll, bivariate_nll, multimodal_min_k]
+  map:
+    preprocessors: [simple_lane, multi_lane, vectornet_style]
+    encoders: [simple_lane, multi_lane, vectornet_style]
+  interaction:
+    preprocessors: [occupancy_grid, directional_grid, pairwise_neighbors]
+    encoders: [occupancy_grid, directional_grid, nearest_neighbor]
+
+metadata:
+  allow_extra_params: false
+  alias_params:
+    context_lstm_gaussian:
+      head_type: gaussian
+    context_lstm_bivariate:
+      head_type: bivariate_gaussian
+    context_lstm_bivariate_gaussian:
+      head_type: bivariate_gaussian

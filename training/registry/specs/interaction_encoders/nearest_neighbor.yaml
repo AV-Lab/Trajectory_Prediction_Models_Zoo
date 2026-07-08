@@ -1,0 +1,16 @@
+component_type: interaction_encoder
+name: nearest_neighbor
+aliases: [nearest, nearest_neighbor_mlp, nn]
+class_path: models.components.interaction.pairwise_nearest_neighbor_pooling.NearestNeighborPooling
+description: Encoder for prepared pairwise nearest-neighbor interaction features.
+
+params:
+  max_neighbors: {type: int, default: 4}
+  embedding_dim: {type: int, default: 32}
+  hidden_dim: {type: any, default: null}
+  dropout: {type: float, default: 0.0}
+  include_displacements: {type: bool, default: true}
+
+compatibility:
+  interaction:
+    preprocessors: [pairwise_neighbors]

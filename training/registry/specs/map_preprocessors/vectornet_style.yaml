@@ -1,0 +1,17 @@
+component_type: map_preprocessor
+name: vectornet_style
+aliases: [vectornet]
+class_path: modules.preprocessors.map.VectorNetPreprocessor
+description: Builds multiple vectorized map polylines per target agent for VectorNet-style encoders.
+
+params:
+  num_points: {type: int, default: 20}
+  max_polylines: {type: int, default: 64}
+  front_radius_m: {type: float, default: 100.0}
+  side_back_radius_m: {type: float, default: 30.0}
+
+contracts:
+  input:
+    map_data: vector_layers
+  output:
+    keys: [map_polylines, polyline_mask]

@@ -1,0 +1,83 @@
+# Component category used by the registry.
+# Examples: model, loss, dataset, dataloader, optimizer, scheduler,
+# preprocessor, map_preprocessor, interaction_preprocessor,
+# map_encoder, interaction_encoder, head.
+component_type: component
+
+# Canonical registry name. This is the stable name users should put in config/CLI.
+name: example
+
+# Optional alternative names accepted by the registry.
+# Keep aliases short and avoid aliases that normalize to the same value as another component.
+aliases: []
+
+# Python import path for the implementation class or callable.
+# The registry can import this path when it needs to build the component directly.
+class_path: package.module.ClassName
+
+# Human-readable summary shown in docs, GUI, or registry listings.
+description: Short component description.
+
+# Parameter schema for this component.
+# Each entry under params is one accepted parameter name.
+params:
+  param_name:
+    # Expected value type.
+    # Common values: str, int, float, bool, list, dict, optional[str].
+    type: str
+
+    # Default value used when the user does not provide this parameter.
+    # Omit or set to null when there is no default.
+    default: value
+
+    # Whether the user must explicitly provide this parameter.
+    required: false
+
+    # Optional finite set of accepted values.
+    # Use [] when any value of the declared type is allowed.
+    choices: []
+
+    # Human-readable explanation of what the parameter controls.
+    description: Short parameter description.
+
+# Human-readable DOCUMENTATION of the component's data edges: what it consumes and
+# what it produces. This is documentation only -- it is NOT validated or enforced,
+# and nothing in the pipeline checks tensors against it. Treat it like a docstring
+# for the component's inputs/outputs: keep it accurate when the code changes, write
+# it for a human reader (shown in docs, GUI, CLI `describe`, and the wiki).
+# Describe keys/shapes in whatever form reads clearly (e.g. "obs_traj: [B, N, T, 2]",
+# or prose). Do not treat it as a machine-checkable schema.
+contracts:
+  # What this component reads: batch keys, tensors, or data structures it expects
+  # as input, described as free text for a human reader
+  # (e.g. "obs_traj [B,N,T,2], agent_mask [B,N], pred_len").
+  input: ""
+
+  # What this component returns: batch keys, tensors, or data structures it
+  # produces, described as free text for a human reader
+  # (e.g. "pred_trajs [B,N,K,T,2], confidences [B,N,K]").
+  output: ""
+
+# Human-readable and machine-checkable compatibility lists for the component.
+# Compatibility is consumer-owned: a component declares which other component
+# names it can consume or be assembled with. Producers that only emit the common
+# contract usually leave this empty.
+#
+# Use only keys that apply to the component:
+#   dataloaders: [track, scene]
+#   preprocessors: [displacement]
+#   heads: [point, gaussian, bivariate_gaussian, multimodal_mlp]
+#   losses: [mse, nll, bivariate_nll, multimodal_min_k]
+#   map:
+#     preprocessors: [simple_lane, multi_lane, vectornet_style]
+#     encoders: [simple_lane, multi_lane, vectornet_style]
+#   interaction:
+#     preprocessors: [occupancy_grid, directional_grid, pairwise_neighbors, hidden_state_grid]
+#     encoders: [occupancy_grid, directional_grid, nearest_neighbor, social_grid]
+compatibility: {}
+
+# Extra registry metadata that does not belong to the runtime constructor.
+metadata:
+  # If false, config validation rejects unknown params for this component.
+  # If true, unknown params are passed through to the builder.
+  allow_extra_params: false

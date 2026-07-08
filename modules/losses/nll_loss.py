@@ -5,6 +5,8 @@ import math
 import torch
 import torch.nn as nn
 
+from modules.losses.loss_utils import apply_masked_reduction, mask_from_output, target_from_output
+
 
 class NLLLoss(nn.Module):
     def __init__(self, eps=1e-6, reduction="mean"):
@@ -12,11 +14,14 @@ class NLLLoss(nn.Module):
         self.eps = eps
         self.reduction = reduction
 
-    def forward(self, pred, target):
+    def forward(self, pred, output):
         """
         pred: (..., 4) -> [mu_x, mu_y, log_var_x, log_var_y]
         target: (..., 2)
         """
+        target = target_from_output(output)
+        mask = mask_from_output(output)
+
         mu = pred[..., :2]
         log_var = pred[..., 2:]
 
@@ -31,8 +36,4 @@ class NLLLoss(nn.Module):
             2 * math.log(2 * math.pi)
         )
 
-        if self.reduction == "mean":
-            return loss.mean()
-        if self.reduction == "sum":
-            return loss.sum()
-        return loss
+        return apply_masked_reduction(loss, mask=mask, reduction=self.reduction)

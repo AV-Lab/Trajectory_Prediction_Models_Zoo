@@ -1,0 +1,17 @@
+component_type: map_preprocessor
+name: multi_lane
+aliases: []
+class_path: modules.preprocessors.map.MultiLanePreprocessor
+description: Selects multiple nearest lane polylines per agent and samples each in agent-local coordinates.
+
+params:
+  num_points: {type: int, default: 20}
+  num_lanes: {type: int, default: 3}
+  front_radius_m: {type: float, default: 100.0}
+  side_back_radius_m: {type: float, default: 30.0}
+
+contracts:
+  input:
+    map_data: vector_layers
+  output:
+    keys: [lane_polylines, lane_mask]

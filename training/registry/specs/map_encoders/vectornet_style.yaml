@@ -1,0 +1,16 @@
+component_type: map_encoder
+name: vectornet_style
+aliases: [vectornet]
+class_path: models.components.map.vectornet_style_encoder.VectorNetStyleEncoder
+description: Minimal VectorNet-style map encoder.
+
+params:
+  input_dim: {type: int, default: 2}
+  embedding_dim: {type: int, default: 32}
+  hidden_dim: {type: any, default: null}
+  num_layers: {type: int, default: 2}
+  dropout: {type: float, default: 0.0}
+
+compatibility:
+  map:
+    preprocessors: [vectornet_style]

@@ -1,0 +1,9 @@
+component_type: scheduler
+name: multistep_lr
+aliases: []
+class_path: torch.optim.lr_scheduler.MultiStepLR
+description: Decays learning rate at specified epoch milestones.
+
+params:
+  milestones: {type: list, default: [10, 20]}
+  gamma: {type: float, default: 0.5}

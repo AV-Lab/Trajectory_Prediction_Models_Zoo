@@ -1,0 +1,16 @@
+component_type: map_encoder
+name: simple_lane
+aliases: [single_lane]
+class_path: models.components.map.simple_lane_encoder.SimpleLaneEncoder
+description: Encodes one sampled lane polyline per agent.
+
+params:
+  input_dim: {type: int, default: 2}
+  embedding_dim: {type: int, default: 32}
+  hidden_dim: {type: any, default: null}
+  num_layers: {type: int, default: 2}
+  dropout: {type: float, default: 0.0}
+
+compatibility:
+  map:
+    preprocessors: [simple_lane]

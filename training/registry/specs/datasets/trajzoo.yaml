@@ -1,0 +1,24 @@
+component_type: dataset
+name: trajzoo_dataset
+aliases: [trajzoo]
+class_path: data.datasets.trajzoo_dataset.TrajZooDataset
+description: Reader for converted TrajZoo scene/frame pickle datasets.
+
+params:
+  root: {type: str, required: true}
+  split: {type: str, required: true}
+  obs_len: {type: int, default: 10}
+  pred_len: {type: int, default: 20}
+  sample_obs_len: {type: any, default: null}
+  allow_partial_future: {type: bool, default: false}
+  min_future_len: {type: int, default: 1}
+  sliding_window: {type: int, default: 1}
+  sample_fraction: {type: float, default: 1.0}
+  sample_seed: {type: int, default: 42}
+  scenario_ids: {type: list, default: null}
+  max_scenarios: {type: any, default: null}
+  load_map: {type: bool, default: false}
+
+metadata:
+  allow_extra_params: false
+  storage: converted

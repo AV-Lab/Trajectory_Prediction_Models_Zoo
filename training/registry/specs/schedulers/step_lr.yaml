@@ -1,0 +1,9 @@
+component_type: scheduler
+name: step_lr
+aliases: []
+class_path: torch.optim.lr_scheduler.StepLR
+description: Decays learning rate every fixed number of epochs.
+
+params:
+  step_size: {type: int, default: 10}
+  gamma: {type: float, default: 0.5}

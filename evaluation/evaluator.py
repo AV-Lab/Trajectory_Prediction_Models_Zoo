@@ -6,18 +6,14 @@ from pathlib import Path
 
 import torch
 
-from data.datasets.dataset_factory import build_dataset
-from data.dataloaders.scene_loader import SceneLoader
-from models.core.model_factory import build_model
-from modules.losses.loss_factory import build_loss
-from modules.preprocessors.preprocessor_factory import build_preprocessor
-from modules.postprocessors.postprocessor_factory import build_postprocessor
 from evaluation.metrics import (
     GaussianCalibrationAccumulator,
     MeanMeter,
+    MultimodalTrajectoryMetricAccumulator,
     TensorStats,
     TrajectoryMetricAccumulator,
 )
+from training.registry import build_component, component_config
 
 try:
     from tqdm.auto import tqdm
@@ -26,13 +22,18 @@ except ImportError:
 
 
 def _move_batch_to_device(batch, device):
-    moved = {}
-    for key, value in batch.items():
-        if isinstance(value, torch.Tensor):
-            moved[key] = value.to(device)
-        else:
-            moved[key] = value
-    return moved
+    if isinstance(batch, torch.Tensor):
+        return batch.to(device)
+    if isinstance(batch, dict):
+        return {
+            key: _move_batch_to_device(value, device)
+            for key, value in batch.items()
+        }
+    if isinstance(batch, list):
+        return [_move_batch_to_device(value, device) for value in batch]
+    if isinstance(batch, tuple):
+        return tuple(_move_batch_to_device(value, device) for value in batch)
+    return batch
 
 
 def _prepare_inputs_targets(batch):
@@ -58,7 +59,7 @@ def _build_components(checkpoint_path, device, obs_len=None, pred_len=None, loss
     preprocessor_params["obs_len"] = int(obs_len)
     preprocessor_params["pred_len"] = int(pred_len)
 
-    model = build_model({
+    model = build_component("model", {
         "name": checkpoint["model_name"],
         "params": checkpoint["model_params"],
     })
@@ -66,9 +67,16 @@ def _build_components(checkpoint_path, device, obs_len=None, pred_len=None, loss
     model.to(device)
     model.eval()
 
-    preprocessor = build_preprocessor({
+    preprocessor = build_component("preprocessor", {
         "name": preprocessor_name,
         "params": preprocessor_params,
+    })
+
+    map_preprocessor_name = checkpoint.get("map_preprocessor_name", "none")
+    map_preprocessor_params = dict(checkpoint.get("map_preprocessor_params", {}))
+    map_preprocessor = build_component("map_preprocessor", {
+        "name": map_preprocessor_name,
+        "params": map_preprocessor_params,
     })
 
     postprocessor_name = checkpoint.get("postprocessor_name")
@@ -79,20 +87,25 @@ def _build_components(checkpoint_path, device, obs_len=None, pred_len=None, loss
 
     postprocessor = None
     if postprocessor_name is not None:
-        postprocessor = build_postprocessor({
+        postprocessor = build_component("postprocessor", {
             "name": postprocessor_name,
             "params": postprocessor_params,
         })
 
-    criterion = build_loss({
+    loss_params = dict(checkpoint.get("loss_params", {}))
+    loss_params["reduction"] = loss_reduction
+
+    criterion = build_component("loss", {
         "name": checkpoint["loss_name"],
-        "params": {"reduction": loss_reduction},
+        "params": loss_params,
     })
 
     return {
         "checkpoint": checkpoint,
         "model": model,
         "preprocessor": preprocessor,
+        "map_preprocessor": map_preprocessor,
+        "use_map_data": map_preprocessor is not None,
         "postprocessor": postprocessor,
         "criterion": criterion,
         "obs_len": int(obs_len),
@@ -102,13 +115,21 @@ def _build_components(checkpoint_path, device, obs_len=None, pred_len=None, loss
 
 def _postprocess_predictions(raw_output, postprocessor, batch):
     if postprocessor is None:
+        if isinstance(raw_output, dict):
+            processed = dict(raw_output)
+            processed["pred_trajs"] = processed["pred_trajs"][..., :2]
+            return processed
         return raw_output[..., :2]
 
-    last_position = batch.get("last_position")
+    output = batch.get("output", {})
+    last_position = output.get("last_position", batch.get("last_position"))
     return postprocessor.process(raw_output, last_position=last_position)
 
 
 def _update_uncertainty_stats(stats, raw_output, mask):
+    if isinstance(raw_output, dict):
+        return
+
     if raw_output.size(-1) == 4:
         values = raw_output[..., 2:4][mask]
         if values.numel() == 0:
@@ -146,7 +167,8 @@ def _set_progress_loss(progress, loss):
 
 
 def _target_track_mask(batch, device):
-    mask = batch.get("target_agent")
+    output = batch.get("output", {})
+    mask = output.get("target_agent", batch.get("target_agent"))
     if mask is None:
         return None
     return mask.to(device=device, dtype=torch.bool)
@@ -155,9 +177,93 @@ def _target_track_mask(batch, device):
 def _select_target_tracks(tensor, target_mask):
     if tensor is None:
         return None
+    if isinstance(tensor, dict):
+        return {
+            key: _select_target_tracks(value, target_mask)
+            for key, value in tensor.items()
+        }
     if target_mask is None:
         return tensor
+    if not isinstance(tensor, torch.Tensor):
+        return tensor
+    if tensor.dim() == 0 or tensor.size(0) != target_mask.numel():
+        return tensor
     return tensor[target_mask]
+
+
+def _uses_scene_loader(checkpoint):
+    model_name = checkpoint.get("model_name", "").lower()
+    return model_name.startswith(("context_lstm", "social_lstm"))
+
+
+def _flatten_track_tensor(tensor, scene_layout):
+    if tensor is None:
+        return None
+    if isinstance(tensor, dict):
+        return {
+            key: _flatten_track_tensor(value, scene_layout)
+            for key, value in tensor.items()
+        }
+    if not isinstance(tensor, torch.Tensor):
+        return tensor
+    if scene_layout:
+        return tensor.reshape(tensor.size(0) * tensor.size(1), *tensor.shape[2:])
+    return tensor
+
+
+def _flatten_track_mask(mask, scene_layout):
+    if mask is None:
+        return None
+    if scene_layout:
+        return mask.reshape(mask.size(0) * mask.size(1), *mask.shape[2:])
+    return mask
+
+
+def _model_forward(model, batch):
+    if "input" in batch:
+        return model(batch["input"])
+
+    obs, target = _prepare_inputs_targets(batch)
+    return model(obs, target.size(-2))
+
+
+def _track_count(pred):
+    if isinstance(pred, dict):
+        return pred["pred_trajs"].size(0)
+    return pred.size(0)
+
+
+def _loss_from_values(loss_values, output):
+    if loss_values is None:
+        return None, 0
+    if not isinstance(loss_values, torch.Tensor):
+        return None, 0
+    if loss_values.dim() == 0:
+        return loss_values, 1
+
+    mask = output.get("mask") if isinstance(output, dict) else None
+    if isinstance(mask, torch.Tensor) and mask.dim() >= 1 and mask.size(0) == loss_values.size(0):
+        valid = mask.to(device=loss_values.device, dtype=torch.bool).any(dim=-1)
+        values = loss_values[valid]
+    else:
+        values = loss_values.reshape(-1)
+
+    if values.numel() == 0:
+        return None, 0
+    return values.mean(), int(values.numel())
+
+
+def _compute_loss(criterion, raw_output, target, output, mask, target_track_mask):
+    if isinstance(raw_output, dict):
+        loss_output = _select_target_tracks(raw_output, target_track_mask)
+        loss_supervision = _select_target_tracks(output, target_track_mask)
+        loss_values = criterion(loss_output, loss_supervision)
+        return _loss_from_values(loss_values, loss_supervision)
+
+    loss_output = _select_target_tracks(raw_output, target_track_mask)
+    loss_target = _select_target_tracks(target, target_track_mask)
+    loss_mask = _select_target_tracks(mask, target_track_mask)
+    return _masked_loss(criterion, loss_output, loss_target, loss_mask)
 
 
 def _masked_loss(criterion, pred, target, mask):
@@ -174,6 +280,32 @@ def _masked_loss(criterion, pred, target, mask):
     if valid_loss.numel() == 0:
         return None, 0
     return valid_loss.mean(), int(valid_loss.numel())
+
+
+def _highest_confidence_trajectory(pred_abs, raw_output=None):
+    if not isinstance(pred_abs, dict):
+        return pred_abs
+
+    pred_trajs = pred_abs["pred_trajs"]
+    scores = None
+    if raw_output is not None and isinstance(raw_output, dict):
+        scores = raw_output.get("conf_logits", raw_output.get("confidences"))
+    if scores is None:
+        scores = pred_abs.get("conf_logits", pred_abs.get("confidences"))
+
+    if scores is None:
+        mode_index = torch.zeros(pred_trajs.shape[:-3], dtype=torch.long, device=pred_trajs.device)
+    else:
+        mode_index = scores.argmax(dim=-1)
+
+    gather_index = mode_index.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
+    gather_index = gather_index.expand(
+        *mode_index.shape,
+        1,
+        pred_trajs.size(-2),
+        pred_trajs.size(-1),
+    )
+    return pred_trajs.gather(dim=-3, index=gather_index).squeeze(-3)
 
 
 def _resolve_eval_protocol(eval_protocol):
@@ -236,36 +368,47 @@ def evaluate_checkpoint(
     if min_future_len > int(components["pred_len"]):
         raise ValueError("min_future_len cannot be greater than pred_len.")
 
-    dataset = build_dataset({
-        "name": dataset_name,
-        "root": data_path,
-        "split": split,
-        "obs_len": components["obs_len"],
-        "pred_len": components["pred_len"],
-        "sample_obs_len": sample_obs_len,
-        "allow_partial_future": allow_partial_future,
-        "min_future_len": min_future_len,
-        "sliding_window": effective_sliding_window,
-    })
+    dataset = build_component("dataset", component_config(
+        "dataset",
+        dataset_name,
+        {
+            "root": data_path,
+            "split": split,
+            "obs_len": components["obs_len"],
+            "pred_len": components["pred_len"],
+            "sample_obs_len": sample_obs_len,
+            "allow_partial_future": allow_partial_future,
+            "min_future_len": min_future_len,
+            "sliding_window": effective_sliding_window,
+            "load_map": components["use_map_data"],
+        },
+    ))
 
     if getattr(dataset, "has_future", True) is False:
         raise ValueError(
             f"The {dataset_name} split '{split}' does not contain future ground truth. "
-            "Metrics require future labels. Run `inference.py submission` to generate "
-            "an output file for manual leaderboard submission."
+            "Metrics require future labels; use a labeled split such as validation."
         )
 
-    loader = SceneLoader(
+    loader_name = "scene" if _uses_scene_loader(components["checkpoint"]) else "track"
+    loader = build_component(
+        "dataloader",
+        {
+            "name": loader_name,
+            "params": {
+                "batch_size": batch_size,
+                "num_workers": num_workers,
+            },
+        },
         dataset=dataset,
         preprocessor=components["preprocessor"],
-        batch_size=batch_size,
         shuffle=False,
-        num_workers=num_workers,
-        use_sensors_data=False,
+        map_preprocessor=components["map_preprocessor"],
     )
 
     loss_meter = MeanMeter()
     trajectory_metrics = TrajectoryMetricAccumulator()
+    multimodal_metrics = MultimodalTrajectoryMetricAccumulator()
     uncertainty_stats = TensorStats()
     calibration = GaussianCalibrationAccumulator()
     num_batches = 0
@@ -276,15 +419,40 @@ def evaluate_checkpoint(
     for batch in progress:
         num_batches += 1
         batch = _move_batch_to_device(batch, device)
-        obs, target = _prepare_inputs_targets(batch)
+        output = batch.get("output")
+        if output is None:
+            obs, target = _prepare_inputs_targets(batch)
+            output = {
+                "target": target,
+                "future_traj": batch["future_traj"],
+                "future_mask": batch.get("future_mask"),
+                "target_agent": batch.get("target_agent"),
+                "last_position": batch.get("last_position"),
+            }
+        target = output["target"]
 
-        if obs.size(0) == 0:
+        if target.numel() == 0:
             skipped_batches += 1
             continue
 
+        raw_output = _model_forward(components["model"], batch)
+        scene_layout = target.dim() == 4
+
+        flat_raw_output = _flatten_track_tensor(raw_output, scene_layout)
+        flat_target = _flatten_track_tensor(target, scene_layout)
+        flat_output = _flatten_track_tensor(output, scene_layout)
+
+        future_mask = output.get("mask", output.get("future_mask", batch.get("future_mask")))
+        if future_mask is None:
+            future_mask = torch.ones(target.shape[:-1], dtype=torch.bool, device=device)
+        else:
+            future_mask = future_mask.to(device=device, dtype=torch.bool)
+        flat_future_mask = _flatten_track_mask(future_mask, scene_layout)
+
         target_track_mask = _target_track_mask(batch, device)
+        target_track_mask = _flatten_track_mask(target_track_mask, scene_layout)
         if target_track_mask is not None:
-            if target_track_mask.numel() != obs.size(0):
+            if target_track_mask.numel() != _track_count(flat_raw_output):
                 raise ValueError(
                     "target_agent mask length does not match the number of processed tracks."
                 )
@@ -292,17 +460,14 @@ def evaluate_checkpoint(
                 skipped_batches += 1
                 continue
 
-        raw_output = components["model"](obs, target.size(1))
-        future_mask = batch.get("future_mask")
-        if future_mask is None:
-            future_mask = torch.ones(raw_output.shape[:2], dtype=torch.bool, device=device)
-        else:
-            future_mask = future_mask.to(device=device, dtype=torch.bool)
-
-        loss_output = _select_target_tracks(raw_output, target_track_mask)
-        loss_target = _select_target_tracks(target, target_track_mask)
-        loss_mask = _select_target_tracks(future_mask, target_track_mask)
-        loss, loss_count = _masked_loss(components["criterion"], loss_output, loss_target, loss_mask)
+        loss, loss_count = _compute_loss(
+            criterion=components["criterion"],
+            raw_output=flat_raw_output,
+            target=flat_target,
+            output=flat_output,
+            mask=flat_future_mask,
+            target_track_mask=target_track_mask,
+        )
         if loss is not None:
             loss_meter.update(loss.item(), loss_count)
             _set_progress_loss(progress, loss_meter.avg)
@@ -312,34 +477,49 @@ def evaluate_checkpoint(
             postprocessor=components["postprocessor"],
             batch=batch,
         )
+        flat_pred_abs = _flatten_track_tensor(pred_abs, scene_layout)
+        future_traj = output.get("future_traj", batch["future_traj"])
+        flat_future_traj = _flatten_track_tensor(future_traj, scene_layout)
+        flat_single_pred_abs = _highest_confidence_trajectory(
+            flat_pred_abs,
+            raw_output=flat_raw_output,
+        )
 
         metric_mask = (
-            _select_target_tracks(future_mask, target_track_mask)
-            if future_mask is not None
+            _select_target_tracks(flat_future_mask, target_track_mask)
+            if flat_future_mask is not None
             else None
         )
         trajectory_metrics.update(
-            pred=_select_target_tracks(pred_abs, target_track_mask),
-            target=_select_target_tracks(batch["future_traj"], target_track_mask),
+            pred=_select_target_tracks(flat_single_pred_abs, target_track_mask),
+            target=_select_target_tracks(flat_future_traj, target_track_mask),
             mask=metric_mask,
         )
 
-        eval_raw_output = _select_target_tracks(raw_output, target_track_mask)
-        eval_target = _select_target_tracks(target, target_track_mask)
-        eval_future_mask = _select_target_tracks(future_mask, target_track_mask)
+        eval_raw_output = _select_target_tracks(flat_raw_output, target_track_mask)
+        eval_target = _select_target_tracks(flat_target, target_track_mask)
+        eval_future_mask = _select_target_tracks(flat_future_mask, target_track_mask)
 
-        _update_uncertainty_stats(uncertainty_stats, eval_raw_output, eval_future_mask)
-        calibration.update(eval_raw_output, eval_target, eval_future_mask)
+        if isinstance(flat_pred_abs, dict):
+            multimodal_metrics.update(
+                pred=_select_target_tracks(flat_pred_abs["pred_trajs"], target_track_mask),
+                target=_select_target_tracks(flat_future_traj, target_track_mask),
+                mask=metric_mask,
+            )
+
+        if not isinstance(eval_raw_output, dict):
+            _update_uncertainty_stats(uncertainty_stats, eval_raw_output, eval_future_mask)
+            calibration.update(eval_raw_output, eval_target, eval_future_mask)
 
     if num_batches > 0 and skipped_batches == num_batches:
         raise ValueError(
             f"No valid future ground truth was found for {dataset_name} split '{split}'. "
-            "Metrics cannot be computed on hidden-label test splits. Run "
-            "`inference.py submission` to generate an output file for manual "
-            "leaderboard submission."
+            "Metrics cannot be computed on hidden-label test splits; use a labeled "
+            "split such as validation."
         )
 
     metric_values = trajectory_metrics.compute()
+    multimodal_values = multimodal_metrics.compute()
     calibration_values = calibration.compute()
 
     output_dir = Path(output_dir)
@@ -378,7 +558,10 @@ def evaluate_checkpoint(
         "eval_loss": loss_meter.avg,
         "ade": metric_values["ade"],
         "fde": metric_values["fde"],
+        "min_ade": multimodal_values["min_ade"],
+        "min_fde": multimodal_values["min_fde"],
         "num_tracks": metric_values["num_tracks"],
+        "num_multimodal_tracks": multimodal_values["num_multimodal_tracks"],
         "uncertainty": uncertainty_stats.compute(),
         "calibration": calibration_values,
         "calibration_plot": calibration_plot_path,

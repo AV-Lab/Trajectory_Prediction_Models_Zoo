@@ -1,0 +1,12 @@
+component_type: optimizer
+name: adamw
+aliases: []
+class_path: torch.optim.AdamW
+description: AdamW optimizer.
+
+params:
+  lr: {type: float, default: 0.001}
+  weight_decay: {type: float, default: 0.0}
+
+metadata:
+  allow_extra_params: true

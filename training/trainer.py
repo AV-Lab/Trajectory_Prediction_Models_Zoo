@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+"""
+Owns the training loop: running an epoch of training/validation and
+checkpointing. Everything about *what* to train (model, loss, optimizer,
+data) is assembled elsewhere (see `train.py`, `training/config.py`); this
+module only owns *how* an epoch runs and what gets saved.
+"""
 
 import os
 import torch
@@ -11,6 +17,13 @@ except ImportError:
 
 
 class Trainer:
+    """
+    Runs training/validation epochs and manages checkpointing.
+
+    Expects each dataloader item to already be the model-facing batch with
+    `"input"` and `"output"`.
+    """
+
     def __init__(
         self,
         model,
@@ -18,20 +31,52 @@ class Trainer:
         optimizer,
         scheduler,
         train_cfg,
+        checkpoint_cfg,
         model_cfg,
         preprocessor_cfg,
         postprocessor_cfg,
         loss_cfg,
         device,
+        map_preprocessor_cfg=None,
     ):
+        """
+        Initialize the trainer and create the checkpoint save directory.
+
+        Args:
+            model (torch.nn.Module): Model to train; moved to `device`.
+            criterion (callable): Loss function, called as
+                `criterion(prediction, batch["output"])`.
+            optimizer (torch.optim.Optimizer): Optimizer stepped once per batch.
+            scheduler or None: LR scheduler stepped once per epoch via
+                `.step()` (no metric argument), or None to disable.
+            train_cfg (dict): Training config; must contain `"epochs"` and
+                `"save_dir"`.
+            checkpoint_cfg (dict): Full resolved training config, saved in
+                checkpoints so inference/evaluation can rebuild the pipeline.
+            model_cfg (dict): Resolved model `{"name", "params"}` config,
+                recorded in checkpoints.
+            preprocessor_cfg (dict): Resolved preprocessor config, recorded
+                in checkpoints.
+            postprocessor_cfg (dict): Resolved postprocessor config,
+                recorded in checkpoints.
+            loss_cfg (dict): Resolved loss config, recorded in checkpoints.
+            device (torch.device): Device to run training on.
+            map_preprocessor_cfg (dict or None): Resolved map_preprocessor
+                config, recorded in checkpoints. None if maps are unused.
+
+        Returns:
+            None
+        """
         self.model = model.to(device)
         self.criterion = criterion
         self.optimizer = optimizer
         self.scheduler = scheduler
         self.train_cfg = train_cfg
+        self.checkpoint_cfg = checkpoint_cfg
         self.model_cfg = model_cfg
         self.preprocessor_cfg = preprocessor_cfg
         self.postprocessor_cfg = postprocessor_cfg
+        self.map_preprocessor_cfg = map_preprocessor_cfg
         self.loss_cfg = loss_cfg
         self.device = device
 
@@ -41,38 +86,97 @@ class Trainer:
 
         os.makedirs(self.save_dir, exist_ok=True)
 
-    def _move_batch_to_device(self, batch):
-        moved_batch = {}
+    def _move_to_device(self, value):
+        """
+        Recursively move tensors in a (possibly nested) batch to `self.device`.
 
-        for key, value in batch.items():
-            if isinstance(value, torch.Tensor):
-                moved_batch[key] = value.to(self.device)
-            else:
-                moved_batch[key] = value
+        Args:
+            value: A tensor, or a dict/list/tuple that may contain tensors
+                at any depth; anything else is returned unchanged.
 
-        return moved_batch
+        Returns:
+            The same structure as `value`, with every contained tensor
+                moved to `self.device`.
+        """
+        if isinstance(value, torch.Tensor):
+            return value.to(self.device)
+        if isinstance(value, dict):
+            return {
+                key: self._move_to_device(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [self._move_to_device(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(self._move_to_device(item) for item in value)
+        return value
 
-    def _prepare_inputs_targets(self, batch):
-        if "obs_disp" in batch and "future_disp" in batch:
-            obs = batch["obs_disp"]
-            target = batch["future_disp"]
-            return obs, target
+    def _has_valid_output(self, batch):
+        """
+        Check whether a batch has a non-empty target to train/evaluate against.
 
-        obs = batch["obs_traj"]
-        target = batch["future_traj"]
-        return obs, target
+        Args:
+            batch (dict): Batch dict, expected to have an `"output"` key.
+
+        Returns:
+            bool: True if `batch["output"]["target"]` is a tensor with at
+                least one element; False if `"output"` is missing, or
+                `"target"` is missing/not a tensor/empty.
+        """
+        output = batch.get("output")
+        if output is None:
+            return False
+        target = output.get("target")
+        return isinstance(target, torch.Tensor) and target.numel() > 0
 
     def _progress(self, dataloader, description):
+        """
+        Wrap a dataloader in a tqdm progress bar, if tqdm is available.
+
+        Args:
+            dataloader: Iterable to wrap.
+            description (str): Progress bar label.
+
+        Returns:
+            The tqdm-wrapped iterable, or `dataloader` unchanged if tqdm
+                isn't installed.
+        """
         if tqdm is None:
             return dataloader
         return tqdm(dataloader, desc=description, total=len(dataloader), leave=False)
 
     @staticmethod
     def _set_progress_loss(progress, loss):
+        """
+        Update a tqdm progress bar's postfix with the running loss, if possible.
+
+        Args:
+            progress: Value returned by `_progress` (a tqdm bar, or a plain
+                iterable that doesn't support `set_postfix`).
+            loss (float): Current running loss to display.
+
+        Returns:
+            None
+        """
         if hasattr(progress, "set_postfix"):
             progress.set_postfix(loss=f"{loss:.6f}")
 
     def train_epoch(self, dataloader, epoch=None):
+        """
+        Run one training epoch: forward, backward, optimizer step per batch.
+
+        Args:
+            dataloader: Iterable of model-facing batch dicts.
+            epoch (int or None): Epoch number, used only for the progress
+                bar label.
+
+        Returns:
+            float: Mean training loss over all non-skipped batches.
+
+        Raises:
+            RuntimeError: If every batch in the epoch was skipped (empty
+                target), so no loss could be computed.
+        """
         self.model.train()
         running_loss = 0.0
         num_steps = 0
@@ -82,18 +186,16 @@ class Trainer:
         progress = self._progress(dataloader, description)
 
         for batch in progress:
-            batch = self._move_batch_to_device(batch)
-            obs, target = self._prepare_inputs_targets(batch)
+            batch = self._move_to_device(batch)
 
-            if obs.size(0) == 0:
+            if not self._has_valid_output(batch):
                 skipped_batches += 1
                 continue
 
             self.optimizer.zero_grad()
 
-            pred_len = target.size(1)
-            output = self.model(obs, pred_len)
-            loss = self.criterion(output, target)
+            prediction = self.model(batch["input"])
+            loss = self.criterion(prediction, batch["output"])
 
             loss.backward()
             self.optimizer.step()
@@ -113,6 +215,21 @@ class Trainer:
 
     @torch.no_grad()
     def validate_epoch(self, dataloader, epoch=None):
+        """
+        Run one validation epoch: forward-only, no gradient updates.
+
+        Args:
+            dataloader: Iterable of model-facing batch dicts.
+            epoch (int or None): Epoch number, used only for the progress
+                bar label.
+
+        Returns:
+            float: Mean validation loss over all non-skipped batches.
+
+        Raises:
+            RuntimeError: If every batch in the epoch was skipped (empty
+                target), so no loss could be computed.
+        """
         self.model.eval()
         running_loss = 0.0
         num_steps = 0
@@ -122,16 +239,14 @@ class Trainer:
         progress = self._progress(dataloader, description)
 
         for batch in progress:
-            batch = self._move_batch_to_device(batch)
-            obs, target = self._prepare_inputs_targets(batch)
+            batch = self._move_to_device(batch)
 
-            if obs.size(0) == 0:
+            if not self._has_valid_output(batch):
                 skipped_batches += 1
                 continue
 
-            pred_len = target.size(1)
-            output = self.model(obs, pred_len)
-            loss = self.criterion(output, target)
+            prediction = self.model(batch["input"])
+            loss = self.criterion(prediction, batch["output"])
 
             running_loss += loss.item()
             num_steps += 1
@@ -147,6 +262,20 @@ class Trainer:
         return running_loss / max(num_steps, 1)
 
     def save_checkpoint(self, epoch, filename, train_loss=None, val_loss=None):
+        """
+        Save a checkpoint with model/optimizer/scheduler state plus the
+        component configs needed to rebuild the pipeline at inference time.
+
+        Args:
+            epoch (int): Epoch number to record.
+            filename (str): Checkpoint filename, saved under `self.save_dir`.
+            train_loss (float or None): Training loss to record.
+            val_loss (float or None): Validation loss to record, or None if
+                validation was skipped this epoch.
+
+        Returns:
+            None
+        """
         checkpoint_path = os.path.join(self.save_dir, filename)
 
         torch.save(
@@ -154,13 +283,21 @@ class Trainer:
                 "epoch": epoch,
                 "train_loss": train_loss,
                 "val_loss": val_loss,
+                "config": self.checkpoint_cfg,
                 "model_name": self.model_cfg["name"],
                 "model_params": self.model_cfg["params"],
                 "preprocessor_name": self.preprocessor_cfg["name"],
                 "preprocessor_params": self.preprocessor_cfg["params"],
                 "postprocessor_name": self.postprocessor_cfg["name"],
                 "postprocessor_params": self.postprocessor_cfg["params"],
+                "map_preprocessor_name": (
+                    self.map_preprocessor_cfg or {"name": "none"}
+                )["name"],
+                "map_preprocessor_params": (
+                    self.map_preprocessor_cfg or {"params": {}}
+                )["params"],
                 "loss_name": self.loss_cfg["name"],
+                "loss_params": self.loss_cfg.get("params", {}),
                 "model_state_dict": self.model.state_dict(),
                 "optimizer_state_dict": self.optimizer.state_dict(),
                 "scheduler_state_dict": self.scheduler.state_dict() if self.scheduler else None,
@@ -168,11 +305,40 @@ class Trainer:
             checkpoint_path,
         )
 
-    def fit(self, train_loader, val_loader=None):
+    def fit(self, train_loader, val_loader=None, eval_every=1):
+        """
+        Run the full training loop for `self.epochs` epochs.
+
+        Every epoch trains and saves `"last.pth"`. Validation runs every
+        `eval_every` epochs, and always on the final epoch regardless of
+        `eval_every`, so `best.pth`/`best_val_loss` never go stale relative
+        to the last epoch trained. Whenever validation runs and improves on
+        `self.best_val_loss`, `"best.pth"` is also saved. The scheduler (if
+        any) steps once per epoch, after the epoch's checkpointing.
+
+        Args:
+            train_loader: Iterable of training batches.
+            val_loader or None: Iterable of validation batches, or None to
+                train without validation.
+            eval_every (int): Run validation every this many epochs (plus
+                always on the final epoch). Must be positive.
+
+        Returns:
+            None
+
+        Raises:
+            ValueError: If `eval_every` is not positive.
+        """
+        eval_every = int(eval_every)
+        if eval_every <= 0:
+            raise ValueError("eval_every must be positive.")
+
         for epoch in range(1, self.epochs + 1):
             train_loss = self.train_epoch(train_loader, epoch=epoch)
 
-            if val_loader is not None:
+            is_last_epoch = epoch == self.epochs
+            should_validate = val_loader is not None and (epoch % eval_every == 0 or is_last_epoch)
+            if should_validate:
                 val_loss = self.validate_epoch(val_loader, epoch=epoch)
                 is_best = val_loss < self.best_val_loss
                 if is_best:
@@ -194,13 +360,16 @@ class Trainer:
                 best_text = " [best]" if is_best else ""
                 print(f"Epoch {epoch}: train_loss={train_loss:.6f}, val_loss={val_loss:.6f}{best_text}")
             else:
-                print(f"Epoch {epoch}: train_loss={train_loss:.6f}")
                 self.save_checkpoint(
                     epoch,
                     "last.pth",
                     train_loss=train_loss,
                     val_loss=None,
                 )
+                if val_loader is None:
+                    print(f"Epoch {epoch}: train_loss={train_loss:.6f}")
+                else:
+                    print(f"Epoch {epoch}: train_loss={train_loss:.6f}, val_loss=skipped")
 
             if self.scheduler is not None:
                 self.scheduler.step()

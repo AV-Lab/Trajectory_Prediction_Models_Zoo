@@ -301,7 +301,7 @@ class FrameDataBuilder:
         return is_image_mode(self.mode)
 
     def _uses_boxes(self):
-        return self._is_lidar_mode()
+        return self._is_lidar_mode() or self._is_image_mode()
 
     def _map_z(self):
         return LIDAR_MAP_Z if self._is_lidar_mode() else MAP_Z
@@ -333,36 +333,119 @@ class FrameDataBuilder:
 
         current_state = item.get("current_state") or {}
         state = current_state.get("state") or {}
-        z = current_state.get("z", state.get("z"))
-        if z is None:
+        center_z, height = self._item_bbox_center_z_height(item, current_state)
+        if center_z is None:
+            center_z = current_state.get("z", state.get("z"))
+            height = self._state_height(current_state, state)
+
+        try:
+            base_z = float(center_z)
+        except (TypeError, ValueError):
             return offset
 
-        size = None
+        if height is not None and np.isfinite(height):
+            base_z -= max(float(height), 0.0) * 0.5
+
+        return base_z - float(self.world_origin[2]) + float(offset)
+
+    def _item_bbox_center_z_height(self, item, current_state):
+        bbox = item.get("bbox")
+        if bbox is None:
+            bbox = current_state.get("bbox")
+        return self._bbox_center_z_height(bbox)
+
+    def _bbox_center_z_height(self, bbox):
+        if bbox is None:
+            return None, None
+        if isinstance(bbox, dict):
+            corners = bbox.get("corners")
+            if corners is not None:
+                return self._corners_center_z_height(corners)
+
+            center = bbox.get("center")
+            if center is None:
+                center = bbox.get("position")
+            z = bbox.get("z")
+            if z is None:
+                z = self._point_z(center)
+            size = bbox.get("size")
+            if size is None:
+                size = bbox.get("extent")
+            return self._finite_float(z), self._size_height(size)
+
+        try:
+            values = np.asarray(bbox, dtype=float)
+        except Exception:
+            return None, None
+        if values.ndim == 2 and values.shape[0] >= 8 and values.shape[1] >= 3:
+            return self._corners_center_z_height(values)
+        values = values.reshape(-1)
+        if values.size >= 6:
+            return self._finite_float(values[2]), self._size_height(values[3:6])
+        return None, None
+
+    def _state_height(self, current_state, state):
         for candidate in (
             current_state.get("size"),
             current_state.get("extent"),
             state.get("size"),
             state.get("extent"),
         ):
-            if candidate is not None:
-                size = candidate
-                break
+            height = self._size_height(candidate)
+            if height is not None:
+                return height
+        return None
 
+    @staticmethod
+    def _size_height(size):
+        if size is None:
+            return None
         try:
-            base_z = float(z)
+            size = np.asarray(size, dtype=float).reshape(-1)
+        except Exception:
+            return None
+        if size.size < 3 or not np.isfinite(size[2]):
+            return None
+        return max(float(size[2]), 0.0)
+
+    @staticmethod
+    def _corners_center_z_height(corners):
+        try:
+            corners = np.asarray(corners, dtype=float)
+        except Exception:
+            return None, None
+        if corners.ndim != 2 or corners.shape[1] < 3:
+            return None, None
+        z_values = corners[:, 2]
+        z_values = z_values[np.isfinite(z_values)]
+        if z_values.size == 0:
+            return None, None
+        z_min = float(np.min(z_values))
+        z_max = float(np.max(z_values))
+        return (z_min + z_max) * 0.5, max(z_max - z_min, 0.0)
+
+    @staticmethod
+    def _point_z(point, default=None):
+        if point is None:
+            return default
+        try:
+            point = np.asarray(point, dtype=float).reshape(-1)
+        except Exception:
+            return default
+        if point.size < 3:
+            return default
+        z = FrameDataBuilder._finite_float(point[2])
+        return default if z is None else z
+
+    @staticmethod
+    def _finite_float(value):
+        try:
+            value = float(value)
         except (TypeError, ValueError):
-            return offset
-
-        z_is_bottom = bool(current_state.get("z_is_bottom", state.get("z_is_bottom", True)))
-        if not z_is_bottom and size is not None:
-            try:
-                size = np.asarray(size, dtype=float).reshape(-1)
-                if size.size >= 3 and np.isfinite(size[2]):
-                    base_z -= max(float(size[2]), 0.0) * 0.5
-            except Exception:
-                pass
-
-        return base_z - float(self.world_origin[2]) + float(offset)
+            return None
+        if not np.isfinite(value):
+            return None
+        return value
 
     def _choose_origin(self, result):
         if self._is_image_mode() and self._image_size_for_local() is not None:
@@ -370,6 +453,9 @@ class FrameDataBuilder:
         ego = result.get("ego_state") or {}
         point = _xy3(ego.get("center") or ego.get("position"), z=ego.get("z", 0.0))
         if point is not None:
+            if self._is_lidar_mode():
+                self.last_ego_origin = point
+                return point
             if self.last_ego_origin is None:
                 self.last_ego_origin = point
             return self.last_ego_origin
@@ -445,7 +531,8 @@ class FrameDataBuilder:
         if not ego_state:
             return []
         bbox = ego_state.get("bbox")
-        segments = self._segments_from_bbox(bbox)
+        heading = ego_state.get("heading", ego_state.get("yaw"))
+        segments = self._segments_from_bbox(bbox, heading=heading)
         if len(segments) > 0:
             return segments
 
@@ -454,10 +541,8 @@ class FrameDataBuilder:
             if candidate is not None:
                 size = candidate
                 break
-        heading = ego_state.get("heading", ego_state.get("yaw"))
         z = ego_state.get("z", 0.0)
-        z_is_bottom = bool(ego_state.get("z_is_bottom", True))
-        return self._segments_from_center_size(center, size, heading, z, z_is_bottom=z_is_bottom)
+        return self._segments_from_center_size(center, size, heading, z)
 
     def _box_segments(self, item, current):
         current_state = item.get("current_state") or {}
@@ -465,11 +550,13 @@ class FrameDataBuilder:
         if bbox is None:
             bbox = current_state.get("bbox")
 
-        segments = self._segments_from_bbox(bbox)
+        state = current_state.get("state") or {}
+        heading = current_state.get("heading", state.get("heading", state.get("yaw")))
+
+        segments = self._segments_from_bbox(bbox, heading=heading)
         if len(segments) > 0:
             return segments
 
-        state = current_state.get("state") or {}
         size = None
         for candidate in (
             current_state.get("size"),
@@ -480,14 +567,14 @@ class FrameDataBuilder:
             if candidate is not None:
                 size = candidate
                 break
-        heading = current_state.get("heading", state.get("heading", state.get("yaw")))
         z = current_state.get("z", state.get("z", 0.0))
-        z_is_bottom = bool(current_state.get("z_is_bottom", state.get("z_is_bottom", True)))
-        return self._segments_from_center_size(current, size, heading, z, z_is_bottom=z_is_bottom)
+        return self._segments_from_center_size(current, size, heading, z)
 
-    def _segments_from_bbox(self, bbox):
+    def _segments_from_bbox(self, bbox, heading=None):
         if bbox is None:
             return []
+        if self._is_image_mode():
+            return self._segments_from_image_bbox(bbox)
         if isinstance(bbox, dict):
             corners = bbox.get("corners")
             if corners is not None:
@@ -498,15 +585,15 @@ class FrameDataBuilder:
             size = bbox.get("size")
             if size is None:
                 size = bbox.get("extent")
-            heading = bbox.get("heading", bbox.get("yaw"))
-            z = bbox.get("z", 0.0)
-            z_is_bottom = bool(bbox.get("z_is_bottom", False))
+            heading = bbox.get("heading", bbox.get("yaw", heading))
+            z = bbox.get("z")
+            if z is None:
+                z = self._point_z(center, default=0.0)
             return self._segments_from_center_size(
                 self._local_point(center, z=0.0),
                 size,
                 heading,
                 z,
-                z_is_bottom=z_is_bottom,
             )
 
         try:
@@ -524,12 +611,116 @@ class FrameDataBuilder:
                 dtype=float,
             )
             return _segments_from_polyline(self._local_polyline(corners), self._box_z())
-        if values.size >= 7:
+        if values.size >= 6:
+            size = values[3:6]
             center = values[:3].copy()
             center[:2] -= self.world_origin[:2]
-            center[2] -= self.world_origin[2]
-            return _box_edge_segments(center, values[3:6], float(values[6]), 0.0)
+            center[2] = center[2] - self.world_origin[2]
+            yaw = values[6] if values.size >= 7 else heading
+            return _box_edge_segments(center, size, self._safe_yaw(yaw), 0.0)
         return []
+
+    def _segments_from_image_bbox(self, bbox):
+        if bbox is None:
+            return []
+        if isinstance(bbox, dict):
+            corners = bbox.get("corners")
+            if corners is not None:
+                return self._segments_from_image_corners(corners)
+
+            for key in ("bbox", "xywh"):
+                if bbox.get(key) is not None:
+                    return self._segments_from_image_bbox(bbox.get(key))
+            if bbox.get("xyxy") is not None:
+                return self._segments_from_image_xyxy(bbox.get("xyxy"))
+
+            center = bbox.get("center")
+            if center is None:
+                center = bbox.get("position")
+            size = bbox.get("size")
+            if size is None:
+                size = bbox.get("extent")
+            if size is None:
+                size = bbox.get("wh")
+            return self._segments_from_image_center_size(center, size)
+
+        try:
+            values = np.asarray(bbox, dtype=float)
+        except Exception:
+            return []
+        if values.ndim == 2 and values.shape[0] >= 4 and values.shape[1] >= 2:
+            return self._segments_from_image_corners(values)
+
+        values = values.reshape(-1)
+        if values.size == 4:
+            return self._segments_from_image_center_size(values[:2], values[2:4])
+        return []
+
+    def _segments_from_image_xyxy(self, bbox):
+        try:
+            values = np.asarray(bbox, dtype=float).reshape(-1)
+        except Exception:
+            return []
+        if values.size < 4 or not np.isfinite(values[:4]).all():
+            return []
+        x1, y1, x2, y2 = values[:4]
+        corners = np.asarray(
+            [[x1, y1], [x2, y1], [x2, y2], [x1, y2], [x1, y1]],
+            dtype=float,
+        )
+        return _segments_from_polyline(self._local_polyline(corners), self._box_z())
+
+    def _segments_from_image_center_size(self, center, size):
+        if center is None or size is None:
+            return []
+        try:
+            center = np.asarray(center, dtype=float).reshape(-1)
+            size = np.asarray(size, dtype=float).reshape(-1)
+        except Exception:
+            return []
+        if center.size < 2 or size.size < 2:
+            return []
+        if not np.isfinite(center[:2]).all() or not np.isfinite(size[:2]).all():
+            return []
+
+        cx, cy = center[:2]
+        width, height = np.maximum(size[:2], 0.0)
+        if width <= 0.0 or height <= 0.0:
+            return []
+        dx = width * 0.5
+        dy = height * 0.5
+        corners = np.asarray(
+            [
+                [cx - dx, cy - dy],
+                [cx + dx, cy - dy],
+                [cx + dx, cy + dy],
+                [cx - dx, cy + dy],
+                [cx - dx, cy - dy],
+            ],
+            dtype=float,
+        )
+        return _segments_from_polyline(self._local_polyline(corners), self._box_z())
+
+    def _segments_from_image_corners(self, corners):
+        try:
+            corners = np.asarray(corners, dtype=float)
+        except Exception:
+            return []
+        if corners.ndim != 2 or corners.shape[0] < 4 or corners.shape[1] < 2:
+            return []
+        points = self._local_polyline(corners[:, :2])
+        if points.shape[0] < 4:
+            return []
+        if np.linalg.norm(points[0] - points[-1]) > 1e-6:
+            points = np.vstack([points, points[0]])
+        return _segments_from_polyline(points, self._box_z())
+
+    @staticmethod
+    def _safe_yaw(value):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return 0.0
 
     def _segments_from_corners(self, corners):
         try:
@@ -552,7 +743,7 @@ class FrameDataBuilder:
             points = np.vstack([points, points[0]])
         return _segments_from_polyline(points, self._box_z())
 
-    def _segments_from_center_size(self, current, size, heading, z, z_is_bottom=False):
+    def _segments_from_center_size(self, current, size, heading, z):
         if current is None or size is None:
             return []
         try:
@@ -580,8 +771,6 @@ class FrameDataBuilder:
             z_value = float(z)
         except (TypeError, ValueError):
             z_value = 0.0
-        if z_is_bottom:
-            z_value += float(size[2]) * 0.5
         center[2] = z_value - float(self.world_origin[2])
         return _box_edge_segments(center, size, yaw, 0.0)
 

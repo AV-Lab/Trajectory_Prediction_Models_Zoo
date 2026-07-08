@@ -1,0 +1,12 @@
+component_type: optimizer
+name: adam
+aliases: []
+class_path: torch.optim.Adam
+description: Adam optimizer.
+
+params:
+  lr: {type: float, default: 0.001}
+  weight_decay: {type: float, default: 0.0}
+
+metadata:
+  allow_extra_params: true

@@ -1,0 +1,21 @@
+component_type: dataloader
+name: scene
+aliases: []
+class_path: data.dataloaders.scene_loader.SceneLoader
+description: Arranges raw samples into a scene-padded agent batch.
+
+params:
+  batch_size: {type: int, default: 32}
+  shuffle: {type: bool, default: false}
+  num_workers: {type: int, default: 4}
+  load_sensors: {type: bool, default: false}
+
+contracts:
+  output:
+    layout: scene
+    input_shape: [batch, agents, time, xy]
+
+compatibility:
+  preprocessors: [displacement]
+  map:
+    preprocessors: [simple_lane, multi_lane, vectornet_style]

@@ -1,0 +1,8 @@
+component_type: scheduler
+name: cosine_annealing
+aliases: []
+class_path: torch.optim.lr_scheduler.CosineAnnealingLR
+description: Cosine annealing learning rate scheduler.
+
+params:
+  T_max: {type: int, required: true}

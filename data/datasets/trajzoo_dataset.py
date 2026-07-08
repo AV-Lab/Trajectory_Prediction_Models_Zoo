@@ -1,24 +1,132 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import math
 import pickle
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from torch.utils.data import Dataset
+from .base_dataset import BaseTrajectoryDataset
+from .categories import CANONICAL_CLASSES, to_canonical
 
 
-class TrajZooDataset(Dataset):
+class TrajZooDataset(BaseTrajectoryDataset):
     """
-    Dataset for converted TrajZoo track data.
+    Generic reader for data converted into the TrajZoo `trajzoo_v1` format.
 
-    The pickle stores frame-level samples. This class groups frames by source
-    scene, applies obs_len and pred_len at runtime, and returns the unified
-    one-frame scene sample dict expected by SceneLoader.
+    Datasets that are not implemented natively are turned into this format by a
+    converter. This class assumes the converter produced a valid file and reads
+    it directly: it does NOT guess, coerce, or fall back between field names.
+    Any field that is missing or has the wrong type raises an error naming the
+    offending field, so that a converter author gets an immediate, specific
+    signal about what is out of contract.
+
+    Input contract (`trajzoo_v1`)
+    -----------------------------
+    A four-level nested structure: dataset -> scenarios -> scenes -> objects.
+
+        {
+          "format": "trajzoo_v1",          # required
+          "dataset": <str>,                # required
+          "scenarios": [                   # required
+            {
+              "scenario_id": <str>,        # required
+              "scenes": [                  # required, ALREADY in chronological order
+                {
+                  "scene_id":     <str>,   # required
+                  "ego_state":    <dict|None>,   # required key
+                  "sensors_data": <dict|None>,   # required key
+                  "map_data":     <dict|None>,   # required key
+                  "metadata":     <dict|None>,   # required key
+                  "objects": [             # required
+                    {
+                      "track_id":       <str>,    # required
+                      "agent_class":    <str>,    # required
+                      "target_agent":   <bool>,   # required
+                      "use_as_context": <bool>,   # required
+                      "use_as_past":    <bool>,   # required
+                      "state": {                  # required
+                        "center":   [x, y],       # required
+                        "heading":  <float|None>, # optional (may be absent)
+                        "velocity": [vx, vy]|None,# optional (may be absent)
+                        "bbox":     <...|None>,    # optional (may be absent)
+                        ...                        # other optional state fields
+                      }
+                    },
+                    ...
+                  ]
+                },
+                ...
+              ]
+            },
+            ...
+          ]
+        }
+
+    Required vs optional fields
+    ---------------------------
+    Required fields must be present (and, where typed, of the right type) or an
+    error is raised. Optional fields may be absent entirely; when present their
+    value may be None. Both ego and objects use the same `state` shape, so they
+    are accessed identically via `state["center"]`, `state["heading"]`, etc.
+
+    Output sample (one window, one current scene)
+    ---------------------------------------------
+    The current scene is the observation point and is kept SEPARATE from the
+    past: it is stored under `current_state`, never inside `past_traj`.
+
+        {
+          "sample_id":    <str>,
+          "scenario_id":  <str>,
+          "scene_id":     <str>,           # the current scene id
+          "ego_state":    <dict|None>,
+          "sensors_data": <dict|None>,
+          "map_data":     <dict|None>,
+          "metadata":     <dict>,
+          "objects": [
+            {
+              "track_id":        <str>,
+              "agent_class":     <str>,
+              "target_agent":    <bool>,
+              "use_as_context":  <bool>,
+              "use_as_past":     <bool>,
+              "past_traj":       [[x, y], ...],     # num_past entries
+              "past_heading":    [...],
+              "past_velocity":   [...],
+              "current_state":   {"center", "heading", "velocity", "bbox"},
+              "future_traj":     [[x, y], ...],     # up to pred_len entries
+              "future_heading":  [...],
+              "future_velocity": [...],
+            },
+            ...
+          ]
+        }
     """
 
-    FRAME_FORMAT = "trajzoo_frames_v1"
-    LEGACY_SCENE_FORMAT = "trajzoo_tracks_v1"
-    SUPPORTED_FORMATS = {FRAME_FORMAT, LEGACY_SCENE_FORMAT}
+    FORMAT = "trajzoo_v1"
+    MAP_ENVELOPE_KEYS = (
+        "available",
+        "coordinate_frame",
+        "lanes",
+        "polygons",
+        "polylines",
+        "source",
+    )
+    LEGACY_MAP_ENVELOPE_KEYS = ("vector", "center", "radius")
+    MAP_LANE_KEYS = (
+        "id",
+        "centerline",
+        "predecessors",
+        "successors",
+        "left_neighbor",
+        "right_neighbor",
+        "is_intersection",
+        "has_traffic_control",
+        "turn_direction",
+    )
+    MAP_POLYGON_TYPES = {"crosswalk", "drivable_area", "intersection"}
+    MAP_POLYLINE_TYPES = {"road_edge", "road_line"}
+    MAP_TURN_DIRECTIONS = {"left", "right", "none"}
 
     def __init__(
         self,
@@ -26,323 +134,758 @@ class TrajZooDataset(Dataset):
         split,
         obs_len,
         pred_len,
-        sliding_window=1,
-        sample_obs_len=None,
-        allow_partial_future=False,
-        min_future_len=1,
+        scenario_ids=None,
+        max_scenarios=None,
+        load_map=False,
+        **kwargs,
     ):
+        """
+        Load and window a converted TrajZoo split.
+
+        Args:
+            root (str or Path): Directory containing the `<split>.pkl` files.
+            split (str): Split name, used to locate `<split>.pkl` and to build
+                sample ids.
+            obs_len (int): Full observation length in scenes (see base class).
+            pred_len (int): Prediction horizon in scenes (see base class).
+            scenario_ids (Iterable[str] or None): Optional scenario id filter.
+            max_scenarios (int or None): Optional cap on non-empty scenarios
+                after filtering/fraction.
+            load_map (bool): Whether output samples should include stored map_data.
+            **kwargs: Forwarded to `BaseTrajectoryDataset` (e.g. sample_obs_len,
+                allow_partial_future, min_future_len, sliding_window,
+                sample_fraction, sample_seed).
+
+        Returns:
+            None
+        """
+        super().__init__(obs_len=obs_len, pred_len=pred_len, **kwargs)
         self.root = Path(root)
         self.split = split
-        self.obs_len = int(obs_len)
-        self.pred_len = int(pred_len)
-        self.sample_obs_len = self._resolve_sample_obs_len(sample_obs_len)
-        self.min_obs = self.sample_obs_len - 1
-        self.allow_partial_future = bool(allow_partial_future)
-        self.min_future_len = self._resolve_min_future_len(min_future_len)
-        self.has_future = True
-        self.sliding_window = self._resolve_sliding_window(sliding_window)
+        self.scenario_ids = {str(s) for s in scenario_ids} if scenario_ids is not None else None
+        self.max_scenarios = self._resolve_max_scenarios(max_scenarios)
+        self.load_map = bool(load_map)
+        self.class_mapping_path = self.root / "mapping.xml"
+        self.class_mapping = self._load_class_mapping()
 
-        self.data_path = self._resolve_split_path(split)
-        self.data = self._load_pickle(self.data_path)
+        self.data = self._load_file()
+        self.dataset_name = self.data["dataset"]
         self.samples = self._build_samples()
 
     @staticmethod
-    def _resolve_sliding_window(sliding_window):
-        sliding_window = int(sliding_window)
-        if sliding_window <= 0:
-            raise ValueError("sliding_window must be positive.")
-        return sliding_window
+    def _resolve_max_scenarios(max_scenarios):
+        if max_scenarios is None:
+            return None
+        value = int(max_scenarios)
+        if value <= 0:
+            raise ValueError("max_scenarios must be positive when provided.")
+        return value
 
-    def _resolve_sample_obs_len(self, sample_obs_len):
-        if sample_obs_len is None:
-            sample_obs_len = self.obs_len
-        sample_obs_len = int(sample_obs_len)
-        if sample_obs_len < 2:
-            raise ValueError("sample_obs_len must be at least 2.")
-        if sample_obs_len > self.obs_len:
-            raise ValueError("sample_obs_len cannot be greater than obs_len.")
-        return sample_obs_len
+    # ------------------------------------------------------------------ #
+    # Loading and validation                                             #
+    # ------------------------------------------------------------------ #
 
-    def _resolve_min_future_len(self, min_future_len):
-        min_future_len = int(min_future_len)
-        if min_future_len < 1:
-            raise ValueError("min_future_len must be at least 1.")
-        if min_future_len > self.pred_len:
-            raise ValueError("min_future_len cannot be greater than pred_len.")
-        return min_future_len
+    def _load_file(self):
+        """
+        Load the split pickle and validate it against the trajzoo_v1 contract.
 
-    def _resolve_split_path(self, split):
-        split = split.lower()
-        aliases = {
-            "val": ("val", "valid", "validation"),
-            "valid": ("valid", "val", "validation"),
-            "validation": ("validation", "valid", "val"),
-        }
+        Args:
+            None
 
-        candidates = aliases.get(split, (split,))
-        for name in candidates:
-            path = self.root / f"{name}.pkl"
-            if path.is_file():
-                return path
+        Returns:
+            dict: The validated raw data dictionary.
 
-        expected = ", ".join(str(self.root / f"{name}.pkl") for name in candidates)
-        raise FileNotFoundError(f"Could not find TrajZoo dataset split. Expected one of: {expected}")
-
-    def _load_pickle(self, path):
+        Raises:
+            FileNotFoundError: If the split file does not exist.
+            KeyError, TypeError, ValueError: If the data violates the contract.
+        """
+        path = self._resolve_split_path()
         with open(path, "rb") as f:
             data = pickle.load(f)
-
-        if data.get("format") not in self.SUPPORTED_FORMATS:
-            raise ValueError(f"Unsupported TrajZoo pickle format: {data.get('format')}")
-
+        self._validate(data, path)
+        self._validate_class_mapping_coverage(data)
         return data
 
-    @staticmethod
-    def _sample_sort_key(sample):
-        metadata = sample.get("metadata") or {}
-        if metadata.get("frame_index") is not None:
-            return 0, int(metadata["frame_index"])
+    def _load_class_mapping(self):
+        """
+        Load optional raw-class to canonical-class mapping from root/mapping.xml.
 
-        frame = sample.get("frame")
-        try:
-            return 1, int(frame)
-        except (TypeError, ValueError):
-            return 2, str(frame)
+        Returns:
+            dict[str, str] or None: Mapping when the XML exists, else None.
 
-    @staticmethod
-    def _sequence_key(sample):
-        metadata = sample.get("metadata") or {}
-        return (
-            metadata.get("source_scene_id")
-            or sample.get("scenario_id")
-            or sample.get("sample_id")
-        )
-
-    def _track_id(self, scene, obj):
-        raw_id = obj.get("track_id", obj.get("object_id", obj.get("id")))
-        metadata = scene.get("metadata") or {}
-        source_agent_id = scene.get("agent_id", metadata.get("source_agent_id"))
-        return f"{scene.get('scenario_id')}#{source_agent_id}#{raw_id}"
-
-    def _center(self, obj):
-        if "center" in obj:
-            return obj["center"]
-        if "x" in obj and "y" in obj:
-            return [obj["x"], obj["y"]]
-        raise ValueError(f"Object is missing center coordinates: {obj}")
-
-    @staticmethod
-    def _ego_state(frame, scene):
-        ego_state = frame.get("ego_state", scene.get("ego_state"))
-        if ego_state is not None:
-            return ego_state
-
-        ego_position = frame.get("ego_position", scene.get("ego_position"))
-        if ego_position is None:
+        Raises:
+            ValueError: If mapping.xml is malformed or maps to an unsupported
+                canonical class.
+        """
+        path = self.class_mapping_path
+        if not path.is_file():
             return None
 
-        return {"position": list(ego_position)}
+        try:
+            tree = ET.parse(path)
+        except ET.ParseError as exc:
+            raise ValueError(f"Could not parse class mapping XML: {path}") from exc
 
-    def _objects_by_track(self, scene, frame):
-        objects = {}
-        for obj in frame.get("objects", []):
-            track_id = self._track_id(scene, obj)
-            objects[track_id] = obj
-        return objects
+        mapping = {}
+        for elem in tree.getroot().findall(".//class"):
+            raw_class = elem.get("raw")
+            canonical_class = elem.get("canonical")
+            if raw_class is None or canonical_class is None:
+                raise ValueError(
+                    f"Each <class> in {path} must define raw and canonical attributes."
+                )
+            raw_class = str(raw_class).strip()
+            canonical_class = str(canonical_class).strip()
+            if not raw_class:
+                raise ValueError(f"Class mapping in {path} contains an empty raw class.")
+            if canonical_class not in CANONICAL_CLASSES:
+                raise ValueError(
+                    f"Unsupported canonical class '{canonical_class}' in {path}. "
+                    f"Allowed values: {list(CANONICAL_CLASSES)}."
+                )
+            previous = mapping.get(raw_class)
+            if previous is not None and previous != canonical_class:
+                raise ValueError(
+                    f"Conflicting mapping for raw class '{raw_class}' in {path}: "
+                    f"'{previous}' and '{canonical_class}'."
+                )
+            mapping[raw_class] = canonical_class
+
+        if not mapping:
+            raise ValueError(f"Class mapping XML contains no <class> entries: {path}")
+        return mapping
+
+    def _validate_class_mapping_coverage(self, data):
+        """
+        Ensure mapping.xml covers every raw class present in converted data.
+
+        Args:
+            data (dict): Validated raw data dictionary.
+
+        Returns:
+            None
+
+        Raises:
+            ValueError: If mapping.xml exists but omits a raw class.
+        """
+        if self.class_mapping is None:
+            return
+
+        raw_classes = set()
+        for scenario in data["scenarios"]:
+            for scene in scenario["scenes"]:
+                for obj in scene["objects"]:
+                    raw_classes.add(obj["agent_class"])
+
+        missing = sorted(raw_class for raw_class in raw_classes if raw_class not in self.class_mapping)
+        if missing:
+            raise ValueError(
+                f"Class mapping {self.class_mapping_path} is missing raw class(es): {missing}"
+            )
+
+    def _resolve_split_path(self):
+        """
+        Locate the `<split>.pkl` file under the dataset root.
+
+        Args:
+            None
+
+        Returns:
+            Path: Path to the split pickle file.
+
+        Raises:
+            FileNotFoundError: If the file does not exist.
+        """
+        path = self.root / f"{self.split}.pkl"
+        if not path.is_file():
+            raise FileNotFoundError(f"Could not find TrajZoo split file: {path}")
+        return path
+
+    def _validate(self, data, path):
+        """
+        Check that `data` conforms to the trajzoo_v1 input contract, raising a
+        descriptive error on the first violation. Validation runs once, up
+        front, so the rest of the class can read fields without re-checking.
+
+        Args:
+            data (dict): The raw loaded data.
+            path (Path): Source file path, used in error messages.
+
+        Returns:
+            None
+
+        Raises:
+            KeyError, TypeError, ValueError: On the first contract violation.
+        """
+        self._require_keys(data, ("format", "dataset", "scenarios"), where="top level")
+        if data["format"] != self.FORMAT:
+            raise ValueError(
+                f"Unsupported TrajZoo format in {path}: "
+                f"expected '{self.FORMAT}', got '{data['format']}'."
+            )
+        self._require_type(data["dataset"], str, where="'dataset'")
+        self._require_type(data["scenarios"], list, where="'scenarios'")
+
+        for scenario in data["scenarios"]:
+            self._validate_scenario(scenario)
+
+    def _validate_scenario(self, scenario):
+        """
+        Validate one scenario and all of its scenes.
+
+        Args:
+            scenario (dict): A scenario record.
+
+        Returns:
+            None
+
+        Raises:
+            KeyError, TypeError: On a contract violation in this scenario.
+        """
+        self._require_keys(scenario, ("scenario_id", "scenes"), where="scenario")
+        scenario_id = scenario["scenario_id"]
+        self._require_type(scenario_id, str, where="'scenario_id'")
+        self._require_type(scenario["scenes"], list, where=f"scenario '{scenario_id}' scenes")
+
+        for scene in scenario["scenes"]:
+            self._validate_scene(scene, scenario_id)
+
+    def _validate_scene(self, scene, scenario_id):
+        """
+        Validate one scene and all of its objects.
+
+        Args:
+            scene (dict): A scene record.
+            scenario_id (str): Owning scenario id, used in error messages.
+
+        Returns:
+            None
+
+        Raises:
+            KeyError, TypeError: On a contract violation in this scene.
+        """
+        where = f"scene in scenario '{scenario_id}'"
+        self._require_keys(
+            scene,
+            ("scene_id", "ego_state", "sensors_data", "map_data", "metadata", "objects"),
+            where=where,
+        )
+        self._require_type(scene["scene_id"], str, where=f"'scene_id' in {where}")
+        self._require_type(scene["objects"], list, where=f"'objects' in {where}")
+        self._validate_map_data(scene["map_data"], scene["scene_id"], scenario_id)
+
+        for obj in scene["objects"]:
+            self._validate_object(obj, scene["scene_id"], scenario_id)
+
+    def _validate_map_data(self, map_data, scene_id, scenario_id):
+        """
+        Validate converted scene `map_data` against the unified HD-map contract.
+
+        This is the contract shared by native readers and converted TrajZoo
+        files: `map_data` is either None or a dict with the top-level keys
+        `available`, `coordinate_frame`, `lanes`, `polygons`, `polylines`, and
+        `source`. Lanes must expose `centerline`; polygons and polylines must
+        be typed; all geometry must be finite 2D `[x, y]` points.
+
+        The validator is intentionally strict. It does not crop maps, adapt
+        dataset-specific schemas, infer missing fields, or migrate legacy map
+        envelopes such as `vector`, `center`, or `radius`. Converters are
+        responsible for writing map_data in this unified contract.
+
+        Args:
+            map_data (dict or None): Scene map payload to validate.
+            scene_id (str): Owning scene id, used in error messages.
+            scenario_id (str): Owning scenario id, used in error messages.
+
+        Returns:
+            None
+
+        Raises:
+            KeyError, TypeError, ValueError: On the first map contract
+                violation.
+        """
+        where = f"map_data in scene '{scene_id}' (scenario '{scenario_id}')"
+        if map_data is None:
+            return
+
+        self._require_type(map_data, dict, where=where)
+        legacy_keys = [key for key in self.LEGACY_MAP_ENVELOPE_KEYS if key in map_data]
+        if legacy_keys:
+            raise KeyError(
+                f"Legacy map envelope key(s) {legacy_keys} are not allowed at {where}; "
+                f"use the unified HD-map contract keys {list(self.MAP_ENVELOPE_KEYS)}."
+            )
+
+        self._require_keys(map_data, self.MAP_ENVELOPE_KEYS, where=where)
+        self._require_type(map_data["available"], bool, where=f"'available' in {where}")
+        self._require_type(
+            map_data["coordinate_frame"],
+            str,
+            where=f"'coordinate_frame' in {where}",
+        )
+        self._require_type(map_data["lanes"], list, where=f"'lanes' in {where}")
+        self._require_type(map_data["polygons"], list, where=f"'polygons' in {where}")
+        self._require_type(map_data["polylines"], list, where=f"'polylines' in {where}")
+        self._require_type(map_data["source"], dict, where=f"'source' in {where}")
+
+        has_geometry = any(map_data[key] for key in ("lanes", "polygons", "polylines"))
+        if map_data["available"] != has_geometry:
+            raise ValueError(
+                f"'available' in {where} must be {has_geometry}; it is True iff "
+                "lanes, polygons, or polylines contain geometry."
+            )
+
+        for idx, lane in enumerate(map_data["lanes"]):
+            self._validate_map_lane(lane, where=f"lane {idx} in {where}")
+        for idx, polygon in enumerate(map_data["polygons"]):
+            self._validate_map_polygon(polygon, where=f"polygon {idx} in {where}")
+        for idx, polyline in enumerate(map_data["polylines"]):
+            self._validate_map_polyline(polyline, where=f"polyline {idx} in {where}")
+
+    def _validate_map_lane(self, lane, where):
+        self._require_type(lane, dict, where=where)
+        self._require_keys(lane, self.MAP_LANE_KEYS, where=where)
+        self._require_type(lane["id"], str, where=f"'id' in {where}")
+        self._validate_xy_points(lane["centerline"], min_points=2, field="centerline", where=where)
+        self._validate_map_id_list(lane["predecessors"], field="predecessors", where=where)
+        self._validate_map_id_list(lane["successors"], field="successors", where=where)
+        self._validate_optional_str(lane["left_neighbor"], field="left_neighbor", where=where)
+        self._validate_optional_str(lane["right_neighbor"], field="right_neighbor", where=where)
+        self._validate_optional_bool(lane["is_intersection"], field="is_intersection", where=where)
+        self._validate_optional_bool(
+            lane["has_traffic_control"],
+            field="has_traffic_control",
+            where=where,
+        )
+        self._validate_turn_direction(lane["turn_direction"], where=where)
+
+    def _validate_map_polygon(self, polygon, where):
+        self._require_type(polygon, dict, where=where)
+        self._require_keys(polygon, ("id", "type", "polygon"), where=where)
+        self._require_type(polygon["id"], str, where=f"'id' in {where}")
+        self._validate_map_type(
+            polygon["type"],
+            allowed=self.MAP_POLYGON_TYPES,
+            field="type",
+            where=where,
+        )
+        self._validate_xy_points(polygon["polygon"], min_points=3, field="polygon", where=where)
+
+    def _validate_map_polyline(self, polyline, where):
+        self._require_type(polyline, dict, where=where)
+        self._require_keys(polyline, ("id", "type", "polyline"), where=where)
+        self._require_type(polyline["id"], str, where=f"'id' in {where}")
+        self._validate_map_type(
+            polyline["type"],
+            allowed=self.MAP_POLYLINE_TYPES,
+            field="type",
+            where=where,
+        )
+        self._validate_xy_points(polyline["polyline"], min_points=2, field="polyline", where=where)
+
+    def _validate_map_id_list(self, values, field, where):
+        self._require_type(values, list, where=f"'{field}' in {where}")
+        for idx, value in enumerate(values):
+            self._require_type(value, str, where=f"'{field}[{idx}]' in {where}")
+
+    def _validate_optional_str(self, value, field, where):
+        if value is None:
+            return
+        self._require_type(value, str, where=f"'{field}' in {where}")
+
+    def _validate_optional_bool(self, value, field, where):
+        if value is None:
+            return
+        self._require_type(value, bool, where=f"'{field}' in {where}")
+
+    def _validate_turn_direction(self, value, where):
+        if value is None:
+            return
+        self._validate_map_type(
+            value,
+            allowed=self.MAP_TURN_DIRECTIONS,
+            field="turn_direction",
+            where=where,
+        )
+
+    def _validate_map_type(self, value, allowed, field, where):
+        self._require_type(value, str, where=f"'{field}' in {where}")
+        if value not in allowed:
+            raise ValueError(
+                f"Unsupported map '{field}' value '{value}' in {where}. "
+                f"Allowed values: {sorted(allowed)}."
+            )
+
+    def _validate_xy_points(self, points, min_points, field, where):
+        if not isinstance(points, list):
+            raise TypeError(
+                f"Expected a list of [x, y] points for '{field}' in {where}, "
+                f"got {type(points).__name__}."
+            )
+        if len(points) < int(min_points):
+            raise ValueError(
+                f"Expected at least {int(min_points)} point(s) for '{field}' in {where}, "
+                f"got {len(points)}."
+            )
+        for idx, point in enumerate(points):
+            if not isinstance(point, list):
+                raise TypeError(
+                    f"Expected point {idx} of '{field}' in {where} to be [x, y], "
+                    f"got {type(point).__name__}."
+                )
+            if len(point) != 2:
+                raise ValueError(
+                    f"Expected point {idx} of '{field}' in {where} to have exactly "
+                    f"2 coordinates [x, y], got {len(point)}."
+                )
+            for coord_idx, coord in enumerate(point):
+                if isinstance(coord, bool) or not isinstance(coord, (int, float)):
+                    raise TypeError(
+                        f"Expected numeric coordinate {coord_idx} of point {idx} "
+                        f"for '{field}' in {where}, got {type(coord).__name__}."
+                    )
+                if not math.isfinite(float(coord)):
+                    raise ValueError(
+                        f"Expected finite coordinate {coord_idx} of point {idx} "
+                        f"for '{field}' in {where}, got {coord}."
+                    )
+
+    def _validate_object(self, obj, scene_id, scenario_id):
+        """
+        Validate one object's required identity, flags, and state.
+
+        Args:
+            obj (dict): An object record.
+            scene_id (str): Owning scene id, used in error messages.
+            scenario_id (str): Owning scenario id, used in error messages.
+
+        Returns:
+            None
+
+        Raises:
+            KeyError, TypeError: On a contract violation in this object.
+        """
+        where = f"object in scene '{scene_id}' (scenario '{scenario_id}')"
+        self._require_keys(
+            obj,
+            ("track_id", "agent_class", "target_agent", "use_as_context", "use_as_past", "state"),
+            where=where,
+        )
+        self._require_type(obj["track_id"], str, where=f"'track_id' in {where}")
+        self._require_type(obj["agent_class"], str, where=f"'agent_class' in {where}")
+        for flag in ("target_agent", "use_as_context", "use_as_past"):
+            self._require_type(obj[flag], bool, where=f"'{flag}' in {where}")
+
+        state = obj["state"]
+        self._require_type(state, dict, where=f"'state' in {where}")
+        self._require_keys(state, ("center",), where=f"'state' in {where}")
 
     @staticmethod
-    def _object_state(obj):
-        return obj.get("state") or {}
+    def _require_keys(mapping, keys, where):
+        """
+        Raise if any required key is missing from `mapping`.
 
-    def _heading(self, obj):
-        state = self._object_state(obj)
-        return obj.get("heading", state.get("heading", state.get("yaw")))
+        Args:
+            mapping (dict): The dict to check.
+            keys (Iterable[str]): Required key names.
+            where (str): Human-readable location for error messages.
 
-    def _velocity(self, obj):
-        state = self._object_state(obj)
-        return obj.get("velocity", state.get("velocity"))
+        Returns:
+            None
 
-    def _build_object(self, scene, frame_objects, track_id, past_indices, current_idx, future_indices):
-        current_obj = frame_objects[current_idx][track_id]
-        current_state = self._object_state(current_obj)
-        class_name = current_obj.get("agent_class", current_obj.get("class", current_obj.get("label", "unknown")))
-        target_agent = bool(current_obj.get("target_agent", True))
-        use_as_context = target_agent or bool(current_obj.get("use_as_context", True))
+        Raises:
+            TypeError: If `mapping` is not a dict.
+            KeyError: If any required key is missing.
+        """
+        if not isinstance(mapping, dict):
+            raise TypeError(f"Expected a dict at {where}, got {type(mapping).__name__}.")
+        missing = [key for key in keys if key not in mapping]
+        if missing:
+            raise KeyError(f"Missing required field(s) {missing} at {where}.")
+
+    @staticmethod
+    def _require_type(value, expected_type, where):
+        """
+        Raise if `value` is not of the expected type.
+
+        Args:
+            value: The value to check.
+            expected_type (type or tuple[type]): Allowed type(s).
+            where (str): Human-readable location for error messages.
+
+        Returns:
+            None
+
+        Raises:
+            TypeError: If `value` is not an instance of `expected_type`.
+        """
+        if not isinstance(value, expected_type):
+            raise TypeError(
+                f"Expected {expected_type.__name__} at {where}, got {type(value).__name__}."
+            )
+
+    # ------------------------------------------------------------------ #
+    # Sample construction                                                #
+    # ------------------------------------------------------------------ #
+
+    def _build_samples(self):
+        """
+        Build every windowed sample across all (subsampled) scenarios.
+
+        Args:
+            None
+
+        Returns:
+            list[dict]: All output samples produced by windowing.
+        """
+        scenarios = [
+            scenario
+            for scenario in self.data["scenarios"]
+            if self.scenario_ids is None or scenario["scenario_id"] in self.scenario_ids
+        ]
+        scenarios = self.select_fraction(scenarios)
+
+        samples = []
+        valid_scenarios = 0
+        for scenario in scenarios:
+            scenario_samples = self._build_scenario_samples(scenario)
+            if not scenario_samples:
+                continue
+
+            samples.extend(scenario_samples)
+            valid_scenarios += 1
+            if self.max_scenarios is not None and valid_scenarios >= self.max_scenarios:
+                break
+        return samples
+
+    def __getitem__(self, index):
+        """
+        Return one pre-built windowed sample.
+
+        Args:
+            index (int): Sample index in [0, len(self)).
+
+        Returns:
+            dict: The unified output sample dict.
+        """
+        sample = self.samples[int(index)]
+        return self._apply_trajectory_tags(sample)
+
+    def _build_scenario_samples(self, scenario):
+        """
+        Slide the observation window over one scenario's scenes.
+
+        Args:
+            scenario (dict): A validated scenario record.
+
+        Returns:
+            list[dict]: Output samples produced from this scenario.
+        """
+        scenes = scenario["scenes"]
+        scene_objects_by_track = [
+            self._objects_by_track(scene)
+            for scene in scenes
+        ]
+        samples = []
+        for current_index in self.window_current_indices(len(scenes)):
+            sample = self._build_sample(scenario, scenes, scene_objects_by_track, current_index)
+            if sample is not None:
+                samples.append(sample)
+        return samples
+
+    def _build_sample(self, scenario, scenes, scene_objects_by_track, current_index):
+        """
+        Build one output sample for a window centered on `current_index`.
+
+        Only objects that are present in every required scene (all past scenes,
+        the current scene, and all selected future scenes) are kept.
+
+        Args:
+            scenario (dict): The owning scenario record.
+            scenes (list[dict]): The scenario's ordered scenes.
+            scene_objects_by_track (list[dict]): Per-scene object indices
+                keyed by track_id.
+            current_index (int): Index of the current (observation) scene.
+
+        Returns:
+            dict or None: The output sample, or None if no object survives the
+                presence requirement (or the future requirement is unmet).
+        """
+        past_idx = self.past_indices(current_index)
+        future_idx = self.future_indices(len(scenes), current_index)
+        if future_idx is None:
+            return None
+
+        current_scene = scenes[current_index]
+        objects = []
+        for obj in current_scene["objects"]:
+            built = self._build_object(
+                scene_objects_by_track,
+                obj["track_id"],
+                past_idx,
+                current_index,
+                future_idx,
+            )
+            if built is not None:
+                objects.append(built)
+
+        if not objects:
+            return None
 
         return {
-            "track_id": track_id,
-            "agent_class": class_name,
-            "target_agent": target_agent,
-            "use_as_context": use_as_context,
-            "use_as_past": bool(current_obj.get("use_as_past", True)),
-            "past_traj": [
-                self._center(frame_objects[idx][track_id])
-                for idx in past_indices
-            ],
-            "past_heading": [
-                self._heading(frame_objects[idx][track_id])
-                for idx in past_indices
-            ],
-            "past_velocity": [
-                self._velocity(frame_objects[idx][track_id])
-                for idx in past_indices
-            ],
+            "sample_id": f"{self.dataset_name}_{self.split}_"
+                         f"{scenario['scenario_id']}_{current_scene['scene_id']}",
+            "scenario_id": scenario["scenario_id"],
+            "scene_id": current_scene["scene_id"],
+            "ego_state": current_scene["ego_state"],
+            "sensors_data": current_scene.get("sensors_data"),
+            "map_data": current_scene["map_data"] if self.load_map else None,
+            "metadata": {
+                "dataset": self.dataset_name,
+                **(current_scene["metadata"] or {}),
+            },
+            "objects": objects,
+        }
+
+    def _build_object(self, scene_objects_by_track, track_id, past_idx, current_index, future_idx):
+        """
+        Assemble one object's windowed trajectory across scenes.
+
+        The object must appear in every past scene and the current scene. For
+        the future it must appear in a contiguous run starting right after the
+        current scene; the run is truncated at the first scene where it is
+        missing.
+
+        Args:
+            scene_objects_by_track (list[dict]): Per-scene object indices
+                keyed by track_id.
+            track_id (str): The object's track id (stable across scenes).
+            past_idx (list[int]): Past-scene indices (current excluded).
+            current_index (int): Index of the current (observation) scene.
+            future_idx (list[int]): Candidate future-scene indices.
+
+        Returns:
+            dict or None: The windowed object dict, or None if the object fails
+                the past/current presence requirement or, under partial-future
+                mode, has fewer than `min_future_len` future points.
+        """
+        # Past and current presence are mandatory.
+        required_idx = past_idx + [current_index]
+        scene_objects = [scene_objects_by_track[i] for i in required_idx]
+        if any(track_id not in by_track for by_track in scene_objects):
+            return None
+
+        past_objects = scene_objects[:-1]
+        current_obj = scene_objects[-1][track_id]
+
+        # Keep future scenes only up to the first one where the object vanishes.
+        future_objects = []
+        for i in future_idx:
+            by_track = scene_objects_by_track[i]
+            if track_id not in by_track:
+                break
+            future_objects.append(by_track[track_id])
+
+        if self.allow_partial_future:
+            if len(future_objects) < self.min_future_len:
+                return None
+        elif len(future_objects) != self.pred_len:
+            return None
+
+        raw_class = current_obj["agent_class"]
+        return {
+            "track_id": current_obj["track_id"],
+            "agent_class": self._canonical_class(raw_class),
+            "target_agent": current_obj["target_agent"],
+            "use_as_context": current_obj["use_as_context"],
+            "use_as_past": current_obj["use_as_past"],
+            "past_traj": [self._center(obj[track_id]) for obj in past_objects],
+            "past_heading": [self._heading(obj[track_id]) for obj in past_objects],
+            "past_velocity": [self._velocity(obj[track_id]) for obj in past_objects],
             "current_state": {
                 "center": self._center(current_obj),
-                "bbox": current_obj.get("bbox"),
                 "heading": self._heading(current_obj),
                 "velocity": self._velocity(current_obj),
-                "z": current_state.get("z"),
-                "size": current_state.get("size"),
-                "state": current_state,
+                "bbox": self._bbox(current_obj),
             },
-            "future_traj": [
-                self._center(frame_objects[idx][track_id])
-                for idx in future_indices
-            ],
-            "future_heading": [
-                self._heading(frame_objects[idx][track_id])
-                for idx in future_indices
-            ],
-            "future_velocity": [
-                self._velocity(frame_objects[idx][track_id])
-                for idx in future_indices
-            ],
+            "future_traj": [self._center(obj) for obj in future_objects],
+            "future_heading": [self._heading(obj) for obj in future_objects],
+            "future_velocity": [self._velocity(obj) for obj in future_objects],
             "metadata": {
-                "class": class_name,
+                "raw_class": raw_class,
             },
         }
 
-    def _build_scene_samples(self, scene):
-        frames = list(scene.get("frames", []))
-        required_future_len = self.min_future_len if self.allow_partial_future else self.pred_len
-        if len(frames) < self.sample_obs_len + required_future_len:
-            return []
+    def _canonical_class(self, raw_class):
+        if self.class_mapping is None:
+            return to_canonical(raw_class, "trajzoo")
+        return self.class_mapping[raw_class]
 
-        frame_objects = [
-            self._objects_by_track(scene, frame)
-            for frame in frames
-        ]
+    # ------------------------------------------------------------------ #
+    # Field access (kinematics live under `state`, like ego)             #
+    # ------------------------------------------------------------------ #
 
-        samples = []
-        last_current_idx = len(frames) - required_future_len - 1
+    @staticmethod
+    def _objects_by_track(scene):
+        """
+        Index a scene's objects by their track_id for fast lookup.
 
-        for current_idx in range(self.min_obs, last_current_idx + 1, self.sliding_window):
-            past_indices = range(current_idx - self.min_obs, current_idx)
-            future_stop = min(len(frames), current_idx + self.pred_len + 1)
-            future_indices = range(current_idx + 1, future_stop)
+        Args:
+            scene (dict): A scene record.
 
-            objects = []
-            for track_id in sorted(frame_objects[current_idx].keys()):
-                needed_indices = list(past_indices) + [current_idx]
-                if any(track_id not in frame_objects[idx] for idx in needed_indices):
-                    continue
+        Returns:
+            dict[str, dict]: Mapping from track_id to object record.
+        """
+        return {obj["track_id"]: obj for obj in scene["objects"]}
 
-                object_future_indices = self._object_future_indices(frame_objects, track_id, future_indices)
-                if object_future_indices is None:
-                    continue
+    @staticmethod
+    def _center(obj):
+        """
+        Return an object's center position.
 
-                objects.append(
-                    self._build_object(
-                        scene=scene,
-                        frame_objects=frame_objects,
-                        track_id=track_id,
-                        past_indices=past_indices,
-                        current_idx=current_idx,
-                        future_indices=object_future_indices,
-                    )
-                )
+        Args:
+            obj (dict): An object record.
 
-            if not objects:
-                continue
+        Returns:
+            list[float]: The [x, y] center (required field).
+        """
+        return obj["state"]["center"]
 
-            frame = frames[current_idx]
-            frame_id = frame.get("frame", current_idx)
-            scene_metadata = scene.get("metadata") or {}
-            frame_metadata = frame.get("metadata") or {}
-            scene_id = (
-                scene.get("sample_id")
-                or scene.get("scene_id")
-                or scene_metadata.get("source_scene_id")
-                or scene.get("scenario_id")
-            )
-            agent_id = scene.get("agent_id", scene_metadata.get("source_agent_id"))
-            samples.append({
-                "sample_id": (
-                    f"{self.data.get('dataset', 'trajzoo')}_{self.split}_"
-                    f"{scene_id}_{frame_id}"
-                ),
-                "scenario_id": scene.get("scenario_id"),
-                "frame": frame_id,
-                "ego_state": self._ego_state(frame, scene),
-                "sensors_data": frame.get("sensors_data"),
-                "map_data": frame.get("map_data"),
-                "metadata": {
-                    "dataset": self.data.get("dataset", "trajzoo"),
-                    "source_scene_id": scene_id,
-                    "source_agent_id": agent_id,
-                    **scene_metadata,
-                    **frame_metadata,
-                },
-                "objects": objects,
-            })
+    @staticmethod
+    def _heading(obj):
+        """
+        Return an object's heading.
 
-        return samples
+        Args:
+            obj (dict): An object record.
 
-    def _object_future_indices(self, frame_objects, track_id, candidate_indices):
-        if not self.allow_partial_future:
-            future_indices = list(candidate_indices)
-            if len(future_indices) != self.pred_len:
-                return None
-            if any(track_id not in frame_objects[idx] for idx in future_indices):
-                return None
-            return future_indices
+        Returns:
+            float or None: Heading in radians, or None if absent.
+        """
+        return obj["state"].get("heading")
 
-        future_indices = []
-        for idx in candidate_indices:
-            if track_id not in frame_objects[idx]:
-                break
-            future_indices.append(idx)
-            if len(future_indices) >= self.pred_len:
-                break
-        if len(future_indices) < self.min_future_len:
-            return None
-        return future_indices
+    @staticmethod
+    def _velocity(obj):
+        """
+        Return an object's velocity.
 
-    def _build_samples_from_frame_records(self):
-        grouped = {}
-        for sample in self.data.get("samples", []):
-            key = self._sequence_key(sample)
-            grouped.setdefault(key, []).append(sample)
+        Args:
+            obj (dict): An object record.
 
-        samples = []
-        for key, frames in grouped.items():
-            frames = sorted(frames, key=self._sample_sort_key)
-            first = frames[0]
-            metadata = dict(first.get("metadata") or {})
-            metadata.setdefault("source_scene_id", key)
+        Returns:
+            list[float] or None: The [vx, vy] velocity, or None if absent.
+        """
+        return obj["state"].get("velocity")
 
-            scene = {
-                "sample_id": key,
-                "scenario_id": first.get("scenario_id"),
-                "metadata": metadata,
-                "frames": frames,
-            }
-            samples.extend(self._build_scene_samples(scene))
+    @staticmethod
+    def _bbox(obj):
+        """
+        Return an object's bounding box.
 
-        return samples
+        Args:
+            obj (dict): An object record.
 
-    def _build_samples(self):
-        if self.data.get("format") == self.FRAME_FORMAT:
-            return self._build_samples_from_frame_records()
-
-        samples = []
-        for scene in self.data.get("scenes", []):
-            samples.extend(self._build_scene_samples(scene))
-        return samples
-
-    def __len__(self):
-        return len(self.samples)
-
-    def __getitem__(self, idx):
-        return self.samples[idx]
+        Returns:
+            The bounding box value, or None if absent.
+        """
+        return obj["state"].get("bbox")

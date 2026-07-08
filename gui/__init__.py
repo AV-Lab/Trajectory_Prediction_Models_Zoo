@@ -13,7 +13,15 @@ def __getattr__(name):
         from .prediction_inspector import ScenarioInspector
 
         return ScenarioInspector
+    if name == "DatasetExplorer":
+        from .dataset_explorer import DatasetExplorer
+
+        return DatasetExplorer
+    if name == "LazyDatasetExplorer":
+        from .dataset_explorer import LazyDatasetExplorer
+
+        return LazyDatasetExplorer
     raise AttributeError(f"module 'gui' has no attribute {name!r}")
 
 
-__all__ = ["ScenarioInspector", "run_inspection_gui"]
+__all__ = ["ScenarioInspector", "DatasetExplorer", "LazyDatasetExplorer", "run_inspection_gui"]
