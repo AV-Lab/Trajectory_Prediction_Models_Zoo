@@ -34,6 +34,28 @@ def build_args():
     return parser.parse_args()
 
 
+def print_metrics_summary(results):
+    def format_metric(value):
+        return "n/a" if value is None else f"{value:.6f}"
+
+    print("\nEvaluation summary")
+    print(f"  protocol: {results['eval_protocol']}")
+    print(f"  samples:  {results['num_scene_samples']}")
+    print(f"  tracks:   {results['num_tracks']}")
+    print(f"  ADE:      {format_metric(results['ade'])}")
+    print(f"  FDE:      {format_metric(results['fde'])}")
+
+    if results["num_multimodal_tracks"]:
+        print(f"  minADE:   {format_metric(results['min_ade'])}")
+        print(f"  minFDE:   {format_metric(results['min_fde'])}")
+
+    calibration = results.get("calibration")
+    if calibration is not None:
+        print(f"  ECE:      {format_metric(calibration['ece'])}")
+
+    print(f"  saved:    {results['metrics_path']}")
+
+
 def main():
     args = build_args()
 
@@ -41,7 +63,7 @@ def main():
         checkpoint_path=args.checkpoint,
         device=args.device,
     )
-    evaluate_metrics(
+    results = evaluate_metrics(
         predictor=predictor,
         dataset_name=args.dataset,
         data_path=args.data_path,
@@ -54,6 +76,7 @@ def main():
         min_future_len=args.min_future_len,
         sliding_window=args.sliding_window,
     )
+    print_metrics_summary(results)
 
 
 if __name__ == "__main__":
