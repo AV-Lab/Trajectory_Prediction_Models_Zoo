@@ -1,8 +1,8 @@
 component_type: head
 name: gaussian
 aliases: []
-class_path: models.components.heads.autoregressive_head.GaussianAutoregressiveHead
-description: Autoregressive decoder head that predicts diagonal Gaussian trajectory parameters.
+class_path: models.components.heads.trajectory_head.GaussianHead
+description: Output projection from decoder features to diagonal Gaussian parameters.
 
 params:
   output_dim: {type: int, default: 4}

@@ -4,8 +4,7 @@
 import numpy as np
 import torch
 
-from data.dataloaders import TrackLoader
-from evaluation.evaluator import _build_components, _move_batch_to_device, _prepare_inputs_targets, _postprocess_predictions
+from evaluation.evaluator import _build_components, _move_batch_to_device
 from training.registry import build_component, component_config
 from .scene_provider import SceneProvider
 
@@ -43,7 +42,7 @@ class ScenarioInspector(SceneProvider):
             "split": split,
             "obs_len": self.components["obs_len"],
             "pred_len": self.components["pred_len"],
-            "load_map": True,
+            "load_map": self.components["use_map_data"],
         }
 
         self.dataset = build_component("dataset", component_config(
@@ -52,9 +51,10 @@ class ScenarioInspector(SceneProvider):
             dataset_params,
         ))
 
-        self.collator = TrackLoader(
+        self.collator = build_component(
+            "dataloader",
+            self.components["config"]["dataloader"],
             dataset=self.dataset,
-            preprocessor=self.components["preprocessor"],
             batch_size=1,
             shuffle=False,
             num_workers=0,
@@ -67,10 +67,12 @@ class ScenarioInspector(SceneProvider):
         sample = self.dataset[sample_idx]
         viz_context = self.visualization_context(sample)
         batch = self.collator._collate_fn([sample])
+        batch = self.components["model"].preprocess(batch)
         batch = _move_batch_to_device(batch, self.device)
-        obs, target = _prepare_inputs_targets(batch)
+        model_input = batch["input"]
+        output = batch["output"]
 
-        if obs.size(0) == 0:
+        if model_input["obs_traj"].size(0) == 0:
             stats = self.common_stats(
                 sample,
                 viz_context,
@@ -87,16 +89,27 @@ class ScenarioInspector(SceneProvider):
             })
             return self.payload([], viz_context, stats)
 
-        raw_output = self.components["model"](obs, target.size(1))
-        pred_abs = _postprocess_predictions(raw_output, self.components["postprocessor"], batch)
+        raw_output = self.components["model"](model_input)
+        pred_abs = self.components["model"].postprocess(raw_output, model_input)
+        display_pred = self._display_trajectory(pred_abs, raw_output)
 
-        future_mask = batch.get("future_mask")
+        future_mask = output.get("future_mask")
         if future_mask is None:
-            future_mask = torch.ones(pred_abs.shape[:2], dtype=torch.bool, device=pred_abs.device)
+            future_mask = torch.ones(
+                display_pred.shape[:2],
+                dtype=torch.bool,
+                device=display_pred.device,
+            )
         else:
             future_mask = future_mask.to(device=pred_abs.device, dtype=torch.bool)
 
-        items, stats = self._build_items(sample, batch, raw_output, pred_abs, future_mask)
+        items, stats = self._build_items(
+            sample,
+            batch,
+            raw_output,
+            display_pred,
+            future_mask,
+        )
         stats.update(self.common_stats(
             sample,
             viz_context,
@@ -113,25 +126,28 @@ class ScenarioInspector(SceneProvider):
             for obj in sample.get("objects", [])
         }
         pred_abs_cpu = pred_abs.detach().cpu()
-        obs_cpu = batch["obs_traj"].detach().cpu()
-        future_cpu = batch["future_traj"].detach().cpu()
-        current_cpu = batch["current_center"].detach().cpu()
-        obs_mask_cpu = batch["obs_mask"].detach().cpu()
+        model_input = batch["input"]
+        output = batch["output"]
+        metadata = batch["metadata"]
+        obs_cpu = model_input["obs_traj"].detach().cpu()
+        future_cpu = output["future_traj"].detach().cpu()
+        current_cpu = model_input["last_position"].detach().cpu()
+        obs_mask_cpu = model_input["obs_mask"].detach().cpu()
         mask_cpu = future_mask.detach().cpu()
-        target_cpu = batch.get("target_agent")
-        context_cpu = batch.get("use_as_context")
+        target_cpu = model_input.get("target_agent")
+        context_cpu = model_input.get("use_as_context")
         if target_cpu is not None:
             target_cpu = target_cpu.detach().cpu()
         if context_cpu is not None:
             context_cpu = context_cpu.detach().cpu()
-        covariances = self._output_covariances(raw_output.detach().cpu())
+        covariances = self._output_covariances(raw_output)
 
         items = []
         ade_values = []
         fde_values = []
         worst = None
 
-        max_objects = len(batch["track_ids"])
+        max_objects = len(metadata["track_ids"])
         if self.max_objects is not None:
             max_objects = min(max_objects, int(self.max_objects))
 
@@ -147,7 +163,7 @@ class ScenarioInspector(SceneProvider):
             ade = float(np.mean(distances))
             fde = float(distances[-1])
 
-            track_id = batch["track_ids"][idx]
+            track_id = metadata["track_ids"][idx]
             source_obj = object_by_track.get(str(track_id), {})
             current_state = source_obj.get("current_state") or {}
             tags = source_obj.get("tags") or {}
@@ -163,7 +179,7 @@ class ScenarioInspector(SceneProvider):
 
             item = {
                 "track_id": track_id,
-                "agent_class": batch["class_names"][idx] if idx < len(batch["class_names"]) else "unknown",
+                "agent_class": metadata["class_names"][idx] if idx < len(metadata["class_names"]) else "unknown",
                 "motion_pattern": tags.get("motion_pattern"),
                 "target_agent": bool(target_cpu[idx]) if target_cpu is not None else True,
                 "use_as_context": bool(context_cpu[idx]) if context_cpu is not None else True,
@@ -192,6 +208,9 @@ class ScenarioInspector(SceneProvider):
         return items, stats
 
     def _output_covariances(self, raw_output):
+        if isinstance(raw_output, dict):
+            return None
+        raw_output = raw_output.detach().cpu()
         if raw_output.size(-1) == 4:
             var = torch.exp(raw_output[..., 2:4].clamp(min=-20.0, max=20.0))
             zeros = torch.zeros_like(var[..., 0])
@@ -220,8 +239,25 @@ class ScenarioInspector(SceneProvider):
         else:
             return None
 
-        postprocessor = self.components["postprocessor"]
-        if getattr(postprocessor, "prediction_type", None) in {"displacement", "relative"}:
+        if self.components["postprocessor"] is not None:
             cov = torch.cumsum(cov, dim=1)
 
         return cov
+
+    @staticmethod
+    def _display_trajectory(prediction, raw_output):
+        if not isinstance(prediction, dict):
+            return prediction
+
+        trajectories = prediction["pred_trajs"]
+        scores = raw_output.get("conf_logits", raw_output.get("confidences"))
+        if scores is None:
+            mode_index = torch.zeros(
+                trajectories.size(0),
+                dtype=torch.long,
+                device=trajectories.device,
+            )
+        else:
+            mode_index = scores.argmax(dim=-1)
+        batch_index = torch.arange(trajectories.size(0), device=trajectories.device)
+        return trajectories[batch_index, mode_index]

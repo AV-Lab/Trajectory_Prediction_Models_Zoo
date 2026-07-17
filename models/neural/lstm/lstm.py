@@ -1,38 +1,35 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+from abc import abstractmethod
+
 import torch
 import torch.nn as nn
 
 from models.base_model import BaseModel
 
 
-class LSTMModel(BaseModel):
-    """
-    Single-agent LSTM baseline that consumes only target-agent motion history.
+def _make_mlp(input_dim, output_dim, hidden_dim=None, num_layers=2, dropout=0.0):
+    hidden_dim = int(hidden_dim if hidden_dim is not None else input_dim)
+    num_layers = int(num_layers)
+    if num_layers < 1:
+        raise ValueError("decoder_num_layers must be at least 1.")
+    if num_layers == 1:
+        return nn.Linear(input_dim, output_dim)
 
-    The model encodes the observed motion with an LSTM and decodes a future
-    trajectory through a prediction head (autoregressive or direct). It expects
-    track-layout batches (agents flattened into independent tracks) and uses the
-    displacement preprocessor to build model-ready tensors. Predictions are
-    produced in the same order as the objects in the batch.
+    layers = []
+    current_dim = input_dim
+    for _ in range(num_layers - 1):
+        layers.extend([nn.Linear(current_dim, hidden_dim), nn.ReLU()])
+        if dropout > 0.0:
+            layers.append(nn.Dropout(dropout))
+        current_dim = hidden_dim
+    layers.append(nn.Linear(current_dim, output_dim))
+    return nn.Sequential(*layers)
 
-    Construction:
-        prediction_head (nn.Module): The output head. Required. May expose an
-            `output_dim` attribute.
-        obs_len (int): Observation length (required).
-        pred_len (int): Prediction length (required).
-        input_dim (int): Dimension of each input step (default 2).
-        embedding_dim (int): Input embedding size.
-        hidden_dim (int): LSTM hidden size.
-        num_layers (int): Number of LSTM layers.
-        dropout (float): Dropout between LSTM layers (applied only if
-            num_layers > 1).
-        head_mode (str): "autoregressive" (decode step by step) or "direct"
-            (decode from the final hidden state). Validated by the component spec.
-        preprocessor (object or None): Displacement preprocessor.
-        postprocessor (object or None): Absolute postprocessor.
-    """
+
+class _BaseTrajectoryLSTM(BaseModel):
+    """Shared encoding, preprocessing, and inference contract for LSTM models."""
 
     def __init__(
         self,
@@ -40,100 +37,65 @@ class LSTMModel(BaseModel):
         obs_len,
         pred_len,
         input_dim=2,
-        embedding_dim=32,
-        hidden_dim=64,
+        embedding_dim=128,
+        hidden_dim=256,
         num_layers=2,
         dropout=0.0,
-        head_mode="autoregressive",
         preprocessor=None,
         postprocessor=None,
     ):
-        """
-        Initialize the LSTM model. See the class docstring for argument meanings.
-
-        Args:
-            obs_len (int): Observation length (required).
-            pred_len (int): Prediction length (required).
-
-        Raises:
-            ValueError: If prediction_head is None.
-        """
         super().__init__(preprocessor=preprocessor, postprocessor=postprocessor)
-
         if prediction_head is None:
-            raise ValueError("LSTMModel requires a prediction_head.")
+            raise ValueError(f"{type(self).__name__} requires a prediction_head.")
 
-        self.input_dim = input_dim
-        self.embedding_dim = embedding_dim
-        self.hidden_dim = hidden_dim
-        self.num_layers = num_layers
-        self.dropout = dropout
-        self.obs_len = obs_len
-        self.pred_len = pred_len
-        self.head_mode = head_mode
+        self.input_dim = int(input_dim)
+        self.embedding_dim = int(embedding_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.num_layers = int(num_layers)
+        self.dropout = float(dropout)
+        self.obs_len = int(obs_len)
+        self.pred_len = int(pred_len)
         self.prediction_head = prediction_head
-        self.output_dim = getattr(prediction_head, "output_dim", None)
+        self.output_dim = prediction_head.output_dim
 
         self.input_embedding = nn.Sequential(
-            nn.Linear(input_dim, embedding_dim),
+            nn.Linear(self.input_dim, self.embedding_dim),
             nn.ReLU(),
         )
-
         self.encoder = nn.LSTM(
-            input_size=embedding_dim,
-            hidden_size=hidden_dim,
-            num_layers=num_layers,
+            input_size=self.embedding_dim,
+            hidden_size=self.hidden_dim,
+            num_layers=self.num_layers,
             batch_first=True,
-            dropout=dropout,
+            dropout=self.dropout if self.num_layers > 1 else 0.0,
         )
 
     def preprocess(self, batch):
-        """
-        Arrange a track-layout loader batch into model-ready tensors.
-
-        Each object's trajectory is transformed by the displacement preprocessor.
-        Objects with use_as_past=False or unusable trajectories are skipped for
-        model input; their original positions are stored so predict(...) can
-        restore outputs to batch order.
-
-        Args:
-            batch (dict): A track-layout loader batch with an "objects" list.
-
-        Returns:
-            dict: A model batch with "input" and "metadata" entries.
-
-        Raises:
-            ValueError: If no preprocessor is set or the batch is not track layout.
-            TypeError: If the batch is not a dict.
-        """
+        """Convert a raw track-layout training batch into model tensors."""
         if self.preprocessor is None:
-            raise ValueError("LSTMModel requires a trajectory preprocessor.")
+            raise ValueError(f"{type(self).__name__} requires a trajectory preprocessor.")
         if not isinstance(batch, dict):
-            raise TypeError("LSTMModel.preprocess expects a track-loader batch dict.")
+            raise TypeError(f"{type(self).__name__}.preprocess expects a batch dict.")
         if batch.get("layout") != "track":
-            raise ValueError("LSTMModel expects batches from the track dataloader.")
-
-        objects = batch.get("objects", [])
-        obs_len = self.obs_len
-        pred_len = self.pred_len
-        coord_dim = self.input_dim
+            raise ValueError(f"{type(self).__name__} expects the track dataloader layout.")
 
         obs_traj, obs_disp, obs_mask = [], [], []
+        future_traj, future_disp, future_mask = [], [], []
         last_position = []
         target_agent, use_as_context = [], []
-        track_ids, class_names = [], []
-        selected_indices = []
+        track_ids, class_names, selected_indices = [], [], []
+        objects = batch.get("objects", [])
 
         for object_index, obj in enumerate(objects):
             if not bool(obj.get("use_as_past", True)):
                 continue
 
             processed = self.preprocessor.process(
-                obj.get("past_traj", []),
-                obj.get("current_state", {}),
-                obj.get("future_traj", []),
-                obs_len,
-                pred_len,
+                past_traj=obj.get("past_traj", []),
+                current_state=obj.get("current_state"),
+                future_traj=obj.get("future_traj", []),
+                obs_len=self.obs_len,
+                pred_len=self.pred_len,
             )
             if processed is None:
                 continue
@@ -141,26 +103,48 @@ class LSTMModel(BaseModel):
             obs_traj.append(processed["obs_traj"])
             obs_disp.append(processed["obs_disp"])
             obs_mask.append(processed["obs_mask"])
+            future_traj.append(processed["future_traj"])
+            future_disp.append(processed["future_disp"])
+            future_mask.append(processed["future_mask"])
             last_position.append(processed["last_position"])
-
             target_agent.append(bool(obj.get("target_agent", True)))
             use_as_context.append(bool(obj.get("use_as_context", True)))
             track_ids.append(obj.get("track_id"))
             class_names.append(obj.get("agent_class"))
             selected_indices.append(object_index)
 
-        input_dict = {
-            "obs_traj": self._stack_or_empty(obs_traj, obs_len, coord_dim),
-            "obs_disp": self._stack_or_empty(obs_disp, obs_len - 1, coord_dim),
-            "obs_mask": self._stack_or_empty(obs_mask, obs_len, dtype=torch.bool),
-            "last_position": self._stack_or_empty(last_position, coord_dim),
+        model_input = {
+            "obs_traj": self._stack_or_empty(obs_traj, self.obs_len, self.input_dim),
+            "obs_disp": self._stack_or_empty(obs_disp, self.obs_len - 1, self.input_dim),
+            "obs_mask": self._stack_or_empty(
+                obs_mask, self.obs_len, dtype=torch.bool
+            ),
+            "last_position": self._stack_or_empty(last_position, self.input_dim),
             "target_agent": torch.tensor(target_agent, dtype=torch.bool),
             "use_as_context": torch.tensor(use_as_context, dtype=torch.bool),
-            "pred_len": pred_len,
+            "pred_len": self.pred_len,
+        }
+        model_output = {
+            "target": self._stack_or_empty(future_disp, self.pred_len, self.input_dim),
+            "mask": self._stack_or_empty(
+                future_mask, self.pred_len, dtype=torch.bool
+            ),
+            "future_traj": self._stack_or_empty(
+                future_traj, self.pred_len, self.input_dim
+            ),
+            "future_disp": self._stack_or_empty(
+                future_disp, self.pred_len, self.input_dim
+            ),
+            "future_mask": self._stack_or_empty(
+                future_mask, self.pred_len, dtype=torch.bool
+            ),
+            "last_position": model_input["last_position"],
+            "target_agent": model_input["target_agent"],
         }
 
         model_batch = dict(batch)
-        model_batch["input"] = input_dict
+        model_batch["input"] = model_input
+        model_batch["output"] = model_output
         model_batch["metadata"] = {
             "sample_ids": batch.get("sample_ids", []),
             "scene_ids": batch.get("scene_ids", []),
@@ -172,157 +156,180 @@ class LSTMModel(BaseModel):
         }
         return model_batch
 
-    def predict(self, batch):
-        model_batch = self.preprocess(batch)
-        raw_output = self.forward(model_batch["input"])
-        final_output = self.postprocess(raw_output, model_batch["input"])
-        return (
-            self._restore_batch_order(raw_output, model_batch),
-            self._restore_batch_order(final_output, model_batch),
-        )
+    @torch.no_grad()
+    def predict(self, samples):
+        """Predict from one observed trajectory or a collection of trajectories."""
+        if self.preprocessor is None:
+            raise ValueError(f"{type(self).__name__} requires a trajectory preprocessor.")
 
-    def forward(self, obs_traj, pred_len=None):
-        """
-        Encode the observation and decode a future trajectory (raw output).
+        trajectories = self._normalize_prediction_samples(samples)
+        processed_samples = []
+        for sample_index, trajectory in enumerate(trajectories):
+            processed = self.preprocessor.process(
+                past_traj=trajectory,
+                current_state=None,
+                future_traj=None,
+                obs_len=self.obs_len,
+                pred_len=self.pred_len,
+            )
+            if processed is None:
+                raise ValueError(
+                    f"Prediction trajectory at index {sample_index} must contain "
+                    "at least two observed points."
+                )
+            processed_samples.append(processed)
 
-        Args:
-            obs_traj (torch.Tensor or dict): Observation displacements
-                [num_tracks, obs_len - 1, 2], or the model input dict (from which
-                obs_disp and pred_len are read).
-            pred_len (int or None): Prediction length; required if not provided
-                via the input dict.
+        device = next(self.parameters()).device
+        model_input = {
+            key: torch.stack([processed[key] for processed in processed_samples]).to(device)
+            for key in ("obs_traj", "obs_disp", "obs_mask", "last_position")
+        }
+        model_input["pred_len"] = self.pred_len
 
-        Returns:
-            torch.Tensor or dict: The raw head output.
-
-        Raises:
-            ValueError: If pred_len is not available.
-        """
-        if isinstance(obs_traj, dict):
-            obs_traj, pred_len = self._read_inputs(obs_traj)
-
-        if pred_len is None:
-            raise ValueError("pred_len must be provided or included in model inputs.")
-
-        decoder_input = obs_traj[:, -1, :]
-        hidden, cell = self._encode(obs_traj)
-        return self._decode(decoder_input, hidden, cell, pred_len)
+        raw_output = self.forward(model_input)
+        return raw_output, self.postprocess(raw_output, model_input)
 
     def postprocess(self, raw_output, model_input):
-        """
-        Convert raw output into absolute trajectories via the postprocessor.
-
-        Args:
-            raw_output (torch.Tensor or dict): The raw head output.
-            model_input (dict): The model input dict; must contain
-                "last_position".
-
-        Returns:
-            torch.Tensor or dict: The absolute trajectory prediction, or the raw
-                output unchanged if no postprocessor is set.
-
-        Raises:
-            ValueError: If a postprocessor is set but last_position is missing.
-        """
         if self.postprocessor is None:
             return raw_output
-        if not isinstance(model_input, dict) or "last_position" not in model_input:
-            raise ValueError("LSTMModel.postprocess requires input['last_position'].")
         return self.postprocessor.process(raw_output, model_input["last_position"])
 
-    def _encode(self, obs_traj):
-        """
-        Embed and encode the observation with the LSTM.
-
-        Args:
-            obs_traj (torch.Tensor): Observation input [num_tracks, T, input_dim].
-
-        Returns:
-            tuple: (hidden, cell) LSTM states.
-        """
-        embedded = self.input_embedding(obs_traj)
-        _, (hidden, cell) = self.encoder(embedded)
-        return hidden, cell
-
-    def _decode(self, decoder_input, hidden, cell, pred_len):
-        """
-        Decode a future trajectory through the prediction head.
-
-        Args:
-            decoder_input (torch.Tensor): Last observed step [num_tracks, input_dim].
-            hidden (torch.Tensor): LSTM hidden state.
-            cell (torch.Tensor): LSTM cell state.
-            pred_len (int): Prediction length.
-
-        Returns:
-            torch.Tensor or dict: The head output.
-        """
-        if self.head_mode == "direct":
-            return self.prediction_head(hidden[-1])
-        return self.prediction_head(decoder_input, hidden, cell, pred_len)
+    def _encode(self, obs_input):
+        embedded = self.input_embedding(obs_input)
+        _, state = self.encoder(embedded)
+        return state
 
     @staticmethod
     def _read_inputs(inputs):
-        """
-        Extract the encoder input (displacements) and pred_len from an input dict.
-
-        Args:
-            inputs (dict): The model input dict.
-
-        Returns:
-            tuple: (obs_input, pred_len). Prefers obs_disp; falls back to obs_traj.
-        """
+        if not isinstance(inputs, dict):
+            raise TypeError("LSTM model forward expects its model-input dictionary.")
         obs_input = inputs.get("obs_disp")
         if obs_input is None:
             obs_input = inputs["obs_traj"]
-        return obs_input, inputs.get("pred_len")
+        pred_len = inputs.get("pred_len")
+        if pred_len is None:
+            raise ValueError("Model input is missing pred_len.")
+        return obs_input, int(pred_len)
+
+    def _normalize_prediction_samples(self, samples):
+        if isinstance(samples, dict):
+            raise TypeError("LSTM prediction expects trajectory coordinates, not a dataset dict.")
+
+        try:
+            dense = torch.as_tensor(samples, dtype=torch.float32)
+        except (TypeError, ValueError):
+            dense = None
+
+        if dense is not None and dense.dim() == 2:
+            trajectories = [dense]
+        elif dense is not None and dense.dim() == 3:
+            trajectories = list(dense)
+        elif isinstance(samples, (list, tuple)):
+            trajectories = [torch.as_tensor(item, dtype=torch.float32) for item in samples]
+        else:
+            raise TypeError("Expected one [T, 2] trajectory or a collection of them.")
+
+        if not trajectories:
+            raise ValueError("Prediction received no trajectories.")
+        for index, trajectory in enumerate(trajectories):
+            if trajectory.dim() != 2 or trajectory.size(-1) != self.input_dim:
+                raise ValueError(
+                    f"Prediction trajectory at index {index} must have shape "
+                    f"[T, {self.input_dim}]."
+                )
+        return trajectories
 
     @staticmethod
     def _stack_or_empty(values, *shape, dtype=torch.float32):
-        """
-        Stack a list of tensors, or return an empty tensor of the given trailing
-        shape when the list is empty.
+        return torch.stack(values) if values else torch.empty(0, *shape, dtype=dtype)
 
-        Args:
-            values (list[torch.Tensor]): Per-object tensors to stack.
-            *shape: Trailing shape used for the empty case.
-            dtype (torch.dtype): Dtype for the empty case.
+    @abstractmethod
+    def forward(self, inputs):
+        raise NotImplementedError
 
-        Returns:
-            torch.Tensor: The stacked tensor, or an empty [0, *shape] tensor.
-        """
-        if values:
-            return torch.stack(values)
-        return torch.empty(0, *shape, dtype=dtype)
 
-    def _restore_batch_order(self, output, model_batch):
-        metadata = model_batch.get("metadata", {})
-        selected_indices = metadata.get("selected_indices", [])
-        num_objects = int(metadata.get("num_objects", len(selected_indices)))
+class AutoregressiveLSTMModel(_BaseTrajectoryLSTM):
+    """LSTM encoder with a recurrent, step-by-step trajectory decoder."""
 
-        if isinstance(output, dict):
-            restored = dict(output)
-            if "pred_trajs" in restored:
-                restored["pred_trajs"] = self._restore_tensor_order(
-                    restored["pred_trajs"],
-                    selected_indices,
-                    num_objects,
-                )
-            return restored
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.decoder_input_embedding = nn.Sequential(
+            nn.Linear(self.input_dim, self.embedding_dim),
+            nn.ReLU(),
+        )
+        self.decoder = nn.LSTM(
+            input_size=self.embedding_dim,
+            hidden_size=self.hidden_dim,
+            num_layers=self.num_layers,
+            batch_first=True,
+            dropout=self.dropout if self.num_layers > 1 else 0.0,
+        )
 
-        if isinstance(output, torch.Tensor):
-            return self._restore_tensor_order(output, selected_indices, num_objects)
+    def forward(self, inputs):
+        obs_input, pred_len = self._read_inputs(inputs)
+        hidden, cell = self._encode(obs_input)
+        decoder_input = obs_input[:, -1, :]
+        predictions = []
 
-        return output
+        for _ in range(pred_len):
+            embedded = self.decoder_input_embedding(decoder_input).unsqueeze(1)
+            decoder_features, (hidden, cell) = self.decoder(embedded, (hidden, cell))
+            raw_step = self.prediction_head(decoder_features.squeeze(1))
+            predictions.append(raw_step)
+            decoder_input = self.prediction_head.position(raw_step)
 
-    @staticmethod
-    def _restore_tensor_order(tensor, selected_indices, num_objects):
-        if tensor.size(0) != len(selected_indices):
-            raise ValueError("Prediction count does not match selected_indices.")
+        return torch.stack(predictions, dim=-2)
 
-        shape = (num_objects,) + tuple(tensor.shape[1:])
-        restored = torch.zeros(shape, dtype=tensor.dtype, device=tensor.device)
-        if selected_indices:
-            index = torch.tensor(selected_indices, dtype=torch.long, device=tensor.device)
-            restored[index] = tensor
-        return restored
+
+class DirectLSTMModel(_BaseTrajectoryLSTM):
+    """LSTM encoder with a direct MLP decoder producing K future hypotheses."""
+
+    def __init__(
+        self,
+        *args,
+        num_modes=6,
+        decoder_hidden_dim=None,
+        decoder_num_layers=2,
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+        self.num_modes = int(num_modes)
+        if self.num_modes < 1:
+            raise ValueError("num_modes must be at least 1.")
+
+        decoder_output_dim = self.num_modes * self.pred_len * self.hidden_dim
+        self.direct_decoder = _make_mlp(
+            input_dim=self.hidden_dim,
+            output_dim=decoder_output_dim,
+            hidden_dim=decoder_hidden_dim,
+            num_layers=decoder_num_layers,
+            dropout=self.dropout,
+        )
+        self.confidence_head = _make_mlp(
+            input_dim=self.hidden_dim,
+            output_dim=self.num_modes,
+            hidden_dim=decoder_hidden_dim,
+            num_layers=decoder_num_layers,
+            dropout=self.dropout,
+        )
+
+    def forward(self, inputs):
+        obs_input, pred_len = self._read_inputs(inputs)
+        if pred_len != self.pred_len:
+            raise ValueError("DirectLSTMModel pred_len must match its configured horizon.")
+
+        hidden, _ = self._encode(obs_input)
+        latent = hidden[-1]
+        features = self.direct_decoder(latent).view(
+            latent.size(0),
+            self.num_modes,
+            self.pred_len,
+            self.hidden_dim,
+        )
+        pred_trajs = self.prediction_head(features)
+        conf_logits = self.confidence_head(latent)
+        return {
+            "pred_trajs": pred_trajs,
+            "conf_logits": conf_logits,
+            "confidences": torch.softmax(conf_logits, dim=-1),
+        }

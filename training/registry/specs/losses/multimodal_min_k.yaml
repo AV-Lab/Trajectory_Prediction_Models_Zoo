@@ -11,4 +11,4 @@ params:
   reduction: {type: str, default: mean, choices: [mean, sum, none]}
 
 compatibility:
-  heads: [multimodal_mlp]
+  heads: [point]

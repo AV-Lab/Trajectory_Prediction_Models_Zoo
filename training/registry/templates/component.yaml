@@ -66,7 +66,7 @@ contracts:
 # Use only keys that apply to the component:
 #   dataloaders: [track, scene]
 #   preprocessors: [displacement]
-#   heads: [point, gaussian, bivariate_gaussian, multimodal_mlp]
+#   heads: [point, gaussian, bivariate_gaussian]
 #   losses: [mse, nll, bivariate_nll, multimodal_min_k]
 #   map:
 #     preprocessors: [simple_lane, multi_lane, vectornet_style]

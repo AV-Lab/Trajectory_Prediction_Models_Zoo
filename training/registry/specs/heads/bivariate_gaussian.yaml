@@ -1,8 +1,8 @@
 component_type: head
 name: bivariate_gaussian
 aliases: [bivariate]
-class_path: models.components.heads.autoregressive_head.BivariateGaussianAutoregressiveHead
-description: Autoregressive decoder head that predicts bivariate Gaussian trajectory parameters.
+class_path: models.components.heads.trajectory_head.BivariateGaussianHead
+description: Output projection from decoder features to bivariate Gaussian parameters.
 
 params:
   output_dim: {type: int, default: 5}

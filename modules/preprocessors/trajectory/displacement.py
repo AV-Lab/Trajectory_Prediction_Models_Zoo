@@ -10,10 +10,10 @@ class DisplacementPreprocessor:
     future tensors in displacement form, with validity masks.
 
     Single responsibility: this preprocessor performs only the displacement
-    transform for one agent. It accepts that agent's past trajectory, current
-    state, and future trajectory, together with the observation and prediction
-    lengths, and produces fixed-length observation and future tensors (absolute
-    and displacement) with validity masks. It is stateless: the observation and
+    transform for one agent. It accepts that agent's observed trajectory plus
+    optional current and future data, together with the observation and
+    prediction lengths, and produces fixed-length tensors (absolute and
+    displacement) with validity masks. It is stateless: the observation and
     prediction lengths are supplied per call by the caller (the model, which
     owns them), not stored on the preprocessor. It does not iterate over samples,
     handle bounding boxes, derive headings, or carry metadata/flags/ids; those
@@ -21,9 +21,11 @@ class DisplacementPreprocessor:
 
     Accepts (process):
         past_traj ([P, 2]): Past positions.
-        current_state (dict): Current observation; its "center" ([2]) is the
-            observation point appended after the past.
-        future_traj ([F, 2]): Future positions.
+        current_state (dict or None): When provided, its "center" ([2]) is
+            appended after past_traj. When None, past_traj is assumed to already
+            contain the current observation.
+        future_traj ([F, 2] or None): Future positions. When None, future
+            preprocessing is skipped.
         obs_len (int): Fixed observation length.
         pred_len (int): Fixed prediction length.
 
@@ -31,15 +33,19 @@ class DisplacementPreprocessor:
         obs_traj ([obs_len, 2]): Observation (past + current), padded to obs_len.
         obs_disp ([obs_len - 1, 2]): Step-to-step observation displacements.
         obs_mask ([obs_len]): Validity mask (True for real, False for padded).
-        future_traj ([pred_len, 2]): Future positions, padded to pred_len.
-        future_disp ([pred_len, 2]): Future displacements; the first entry
-            bridges from the last observed position.
-        future_mask ([pred_len]): Validity mask for the future.
+        future_traj ([pred_len, 2], optional): Future positions, padded to
+            pred_len. Present only when future_traj is provided.
+        future_disp ([pred_len, 2], optional): Future displacements; the first
+            entry bridges from the last observed position. Present only when
+            future_traj is provided.
+        future_mask ([pred_len], optional): Validity mask for the future.
+            Present only when future_traj is provided.
         last_position ([2]): Final observed position, used for the future
             displacement bridge and for downstream trajectory reconstruction.
 
     Procedure:
-        1. Observation assembly: concatenate past_traj with current_state.center.
+        1. Observation assembly: concatenate current_state.center when provided;
+           otherwise use past_traj unchanged.
         2. Observation padding + mask: trim to the last obs_len points if longer,
            left-pad if shorter; produce obs_traj and obs_mask.
         3. Observation displacements: consecutive differences over the valid
@@ -81,7 +87,8 @@ class DisplacementPreprocessor:
 
         Args:
             past_traj (torch.Tensor): Past positions of shape [P, 2].
-            current_center (torch.Tensor): Current position of shape [2].
+            current_center (torch.Tensor or None): Current position of shape
+                [2]. When None, past_traj already includes the current point.
             obs_len (int): Fixed observation length.
 
         Returns:
@@ -90,7 +97,10 @@ class DisplacementPreprocessor:
                 Returns None if the assembled observation has fewer than two
                 points (displacement is undefined).
         """
-        obs = torch.cat([past_traj, current_center.unsqueeze(0)], dim=0)
+        if current_center is None:
+            obs = past_traj
+        else:
+            obs = torch.cat([past_traj, current_center.unsqueeze(0)], dim=0)
 
         if obs.dim() != 2 or obs.size(-1) != 2:
             raise ValueError("Observation must have shape [T, 2].")
@@ -168,26 +178,34 @@ class DisplacementPreprocessor:
 
         Args:
             past_traj (Sequence[Sequence[float]]): Past positions, [P, 2].
-            current_state (dict): Current state; its "center" ([2]) is used as
-                the observation point.
-            future_traj (Sequence[Sequence[float]]): Future positions, [F, 2].
+            current_state (dict or None): When provided, its "center" ([2]) is
+                appended to past_traj. When None, past_traj is assumed to
+                already include the current observation.
+            future_traj (Sequence[Sequence[float]] or None): Future positions,
+                [F, 2]. When None, only observation fields are returned.
             obs_len (int): Fixed observation length.
             pred_len (int): Fixed prediction length.
 
         Returns:
-            dict or None: Keys "obs_traj", "obs_disp", "obs_mask",
-                "future_traj", "future_disp", "future_mask", "last_position".
-                Returns None if the observation has fewer than two points or the
-                future has no valid point.
+            dict or None: Always contains "obs_traj", "obs_disp", "obs_mask",
+                and "last_position". When future_traj is provided, also contains
+                "future_traj", "future_disp", and "future_mask". Returns None
+                if the observation has fewer than two points, or if a provided
+                future trajectory has no valid point.
         """
         past = torch.as_tensor(past_traj, dtype=torch.float32)
-        current_center = torch.as_tensor(current_state["center"], dtype=torch.float32)
-        future = torch.as_tensor(future_traj, dtype=torch.float32)
+        current_center = None
+        if current_state is not None:
+            current_center = torch.as_tensor(current_state["center"], dtype=torch.float32)
 
         observation = self._build_observation(past, current_center, obs_len)
         if observation is None:
             return None
 
+        if future_traj is None:
+            return observation
+
+        future = torch.as_tensor(future_traj, dtype=torch.float32)
         future_out = self._build_future(future, observation["last_position"], pred_len)
         if future_out is None:
             return None

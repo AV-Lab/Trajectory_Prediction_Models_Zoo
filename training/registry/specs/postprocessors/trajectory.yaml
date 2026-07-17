@@ -14,7 +14,7 @@ contracts:
     prediction: absolute_trajectory
 
 compatibility:
-  heads: [point, gaussian, bivariate_gaussian, multimodal_mlp]
+  heads: [point, gaussian, bivariate_gaussian]
 
 metadata:
   allow_extra_params: false

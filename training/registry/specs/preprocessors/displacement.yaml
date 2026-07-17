@@ -2,13 +2,13 @@ component_type: preprocessor
 name: displacement
 aliases: []
 class_path: modules.preprocessors.trajectory.DisplacementPreprocessor
-description: Transforms one agent's past/current/future trajectory into fixed-length observation and future displacement tensors with validity masks. Stateless; observation and prediction lengths are passed to process() by the caller.
+description: Transforms one agent's observed trajectory and optional future trajectory into fixed-length displacement tensors with validity masks. Stateless; observation and prediction lengths are passed to process() by the caller.
 
 params: {}
 
 contracts:
-  input: "process(past_traj [P,2], current_state{center [2]}, future_traj [F,2], obs_len, pred_len) for one agent"
-  output: "obs_traj [obs_len,2], obs_disp [obs_len-1,2], obs_mask [obs_len], future_traj [pred_len,2], future_disp [pred_len,2], future_mask [pred_len], last_position [2]"
+  input: "process(past_traj [P,2], current_state{center [2]} or None, future_traj [F,2] or None, obs_len, pred_len) for one agent; when current_state is None, past_traj already includes the current observation"
+  output: "always: obs_traj [obs_len,2], obs_disp [obs_len-1,2], obs_mask [obs_len], last_position [2]; when future_traj is provided: future_traj [pred_len,2], future_disp [pred_len,2], future_mask [pred_len]"
 
 metadata:
   allow_extra_params: false

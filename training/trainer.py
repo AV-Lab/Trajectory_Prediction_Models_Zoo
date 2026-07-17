@@ -20,8 +20,9 @@ class Trainer:
     """
     Runs training/validation epochs and manages checkpointing.
 
-    Expects each dataloader item to already be the model-facing batch with
-    `"input"` and `"output"`.
+    Expects each dataloader item to be a raw layout batch. The model owns
+    converting that raw batch into `"input"` and `"output"` through
+    `model.preprocess(...)`.
     """
 
     def __init__(
@@ -32,12 +33,7 @@ class Trainer:
         scheduler,
         train_cfg,
         checkpoint_cfg,
-        model_cfg,
-        preprocessor_cfg,
-        postprocessor_cfg,
-        loss_cfg,
         device,
-        map_preprocessor_cfg=None,
     ):
         """
         Initialize the trainer and create the checkpoint save directory.
@@ -53,16 +49,7 @@ class Trainer:
                 `"save_dir"`.
             checkpoint_cfg (dict): Full resolved training config, saved in
                 checkpoints so inference/evaluation can rebuild the pipeline.
-            model_cfg (dict): Resolved model `{"name", "params"}` config,
-                recorded in checkpoints.
-            preprocessor_cfg (dict): Resolved preprocessor config, recorded
-                in checkpoints.
-            postprocessor_cfg (dict): Resolved postprocessor config,
-                recorded in checkpoints.
-            loss_cfg (dict): Resolved loss config, recorded in checkpoints.
             device (torch.device): Device to run training on.
-            map_preprocessor_cfg (dict or None): Resolved map_preprocessor
-                config, recorded in checkpoints. None if maps are unused.
 
         Returns:
             None
@@ -73,11 +60,6 @@ class Trainer:
         self.scheduler = scheduler
         self.train_cfg = train_cfg
         self.checkpoint_cfg = checkpoint_cfg
-        self.model_cfg = model_cfg
-        self.preprocessor_cfg = preprocessor_cfg
-        self.postprocessor_cfg = postprocessor_cfg
-        self.map_preprocessor_cfg = map_preprocessor_cfg
-        self.loss_cfg = loss_cfg
         self.device = device
 
         self.epochs = train_cfg["epochs"]
@@ -110,6 +92,28 @@ class Trainer:
         if isinstance(value, tuple):
             return tuple(self._move_to_device(item) for item in value)
         return value
+
+    def _prepare_model_batch(self, batch):
+        """
+        Convert a raw dataloader batch into a device-local model batch.
+
+        Args:
+            batch (dict): Raw layout batch from a dataloader.
+
+        Returns:
+            dict: Model-facing batch with "input" and "output".
+
+        Raises:
+            TypeError: If the model does not implement the layout-aware
+                preprocessing contract.
+        """
+        preprocess = getattr(self.model, "preprocess", None)
+        if not callable(preprocess):
+            raise TypeError(
+                "Trainer requires models to implement preprocess(batch); "
+                "loaders now return raw layout batches, not model tensors."
+            )
+        return self._move_to_device(preprocess(batch))
 
     def _has_valid_output(self, batch):
         """
@@ -186,7 +190,7 @@ class Trainer:
         progress = self._progress(dataloader, description)
 
         for batch in progress:
-            batch = self._move_to_device(batch)
+            batch = self._prepare_model_batch(batch)
 
             if not self._has_valid_output(batch):
                 skipped_batches += 1
@@ -239,7 +243,7 @@ class Trainer:
         progress = self._progress(dataloader, description)
 
         for batch in progress:
-            batch = self._move_to_device(batch)
+            batch = self._prepare_model_batch(batch)
 
             if not self._has_valid_output(batch):
                 skipped_batches += 1
@@ -284,20 +288,6 @@ class Trainer:
                 "train_loss": train_loss,
                 "val_loss": val_loss,
                 "config": self.checkpoint_cfg,
-                "model_name": self.model_cfg["name"],
-                "model_params": self.model_cfg["params"],
-                "preprocessor_name": self.preprocessor_cfg["name"],
-                "preprocessor_params": self.preprocessor_cfg["params"],
-                "postprocessor_name": self.postprocessor_cfg["name"],
-                "postprocessor_params": self.postprocessor_cfg["params"],
-                "map_preprocessor_name": (
-                    self.map_preprocessor_cfg or {"name": "none"}
-                )["name"],
-                "map_preprocessor_params": (
-                    self.map_preprocessor_cfg or {"params": {}}
-                )["params"],
-                "loss_name": self.loss_cfg["name"],
-                "loss_params": self.loss_cfg.get("params", {}),
                 "model_state_dict": self.model.state_dict(),
                 "optimizer_state_dict": self.optimizer.state_dict(),
                 "scheduler_state_dict": self.scheduler.state_dict() if self.scheduler else None,

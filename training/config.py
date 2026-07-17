@@ -70,23 +70,19 @@ def build_config(args, raw_component_params, default_components):
     model_spec = fetch_component("model", selected["model"])
     _inject_shared_sequence_lengths(component_params, args.obs_len, args.pred_len, model_spec)
     _inject_dataset_root(component_params["dataset"], args.data_path)
-    _inject_model_component_selections(selected, component_params, model_spec)
-    _inject_head_params(component_params, model_spec)
-    _inject_map_encoder_params(component_params, model_spec)
-    _inject_interaction_component_params(component_params, model_spec)
     _inject_map_data_flags(selected, component_params)
 
     model_cfg = resolve_component_config(
         "model",
         {"name": selected["model"], "params": component_params["model"]},
     )
-    head_name = _model_head_name(model_cfg)
+    head_name = selected["head"]
     head_cfg = resolve_component_config(
         "head",
         {"name": head_name, "params": component_params["head"]},
     )
 
-    loss_name = _resolve_loss_name(selected["loss"], head_name)
+    loss_name = selected["loss"]
     loss_params = coerce_component_params(
         "loss",
         loss_name,
@@ -418,93 +414,6 @@ def _component_name(cfg):
     return cfg["name"]
 
 
-def _model_head_name(model_cfg):
-    params = model_cfg.get("params") or {}
-    return params.get("head_type") or params.get("output_type") or "point"
-
-
-def _inject_model_component_selections(selected, component_params, model_spec):
-    model_params = component_params["model"]
-
-    if "head_type" in model_spec.params:
-        _set_shared_param(model_params, "head_type", selected["head"], "model")
-    elif "output_type" in model_spec.params:
-        _set_shared_param(model_params, "output_type", selected["head"], "model")
-
-    if "map_encoder_type" in model_spec.params:
-        _set_shared_param(model_params, "map_encoder_type", selected["map_encoder"], "model")
-
-    if "interaction_preprocessor" in model_spec.params:
-        _set_shared_param(
-            model_params,
-            "interaction_preprocessor",
-            selected["interaction_preprocessor"],
-            "model",
-        )
-    if "interaction_encoder" in model_spec.params:
-        _set_shared_param(
-            model_params,
-            "interaction_encoder",
-            selected["interaction_encoder"],
-            "model",
-        )
-
-
-def _inject_head_params(component_params, model_spec):
-    _inject_params_into_model(component_params, model_spec, "head", {
-        "num_modes": "num_modes",
-        "hidden_dim": "head_hidden_dim",
-        "num_layers": "head_num_layers",
-        "output_dim": "output_dim",
-    })
-
-
-def _inject_map_encoder_params(component_params, model_spec):
-    _inject_params_into_model(component_params, model_spec, "map_encoder", {
-        "embedding_dim": "map_embedding_dim",
-        "hidden_dim": "map_hidden_dim",
-        "num_layers": "map_num_layers",
-    })
-
-
-def _inject_interaction_component_params(component_params, model_spec):
-    _inject_params_into_model(component_params, model_spec, "interaction_preprocessor", {
-        "grid_size": "grid_size",
-        "cell_size": "cell_size",
-        "value_mode": "directional_value_mode",
-        "normalize": "directional_normalize",
-        "max_neighbors": "num_neighbors",
-        "include_displacements": "pairwise_include_displacements",
-        "displacement_mode": "pairwise_displacement_mode",
-        "normalize_displacements": "pairwise_normalize_displacements",
-        "hidden_state_dim": "hidden_dim",
-        "aggregation": "social_aggregation",
-    })
-    _inject_params_into_model(component_params, model_spec, "interaction_encoder", {
-        "grid_size": "grid_size",
-        "max_neighbors": "num_neighbors",
-        "embedding_dim": "interaction_embedding_dim",
-        "hidden_dim": "interaction_hidden_dim",
-        "include_displacements": "pairwise_include_displacements",
-        "hidden_state_dim": "hidden_dim",
-    })
-
-
-def _inject_params_into_model(component_params, model_spec, component_type, param_mapping):
-    params = component_params[component_type]
-    if not params:
-        return
-
-    for param_name, value in params.items():
-        model_param = param_mapping.get(param_name)
-        if model_param is None or model_param not in model_spec.params:
-            raise ValueError(
-                f"{component_type}.{param_name} cannot be wired into model/{model_spec.name}. "
-                "Use model params directly or choose a compatible model/component combination."
-            )
-        _set_shared_param(component_params["model"], model_param, value, "model")
-
-
 def _coerce_all_component_params(selected, raw_component_params, component_types):
     """
     Run `coerce_component_params` for every component type.
@@ -532,7 +441,8 @@ def _inject_shared_sequence_lengths(component_params, obs_len, pred_len, model_s
     """
     Push the top-level `--obs_len`/`--pred_len` into every component whose
     param set depends on them, erroring if a component was also given a
-    conflicting explicit value.
+    conflicting explicit value. Trajectory preprocessors are stateless and
+    receive lengths from the model at call time, so they are not configured here.
 
     Args:
         component_params (dict): Component type -> coerced param dict,
@@ -546,8 +456,8 @@ def _inject_shared_sequence_lengths(component_params, obs_len, pred_len, model_s
     """
     _set_shared_param(component_params["dataset"], "obs_len", obs_len, "dataset")
     _set_shared_param(component_params["dataset"], "pred_len", pred_len, "dataset")
-    _set_shared_param(component_params["preprocessor"], "obs_len", obs_len, "preprocessor")
-    _set_shared_param(component_params["preprocessor"], "pred_len", pred_len, "preprocessor")
+    if "obs_len" in model_spec.params:
+        _set_shared_param(component_params["model"], "obs_len", obs_len, "model")
     if "pred_len" in model_spec.params:
         _set_shared_param(component_params["model"], "pred_len", pred_len, "model")
 
@@ -619,31 +529,6 @@ def _build_dataset_config(dataset_name, base_params, split, sample_fraction, sam
             "params": params,
         },
     )
-
-
-def _resolve_loss_name(loss_name, head_name):
-    """
-    Swap the loss to `multimodal_min_k` when the model needs a multimodal
-    loss but the (possibly default) selected loss is `mse`, which can't
-    score multiple modes.
-
-    Args:
-        loss_name (str): Selected loss component name.
-        head_name (str): Resolved prediction head name.
-
-    Returns:
-        str: `"multimodal_min_k"` if the selected head is
-            `"multimodal_mlp"` and `loss_name` is `"mse"`; otherwise
-            `loss_name` unchanged. Prints a notice to stdout when the
-            substitution happens, since it changes the user-requested loss.
-    """
-    if head_name == "multimodal_mlp" and loss_name == "mse":
-        print(
-            f"[config] head=multimodal_mlp is incompatible with loss={loss_name!r}; "
-            "switching loss to 'multimodal_min_k'."
-        )
-        return "multimodal_min_k"
-    return loss_name
 
 
 def _set_shared_param(params, param_name, value, component_type):

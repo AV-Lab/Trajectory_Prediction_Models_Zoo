@@ -10,22 +10,23 @@ class BaseModel(nn.Module, ABC):
     """
     Abstract base class for TrajZoo prediction models.
 
-    A model owns its full input/output path and must implement four methods:
+    A model owns its training tensor path and its public inference path:
 
-        preprocess(batch)  -> arrange a raw loader batch into model-ready tensors
-                              (input/output/metadata), preserving object order.
+        preprocess(batch)  -> convert a training/evaluation loader batch into
+                              model-ready tensors (input/output/metadata).
         forward(...)       -> run the network and return RAW output (used by
                               training and losses).
         postprocess(...)   -> convert raw output into final absolute trajectories
                               (model-specific, since it must route its own output
                               shape and inputs to the postprocessor).
-        predict(batch)     -> the inference/API path: preprocess -> forward ->
-                              postprocess, returning both raw and final output.
+        predict(samples)   -> accept the model's public inference input directly
+                              and own inference preprocessing, device placement,
+                              forward execution, and postprocessing.
 
-    The base provides a default `predict` that chains the other three in order;
-    a model may override it when it needs a different orchestration. Predictions
-    are returned in the SAME ORDER as the objects in the batch, so callers can
-    re-associate results with the batch by position.
+    Training loader formats are not part of the public predict API. Each model
+    defines the samples it accepts (for example, a track-centered model accepts
+    observed trajectories, while a scene-centered model accepts the observed
+    trajectories belonging to one scene).
     """
 
     def __init__(self, preprocessor=None, postprocessor=None):
@@ -79,21 +80,20 @@ class BaseModel(nn.Module, ABC):
         """
         raise NotImplementedError
 
-    def predict(self, batch):
+    @abstractmethod
+    def predict(self, samples):
         """
-        Inference/API path: preprocess -> forward -> postprocess.
+        Run the model-specific public inference path.
 
-        Predictions are returned in the same order as the objects in the batch.
+        Implementations interpret samples, prepare tensors on the model device,
+        run forward, and postprocess the raw output. They must not require a
+        training dataloader batch.
 
         Args:
-            batch (dict): A raw loader batch.
+            samples: Model-specific public inference input.
 
         Returns:
             tuple: (raw_output, final_output). `raw_output` is the network's raw
-                output (for losses / uncertainty); `final_output` is the absolute
-                trajectory prediction. Both are ordered to match the batch.
+                output; `final_output` is the postprocessed prediction.
         """
-        model_batch = self.preprocess(batch)
-        raw_output = self.forward(model_batch["input"])
-        final_output = self.postprocess(raw_output, model_batch["input"])
-        return raw_output, final_output
+        raise NotImplementedError

@@ -1,0 +1,41 @@
+component_type: model
+name: lstm_autoregressive
+aliases: []
+class_path: models.neural.lstm.lstm.AutoregressiveLSTMModel
+description: Track-centered LSTM with a recurrent step-by-step decoder.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  input_dim: {type: int, default: 2}
+  embedding_dim: {type: int, default: 128}
+  hidden_dim: {type: int, default: 256}
+  num_layers: {type: int, default: 2}
+  dropout: {type: float, default: 0.0}
+
+contracts:
+  training_input: "track-layout loader batch"
+  inference_input: "one observed trajectory [T,2] or a collection [N,T,2]/list[[T_i,2]]"
+  output: "head-defined trajectory representation [N,pred_len,C]"
+
+compatibility:
+  dataloaders: [track]
+  preprocessors: [displacement]
+  heads: [point, gaussian, bivariate_gaussian]
+  losses: [mse, nll, bivariate_nll]
+  map:
+    preprocessors: []
+    encoders: []
+  interaction:
+    preprocessors: []
+    encoders: []
+
+metadata:
+  allow_extra_params: false
+  composition:
+    head:
+      constructor_arg: prediction_head
+      input_dim_from: hidden_dim
+    components:
+      preprocessor: preprocessor
+      postprocessor: postprocessor

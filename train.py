@@ -24,12 +24,12 @@ import torch
 import argparse
 
 from training.config import build_config, parse_component_param_args
-from training.registry import build_component, list_component_names
+from training.registry import build_component, build_model, list_component_names
 from training.trainer import Trainer
 
 
 DEFAULT_COMPONENTS = {
-    "model": "lstm",
+    "model": "lstm_autoregressive",
     "dataloader": "track",
     "head": "point",
     "loss": "mse",
@@ -225,17 +225,11 @@ def main(argv=None):
         val_dataset = build_component("dataset", cfg["datasets"]["val"])
         print(f"[train] validation dataset samples={len(val_dataset)}", flush=True)
 
-    print("[train] building preprocessors", flush=True)
-    preprocessor = build_component("preprocessor", cfg["preprocessor"])
-    map_preprocessor = build_component("map_preprocessor", cfg["map_preprocessor"])
-
     print(f"[train] building dataloaders loader={cfg['dataloader']['name']}", flush=True)
     train_loader = build_component(
         "dataloader",
         cfg["dataloader"],
         dataset=train_dataset,
-        preprocessor=preprocessor,
-        map_preprocessor=map_preprocessor,
         shuffle=True,
     )
     val_loader = None
@@ -244,13 +238,11 @@ def main(argv=None):
             "dataloader",
             cfg["dataloader"],
             dataset=val_dataset,
-            preprocessor=preprocessor,
-            map_preprocessor=map_preprocessor,
             shuffle=False,
         )
 
     print("[train] building model, loss, optimizer, scheduler", flush=True)
-    model = build_component("model", cfg["model"])
+    model = build_model(cfg)
     criterion = build_component("loss", cfg["loss"])
     optimizer = build_component("optimizer", cfg["optimizer"], model.parameters())
     scheduler = build_component("scheduler", cfg["scheduler"], optimizer)
@@ -262,11 +254,6 @@ def main(argv=None):
         scheduler=scheduler,
         train_cfg=cfg["training"],
         checkpoint_cfg=cfg,
-        model_cfg=cfg["model"],
-        preprocessor_cfg=cfg["preprocessor"],
-        postprocessor_cfg=cfg["postprocessor"],
-        map_preprocessor_cfg=cfg["map_preprocessor"],
-        loss_cfg=cfg["loss"],
         device=torch.device(cfg["training"]["device"]),
     )
 

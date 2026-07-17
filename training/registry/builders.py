@@ -198,6 +198,73 @@ def build_component(component_type, cfg, *args, registry=None, **kwargs):
     return target(*args, **constructor_kwargs)
 
 
+def build_head(head_cfg, input_dim, registry=None):
+    """Build an output-only prediction head for decoder features."""
+    if head_cfg is None:
+        raise ValueError("Model composition requires a prediction head config.")
+    return build_component(
+        "head",
+        head_cfg,
+        registry=registry,
+        input_dim=int(input_dim),
+    )
+
+
+def build_model(cfg, registry=None):
+    """
+    Build a complete model from registry-declared composition metadata.
+
+    A model specification declares constructor slots under
+    ``metadata.composition``. The builder never branches on model or component
+    names; adding a model means adding its class and specification.
+    """
+    registry = registry or _load_registry()
+    model_cfg = cfg["model"]
+    model_spec = fetch_component("model", model_cfg["name"], registry=registry)
+    composition = model_spec.metadata.get("composition")
+    if not isinstance(composition, dict):
+        raise ValueError(
+            f"model/{model_spec.name} does not declare metadata.composition and "
+            "has not yet been migrated to the composed model API."
+        )
+
+    constructor_kwargs = {}
+    head_binding = composition.get("head")
+    if head_binding is not None:
+        input_dim_param = head_binding.get("input_dim_from")
+        constructor_arg = head_binding.get("constructor_arg", "prediction_head")
+        model_params = model_cfg.get("params", {})
+        if not input_dim_param or input_dim_param not in model_params:
+            raise ValueError(
+                f"model/{model_spec.name} head composition references missing "
+                f"model param {input_dim_param!r}."
+            )
+        constructor_kwargs[constructor_arg] = build_head(
+            cfg.get("head"),
+            input_dim=model_params[input_dim_param],
+            registry=registry,
+        )
+
+    component_bindings = composition.get("components", {})
+    if not isinstance(component_bindings, dict):
+        raise ValueError(
+            f"model/{model_spec.name} metadata.composition.components must be a mapping."
+        )
+    for component_type, constructor_arg in component_bindings.items():
+        constructor_kwargs[str(constructor_arg)] = build_component(
+            component_type,
+            cfg.get(component_type),
+            registry=registry,
+        )
+
+    return build_component(
+        "model",
+        model_cfg,
+        registry=registry,
+        **constructor_kwargs,
+    )
+
+
 def _alias_params(spec, requested_name):
     """
     Look up the forced param overrides for a requested alias name.

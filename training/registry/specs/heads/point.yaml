@@ -1,11 +1,11 @@
 component_type: head
 name: point
 aliases: []
-class_path: models.components.heads.autoregressive_head.PointAutoregressiveHead
-description: Autoregressive decoder head that predicts point displacements.
+class_path: models.components.heads.trajectory_head.PointHead
+description: Output projection from decoder features to deterministic 2D points.
 
 params:
   output_dim: {type: int, default: 2}
 
 compatibility:
-  losses: [mse]
+  losses: [mse, multimodal_min_k]

@@ -13,7 +13,13 @@ specs under `training/registry/specs/` and built through this package:
 anything.
 """
 
-from .builders import build_component, component_config, resolve_component_config
+from .builders import (
+    build_component,
+    build_head,
+    build_model,
+    component_config,
+    resolve_component_config,
+)
 from .spec import ComponentSpec, ParamSpec
 from .fetch import fetch_component, list_component_names, list_component_specs, list_component_types
 from .validate import (
@@ -28,6 +34,8 @@ __all__ = [
     "ComponentSpec",
     "ParamSpec",
     "build_component",
+    "build_head",
+    "build_model",
     "component_config",
     "fetch_component",
     "is_none_name",
