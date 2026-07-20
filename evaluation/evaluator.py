@@ -10,7 +10,7 @@ from evaluation.metrics import (
     TrajectoryMetricsAccumulator,
     UncertaintyMetricsAccumulator,
 )
-from training.registry import build_component, component_config
+from training.registry import build_component, component_config, fetch_component
 
 try:
     from tqdm.auto import tqdm
@@ -73,7 +73,8 @@ def _resolve_protocol(
 
 
 def _build_evaluation_dataset(
-    dataset_name,
+    training_dataset_config,
+    requested_dataset_name,
     data_path,
     split,
     obs_len,
@@ -81,26 +82,51 @@ def _build_evaluation_dataset(
     protocol,
     load_map,
 ):
-    dataset = build_component("dataset", component_config(
+    if not isinstance(training_dataset_config, dict):
+        raise ValueError("Checkpoint config does not contain a resolved training dataset.")
+
+    checkpoint_dataset_name = training_dataset_config.get("name")
+    if not checkpoint_dataset_name:
+        raise ValueError("Checkpoint training dataset config does not contain a name.")
+
+    if requested_dataset_name is not None:
+        requested_name = fetch_component("dataset", requested_dataset_name).name
+        if requested_name != checkpoint_dataset_name:
+            raise ValueError(
+                f"Checkpoint was trained with dataset {checkpoint_dataset_name!r}, but "
+                f"evaluation requested {requested_dataset_name!r}."
+            )
+
+    params = dict(training_dataset_config.get("params", {}))
+    params.update({
+        "split": split,
+        "obs_len": obs_len,
+        "pred_len": pred_len,
+        "sample_obs_len": protocol["sample_obs_len"],
+        "allow_partial_future": protocol["allow_partial_future"],
+        "min_future_len": protocol["min_future_len"],
+        "sliding_window": protocol["sliding_window"],
+    })
+    if data_path is not None:
+        params["root"] = data_path
+    if "load_map" in params:
+        params["load_map"] = load_map
+    if "sample_fraction" in params:
+        params["sample_fraction"] = 1.0
+    params.pop("scenario_ids", None)
+    params.pop("max_scenarios", None)
+
+    dataset_config = component_config(
         "dataset",
-        dataset_name,
-        {
-            "root": data_path,
-            "split": split,
-            "obs_len": obs_len,
-            "pred_len": pred_len,
-            "sample_obs_len": protocol["sample_obs_len"],
-            "allow_partial_future": protocol["allow_partial_future"],
-            "min_future_len": protocol["min_future_len"],
-            "sliding_window": protocol["sliding_window"],
-            "load_map": load_map,
-        },
-    ))
+        checkpoint_dataset_name,
+        params,
+    )
+    dataset = build_component("dataset", dataset_config)
     if getattr(dataset, "has_future", True) is False:
         raise ValueError(
-            f"The {dataset_name} split {split!r} does not contain future ground truth."
+            f"The {checkpoint_dataset_name} split {split!r} does not contain future ground truth."
         )
-    return dataset
+    return dataset, dataset_config
 
 
 def _build_evaluation_loader(config, dataset, batch_size, num_workers):
@@ -182,8 +208,9 @@ def evaluate_metrics(
         min_future_len=min_future_len,
         sliding_window=sliding_window,
     )
-    dataset = _build_evaluation_dataset(
-        dataset_name=dataset_name,
+    dataset, dataset_config = _build_evaluation_dataset(
+        training_dataset_config=config.get("datasets", {}).get("train"),
+        requested_dataset_name=dataset_name,
         data_path=data_path,
         split=split,
         obs_len=obs_len,
@@ -255,13 +282,15 @@ def evaluate_metrics(
 
     if num_batches == 0 or skipped_batches == num_batches:
         raise ValueError(
-            f"No valid future ground truth was found for {dataset_name} split {split!r}."
+            f"No valid future ground truth was found for {dataset_config['name']} "
+            f"split {split!r}."
         )
 
     results = {
         "mode": "metrics",
         "checkpoint": predictor.checkpoint_path,
-        "dataset": dataset_name,
+        "dataset": dataset_config["name"],
+        "dataset_params": dataset_config["params"],
         "data_path": str(data_path),
         "split": split,
         "obs_len": obs_len,

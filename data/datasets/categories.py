@@ -30,9 +30,17 @@ VEHICLE = "vehicle"
 PEDESTRIAN = "pedestrian"
 CYCLIST = "cyclist"
 MOTORCYCLIST = "motorcyclist"
+OTHER_VRU = "other_vru"
 UNKNOWN = "unknown"
 
-CANONICAL_CLASSES = (VEHICLE, PEDESTRIAN, CYCLIST, MOTORCYCLIST, UNKNOWN)
+CANONICAL_CLASSES = (
+    VEHICLE,
+    PEDESTRIAN,
+    CYCLIST,
+    MOTORCYCLIST,
+    OTHER_VRU,
+    UNKNOWN,
+)
 
 
 # ---------------------------------------------------------------------------- #
@@ -60,6 +68,25 @@ ARGOVERSE2_RAW_TO_CANONICAL = {
     "background": UNKNOWN,
     "construction": UNKNOWN,
     "unknown": UNKNOWN,
+}
+
+# ETH/UCY contains only pedestrian tracks, but it still goes through the shared
+# mapping path so every native reader has the same category-normalization
+# contract.
+ETH_UCY_RAW_TO_CANONICAL = {
+    "pedestrian": PEDESTRIAN,
+}
+
+# Stanford Drone Dataset labels. "Biker" means bicyclist and "Cart" means a
+# motorized golf cart in the source taxonomy. Skateboarders remain known VRUs
+# without being conflated with pedestrians or cyclists.
+SDD_RAW_TO_CANONICAL = {
+    "Pedestrian": PEDESTRIAN,
+    "Biker": CYCLIST,
+    "Skater": OTHER_VRU,
+    "Cart": VEHICLE,
+    "Car": VEHICLE,
+    "Bus": VEHICLE,
 }
 
 # nuScenes category names are dotted and fine-grained. We map by prefix (see
@@ -99,6 +126,9 @@ TRAJZOO_SYNONYMS = {
     # motorcyclist
     "motorcyclist": MOTORCYCLIST, "motorcycle": MOTORCYCLIST,
     "motorbike": MOTORCYCLIST, "moto": MOTORCYCLIST,
+    # other vulnerable road users
+    "other_vru": OTHER_VRU, "skater": OTHER_VRU, "skateboarder": OTHER_VRU,
+    "kick_scooter": OTHER_VRU,
     # explicit unknown
     "unknown": UNKNOWN,
 }
@@ -109,6 +139,8 @@ TRAJZOO_SYNONYMS = {
 DATASET_MAPS = {
     "argoverse1": ARGOVERSE1_RAW_TO_CANONICAL,
     "argoverse2": ARGOVERSE2_RAW_TO_CANONICAL,
+    "eth_ucy": ETH_UCY_RAW_TO_CANONICAL,
+    "sdd": SDD_RAW_TO_CANONICAL,
     "waymo": WAYMO_RAW_TO_CANONICAL,
 }
 
@@ -119,8 +151,8 @@ def to_canonical(raw_class, dataset):
 
     Args:
         raw_class (str or None): The dataset-native class label.
-        dataset (str): The dataset key ("argoverse1", "argoverse2", "nuscenes",
-            "waymo").
+        dataset (str): The dataset key ("argoverse1", "argoverse2", "eth_ucy",
+            "nuscenes", "sdd", "trajzoo", or "waymo").
 
     Returns:
         str: One of CANONICAL_CLASSES. Unrecognized labels resolve to "unknown".

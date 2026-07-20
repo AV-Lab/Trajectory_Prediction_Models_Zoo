@@ -19,6 +19,7 @@ from .vispy_support import (
     MAP_LAYER_STYLES,
     MAP_Z,
     PAST_Z,
+    PLANAR_TRAJECTORY_Z,
     PRED_Z,
     _box_edge_segments,
     _dashed_segments,
@@ -133,7 +134,10 @@ class FrameDataBuilder:
                     box_parts.append(box_pts)
                     box_color_parts.append(self._colors_like(box_pts, box_color))
 
-            past = self._local_polyline(item.get("past"))
+            past = self._append_current(
+                self._local_polyline(item.get("past")),
+                current,
+            )
             gt = self._with_current(current, self._local_polyline(item.get("ground_truth")))
             pred = self._with_current(current, self._local_polyline(item.get("prediction")))
             seg = _dashed_segments(past, past_z)
@@ -307,19 +311,32 @@ class FrameDataBuilder:
         return LIDAR_MAP_Z if self._is_lidar_mode() else MAP_Z
 
     def _past_z(self):
+        if self._is_planar_trajectory_mode():
+            return PLANAR_TRAJECTORY_Z
         return LIDAR_PAST_Z if self._is_lidar_mode() else PAST_Z
 
     def _gt_z(self):
+        if self._is_planar_trajectory_mode():
+            return PLANAR_TRAJECTORY_Z
         return LIDAR_GT_Z if self._is_lidar_mode() else GT_Z
 
     def _pred_z(self):
+        if self._is_planar_trajectory_mode():
+            return PLANAR_TRAJECTORY_Z
         return LIDAR_PRED_Z if self._is_lidar_mode() else PRED_Z
 
     def _cov_z(self):
+        if self._is_planar_trajectory_mode():
+            return PLANAR_TRAJECTORY_Z
         return LIDAR_COV_Z if self._is_lidar_mode() else COV_Z
 
     def _marker_z(self):
+        if self._is_planar_trajectory_mode():
+            return PLANAR_TRAJECTORY_Z
         return LIDAR_MARKER_Z if self._is_lidar_mode() else CURRENT_Z
+
+    def _is_planar_trajectory_mode(self):
+        return self.mode == "trajectory"
 
     def _ego_z(self):
         return LIDAR_EGO_Z if self._is_lidar_mode() else EGO_Z
@@ -513,6 +530,17 @@ class FrameDataBuilder:
         if np.linalg.norm(points[0] - current_xy) < 1e-6:
             return points
         return np.vstack([current_xy.reshape(1, 2), points])
+
+    def _append_current(self, points, current):
+        points = np.asarray(points, dtype=float)
+        if current is None:
+            return points
+        current_xy = np.asarray(current[:2], dtype=float)
+        if points.ndim != 2 or points.shape[0] == 0:
+            return current_xy.reshape(1, 2)
+        if np.linalg.norm(points[-1] - current_xy) < 1e-6:
+            return points
+        return np.vstack([points, current_xy.reshape(1, 2)])
 
     def _covariance_segments(self, pred, covariances):
         pred = np.asarray(pred, dtype=float)

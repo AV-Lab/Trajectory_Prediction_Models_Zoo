@@ -1,0 +1,28 @@
+component_type: dataset
+name: sdd
+aliases: [ssd, stanford_drone]
+class_path: data.datasets.sdd_dataset.SDDDataset
+description: Native pixel-space reader for the Stanford Drone Dataset.
+
+params:
+  root: {type: str, required: true}
+  fold: {type: str, required: true, choices: [bookstore, coupa, deathCircle, gates, hyang, little, nexus, quad]}
+  split: {type: str, required: true, choices: [train, val, test]}
+  obs_len: {type: int, default: 8}
+  pred_len: {type: int, default: 12}
+  frame_step: {type: int, default: 12}
+  sample_obs_len: {type: any, default: null}
+  allow_partial_future: {type: bool, default: false}
+  min_future_len: {type: int, default: 1}
+  sliding_window: {type: int, default: 1}
+  sample_fraction: {type: float, default: 1.0}
+  sample_seed: {type: int, default: 42}
+  scenario_ids: {type: list, default: null}
+  max_scenarios: {type: any, default: null}
+  load_map: {type: bool, default: false}
+
+metadata:
+  allow_extra_params: false
+  storage: native
+  coordinate_unit: pixels
+  protocol: trajzoo_scene_held_out

@@ -36,6 +36,7 @@ DEFAULT_CAMERA_ELEVATION = 62.0
 TRACK_WIDTH = 2.4
 MARKER_SIZE = 10.0
 
+PLANAR_TRAJECTORY_Z = 0.0
 MAP_Z = -0.08
 PAST_Z = 0.03
 GT_Z = 0.06
@@ -153,7 +154,17 @@ def agent_class_color(agent_class, alpha=None):
     name = str(agent_class or "").lower()
     if any(token in name for token in ("motorcycle", "motorcycl", "motorbike", "moped", "scooter")):
         color = TWO_WHEELER_COLOR
-    elif any(token in name for token in ("pedestrian", "human", "person", "bicycle", "cyclist")):
+    elif any(
+        token in name
+        for token in (
+            "pedestrian",
+            "human",
+            "person",
+            "bicycle",
+            "cyclist",
+            "other_vru",
+        )
+    ):
         color = VRU_COLOR
     else:
         color = BOX_COLOR

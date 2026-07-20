@@ -11,7 +11,12 @@ from predictor import Predictor
 
 def add_common_inference_args(parser):
     parser.add_argument("--checkpoint", type=str, required=True)
-    parser.add_argument("--dataset", type=str, default="trajzoo_dataset")
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        default=None,
+        help="Optional dataset-name check. The dataset is restored from the checkpoint.",
+    )
     parser.add_argument("--data_path", type=str, required=True)
     parser.add_argument("--split", type=str, default="test")
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")

@@ -22,6 +22,14 @@ from .vispy_support import (
 
 
 class SceneVisualLayer:
+    AGENT_LAYER_ORDER = {
+        "past": 20,
+        "ground_truth": 30,
+        "prediction": 40,
+        "covariance": 50,
+        "current": 60,
+    }
+
     def __init__(self, scene, view, canvas, transform_cls, camera_controller):
         self.scene = scene
         self.view = view
@@ -52,6 +60,28 @@ class SceneVisualLayer:
         self.cov_lines = self.scene.visuals.Line(parent=self.view.scene, method="gl", connect="segments")
         self.box_lines = self.scene.visuals.Line(parent=self.view.scene, method="gl", connect="segments")
         self.ego_box_lines = self.scene.visuals.Line(parent=self.view.scene, method="gl", connect="segments")
+
+        self.past_lines.order = self.AGENT_LAYER_ORDER["past"]
+        self.gt_lines.order = self.AGENT_LAYER_ORDER["ground_truth"]
+        self.pred_lines.order = self.AGENT_LAYER_ORDER["prediction"]
+        self.cov_lines.order = self.AGENT_LAYER_ORDER["covariance"]
+        self.current.order = self.AGENT_LAYER_ORDER["current"]
+        self._planar_agent_state = None
+
+    def _configure_agent_layer_state(self, mode):
+        planar = str(mode or "").lower() == "trajectory"
+        if planar == self._planar_agent_state:
+            return
+
+        for visual in (
+            self.past_lines,
+            self.gt_lines,
+            self.pred_lines,
+            self.cov_lines,
+            self.current,
+        ):
+            visual.set_gl_state("translucent", depth_test=not planar)
+        self._planar_agent_state = planar
 
     def clear(self, clear_overlay=True, clear_static_map=True):
         empty = np.empty((0, 3), dtype=np.float32)
@@ -99,6 +129,8 @@ class SceneVisualLayer:
                 lidar_visible=bool(getattr(self.lidar, "visible", True)),
             )
             return
+
+        self._configure_agent_layer_state(arrays.get("mode"))
 
         self.current.set_data(
             arrays["current_pts"],
@@ -174,6 +206,7 @@ class SceneVisualLayer:
         yield
 
     def iter_apply_draw_data(self, arrays, reset_camera=False, lidar_visible=True):
+        self._configure_agent_layer_state(arrays.get("mode"))
         self.world_origin = arrays["world_origin"]
 
         image_info = arrays.get("image_info")

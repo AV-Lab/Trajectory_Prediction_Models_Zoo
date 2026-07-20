@@ -46,7 +46,7 @@ class VispyInspectionWindow:
     HOVER_UPDATE_MIN_PIXELS = 4.0
     CATEGORY_FILTERS = (
         ("vehicle", "vehicle", ("vehicle",)),
-        ("vru", "VRU", ("pedestrian", "cyclist")),
+        ("vru", "VRU", ("pedestrian", "cyclist", "other_vru")),
         ("motorcyclist", "motorcyclist", ("motorcyclist",)),
     )
     TRAJECTORY_FILTERS = (

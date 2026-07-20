@@ -10,6 +10,33 @@ from .validate import validate_viz_mode_data
 from .scene_provider import SceneProvider
 
 
+def _build_dataset_params(
+    data_path,
+    split,
+    obs_len,
+    pred_len,
+    sliding_window,
+    max_scenarios,
+    scenario_ids,
+    load_map,
+    dataset_params,
+):
+    params = dict(dataset_params or {})
+    params.update({
+        "root": data_path,
+        "split": split,
+        "obs_len": obs_len,
+        "pred_len": pred_len,
+        "sliding_window": sliding_window,
+        "load_map": load_map,
+    })
+    if max_scenarios is not None:
+        params["max_scenarios"] = max_scenarios
+    if scenario_ids is not None:
+        params["scenario_ids"] = scenario_ids
+    return params
+
+
 class DatasetExplorer(SceneProvider):
     """
     Dataset-only provider for the shared TrajZoo GUI.
@@ -32,19 +59,21 @@ class DatasetExplorer(SceneProvider):
         no_lidar=False,
         max_objects=None,
         viz_mode="trajectory",
+        dataset_params=None,
     ):
         super().__init__(no_lidar=no_lidar, max_objects=max_objects, viz_mode=viz_mode)
 
-        dataset_params = {
-            "root": data_path,
-            "split": split,
-            "obs_len": obs_len,
-            "pred_len": pred_len,
-            "sliding_window": sliding_window,
-            "max_scenarios": max_scenarios,
-            "scenario_ids": scenario_ids,
-            "load_map": load_map,
-        }
+        dataset_params = _build_dataset_params(
+            data_path=data_path,
+            split=split,
+            obs_len=obs_len,
+            pred_len=pred_len,
+            sliding_window=sliding_window,
+            max_scenarios=max_scenarios,
+            scenario_ids=scenario_ids,
+            load_map=load_map,
+            dataset_params=dataset_params,
+        )
 
         self.dataset = build_component("dataset", component_config(
             "dataset",
@@ -140,6 +169,7 @@ class AsyncDatasetExplorer(DatasetExplorer):
         no_lidar=False,
         max_objects=None,
         viz_mode="trajectory",
+        dataset_params=None,
     ):
         SceneProvider.__init__(self, no_lidar=no_lidar, max_objects=max_objects, viz_mode=viz_mode)
         self.dataset_name = dataset_name
@@ -151,6 +181,7 @@ class AsyncDatasetExplorer(DatasetExplorer):
         self.max_scenarios = max_scenarios
         self.scenario_ids = scenario_ids
         self.load_map = load_map
+        self.dataset_params = dict(dataset_params or {})
 
         self.is_loading = True
         self.loading_error = None
@@ -169,16 +200,17 @@ class AsyncDatasetExplorer(DatasetExplorer):
 
     def _load_dataset_worker(self):
         try:
-            dataset_params = {
-                "root": self.data_path,
-                "split": self.split,
-                "obs_len": self.obs_len,
-                "pred_len": self.pred_len,
-                "sliding_window": self.sliding_window,
-                "max_scenarios": self.max_scenarios,
-                "scenario_ids": self.scenario_ids,
-                "load_map": self.load_map,
-            }
+            dataset_params = _build_dataset_params(
+                data_path=self.data_path,
+                split=self.split,
+                obs_len=self.obs_len,
+                pred_len=self.pred_len,
+                sliding_window=self.sliding_window,
+                max_scenarios=self.max_scenarios,
+                scenario_ids=self.scenario_ids,
+                load_map=self.load_map,
+                dataset_params=self.dataset_params,
+            )
 
             dataset = build_component("dataset", component_config(
                 "dataset",
