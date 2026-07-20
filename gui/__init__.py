@@ -9,19 +9,19 @@ def run_inspection_gui(*args, **kwargs):
 
 
 def __getattr__(name):
-    if name == "ScenarioInspector":
-        from .prediction_inspector import ScenarioInspector
+    if name == "PredictionExplorer":
+        from .prediction import PredictionExplorer
 
-        return ScenarioInspector
+        return PredictionExplorer
     if name == "DatasetExplorer":
-        from .dataset_explorer import DatasetExplorer
+        from .explorer import DatasetExplorer
 
         return DatasetExplorer
-    if name == "LazyDatasetExplorer":
-        from .dataset_explorer import LazyDatasetExplorer
+    if name == "AsyncDatasetExplorer":
+        from .explorer import AsyncDatasetExplorer
 
-        return LazyDatasetExplorer
+        return AsyncDatasetExplorer
     raise AttributeError(f"module 'gui' has no attribute {name!r}")
 
 
-__all__ = ["ScenarioInspector", "DatasetExplorer", "LazyDatasetExplorer", "run_inspection_gui"]
+__all__ = ["PredictionExplorer", "DatasetExplorer", "AsyncDatasetExplorer", "run_inspection_gui"]

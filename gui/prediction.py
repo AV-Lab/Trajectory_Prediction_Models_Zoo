@@ -9,7 +9,7 @@ from training.registry import build_component, component_config
 from .scene_provider import SceneProvider
 
 
-class ScenarioInspector(SceneProvider):
+class PredictionExplorer(SceneProvider):
     def __init__(
         self,
         checkpoint_path,

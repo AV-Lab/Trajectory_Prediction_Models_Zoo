@@ -1,0 +1,20 @@
+component_type: map_preprocessor
+name: single_lane
+aliases: []
+class_path: modules.preprocessors.map.single_lane.SingleLanePreprocessor
+description: Builds one nearest target-local lane per agent with per-point direction (tangent) and the agent's lateral offset and heading alignment relative to the lane.
+
+params:
+  num_points: {type: int, default: 20}
+  front_radius_m: {type: float, default: 100.0}
+  side_back_radius_m: {type: float, default: 30.0}
+
+contracts:
+  input: "process_sample(sample): reads sample['map_data'] (unified lanes/polygons/polylines) and objects' current state (query position + heading)"
+  output: "lane_points [N,M,4] (x,y,dx,dy target-local), lane_offset [N,2] (lateral_offset, heading_alignment), lane_mask [N], track_ids"
+
+compatibility:
+  requires_map_features: true
+
+metadata:
+  allow_extra_params: false

@@ -69,8 +69,8 @@ contracts:
 #   heads: [point, gaussian, bivariate_gaussian]
 #   losses: [mse, nll, bivariate_nll, multimodal_min_k]
 #   map:
-#     preprocessors: [simple_lane, multi_lane, vectornet_style]
-#     encoders: [simple_lane, multi_lane, vectornet_style]
+#     preprocessors: [single_lane, multi_lane, vectornet_style]
+#     encoders: [single_lane, multi_lane, vectornet_style]
 #   interaction:
 #     preprocessors: [occupancy_grid, directional_grid, pairwise_neighbors, hidden_state_grid]
 #     encoders: [occupancy_grid, directional_grid, nearest_neighbor, social_grid]

@@ -14,7 +14,7 @@ class DatasetExplorer(SceneProvider):
     """
     Dataset-only provider for the shared TrajZoo GUI.
 
-    It returns the same render payload shape as the prediction inspector, but
+    It returns the same render payload shape as the prediction explorer, but
     without model outputs. This keeps exploration separate from evaluation.
     """
 
@@ -118,7 +118,7 @@ class DatasetExplorer(SceneProvider):
         return points[:, :2].tolist()
 
 
-class LazyDatasetExplorer(DatasetExplorer):
+class AsyncDatasetExplorer(DatasetExplorer):
     """
     Async-loading variant for exploration GUI startup.
 

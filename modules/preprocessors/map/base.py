@@ -21,20 +21,6 @@ MAP_LAYER_KEYS = (
     "stop_signs",
 )
 
-POLYGON_TYPE_TO_LAYER = {
-    "crosswalk": "crosswalks",
-    "drivable_area": "driveable_areas",
-    "driveable_area": "driveable_areas",
-    "intersection": "driveable_areas",
-}
-
-POLYLINE_TYPE_TO_LAYER = {
-    "road_edge": "road_edges",
-    "road_line": "road_lines",
-    "lane_divider": "road_lines",
-    "road_divider": "road_lines",
-}
-
 
 @dataclass(frozen=True)
 class MapCropConfig:
@@ -79,24 +65,51 @@ def item_geometry(item):
 
 
 def map_layers_from_data(map_data):
+    """
+    Group the unified map contract into geometry layers keyed by layer name.
+
+    Reads the top-level unified map schema (lanes / polygons / polylines); the
+    legacy nested "vector" schema is no longer used. Lanes contribute their
+    centerline to the "lanes" layer. Typed polygons and polylines are routed to
+    the matching layer by their "type" field.
+
+    Args:
+        map_data (dict or None): Unified map_data with top-level "lanes",
+            "polygons", and "polylines".
+
+    Returns:
+        dict[str, list[np.ndarray]]: Layer name -> list of [P, 2] point arrays.
+    """
     map_data = map_data or {}
     layers = {key: [] for key in MAP_LAYER_KEYS}
 
+    # Lanes: use each lane's centerline.
     for lane in map_data.get("lanes") or []:
         _append_geometry(layers["lanes"], lane)
-        if isinstance(lane, dict):
-            _append_geometry(layers["lane_boundaries"], lane.get("left_boundary"))
-            _append_geometry(layers["lane_boundaries"], lane.get("right_boundary"))
 
-    for item in map_data.get("polygons") or []:
-        layer_key = _polygon_layer_key(item)
-        if layer_key is not None:
-            _append_geometry(layers[layer_key], item)
+    # Typed closed areas.
+    polygon_layer_by_type = {
+        "crosswalk": "crosswalks",
+        "drivable_area": "driveable_areas",
+        "intersection": "driveable_areas",
+    }
+    for polygon in map_data.get("polygons") or []:
+        if not isinstance(polygon, dict):
+            continue
+        layer_name = polygon_layer_by_type.get(polygon.get("type"))
+        if layer_name is not None:
+            _append_geometry(layers[layer_name], polygon)
 
-    for item in map_data.get("polylines") or []:
-        layer_key = _polyline_layer_key(item)
-        if layer_key is not None:
-            _append_geometry(layers[layer_key], item)
+    # Typed open lines that are not lanes.
+    polyline_layer_by_type = {
+        "road_edge": "road_edges",
+        "road_line": "road_lines",
+    }
+    for polyline in map_data.get("polylines") or []:
+        if not isinstance(polyline, dict):
+            continue
+        layer_name = polyline_layer_by_type.get(polyline.get("type"), "road_lines")
+        _append_geometry(layers[layer_name], polyline)
 
     return layers
 
@@ -107,29 +120,20 @@ def _append_geometry(polylines, item):
         polylines.append(points)
 
 
-def _polygon_layer_key(item):
-    feature_type = _feature_type(item)
-    if not feature_type:
-        return None
-    return POLYGON_TYPE_TO_LAYER.get(feature_type)
+def _append_stop_sign(polylines, item):
+    if isinstance(item, dict):
+        point = item.get("position") or item.get("point") or item.get("center")
+    else:
+        point = item
 
+    point = np.asarray(point, dtype=np.float32).reshape(-1) if point is not None else None
+    if point is None or point.shape[0] < 2 or not np.isfinite(point[:2]).all():
+        return
 
-def _polyline_layer_key(item):
-    feature_type = _feature_type(item)
-    if not feature_type:
-        return None
-    return POLYLINE_TYPE_TO_LAYER.get(feature_type)
-
-
-def _feature_type(item):
-    if not isinstance(item, dict):
-        return None
-    value = item.get("type")
-    if value is None:
-        value = item.get("map_feature_type")
-    if value is None:
-        return None
-    return str(value).strip().lower()
+    x, y = point[:2]
+    radius = 1.2
+    polylines.append(np.asarray([[x - radius, y], [x + radius, y]], dtype=np.float32))
+    polylines.append(np.asarray([[x, y - radius], [x, y + radius]], dtype=np.float32))
 
 
 class BaseMapFeaturePreprocessor(ABC):
@@ -287,6 +291,73 @@ class BaseMapFeaturePreprocessor(ABC):
             & (local_points[:, 0] <= self.crop.front_radius_m)
             & (np.abs(local_points[:, 1]) <= self.crop.side_back_radius_m)
         )
+
+    @staticmethod
+    def polyline_directions(points):
+        """
+        Compute a unit tangent (direction of travel) at each polyline point.
+
+        The tangent at each point uses the forward difference to the next point;
+        the last point reuses the previous tangent. Zero-length segments yield a
+        zero vector.
+
+        Args:
+            points (np.ndarray): Polyline points [M, 2].
+
+        Returns:
+            np.ndarray: Unit tangents [M, 2].
+        """
+        points = np.asarray(points, dtype=np.float32)
+        directions = np.zeros_like(points)
+        if points.shape[0] < 2:
+            return directions
+
+        deltas = points[1:] - points[:-1]
+        norms = np.linalg.norm(deltas, axis=-1, keepdims=True)
+        norms = np.where(norms < 1.0e-6, 1.0, norms)
+        unit = deltas / norms
+        directions[:-1] = unit
+        directions[-1] = unit[-1]
+        return directions.astype(np.float32)
+
+    @staticmethod
+    def lane_offset_alignment(local_points):
+        """
+        Compute the query's situatedness relative to a target-local lane.
+
+        Both quantities are measured at the query (origin of the local frame,
+        which is the agent's current position facing +x):
+            - lateral offset: signed cross-track distance to the nearest point of
+              the lane (positive = lane is to the query's left).
+            - heading alignment: cosine of the angle between the query's forward
+              axis (+x) and the lane's tangent at that nearest point (1 = aligned,
+              0 = perpendicular, -1 = opposing).
+
+        Args:
+            local_points (np.ndarray): Lane points in the query's local frame
+                [M, 2].
+
+        Returns:
+            np.ndarray: [lateral_offset, heading_alignment], shape [2].
+        """
+        local_points = np.asarray(local_points, dtype=np.float32)
+        if local_points.shape[0] < 1:
+            return np.zeros(2, dtype=np.float32)
+
+        distances = np.linalg.norm(local_points, axis=-1)
+        nearest = int(np.argmin(distances))
+
+        # Lateral offset: the local-y of the nearest lane point (query is at
+        # origin), so a positive value means the lane sits to the query's left.
+        lateral_offset = float(local_points[nearest, 1])
+
+        # Heading alignment: cosine between +x and the lane tangent at nearest.
+        directions = BaseMapFeaturePreprocessor.polyline_directions(local_points)
+        tangent = directions[nearest]
+        norm = float(np.linalg.norm(tangent))
+        heading_alignment = float(tangent[0] / norm) if norm > 1.0e-6 else 0.0
+
+        return np.asarray([lateral_offset, heading_alignment], dtype=np.float32)
 
     def _sample_polyline(self, points):
         points = as_xy_array(points)

@@ -18,4 +18,4 @@ contracts:
 compatibility:
   preprocessors: [displacement]
   map:
-    preprocessors: [simple_lane, multi_lane, vectornet_style]
+    preprocessors: [single_lane, multi_lane, vectornet_style]

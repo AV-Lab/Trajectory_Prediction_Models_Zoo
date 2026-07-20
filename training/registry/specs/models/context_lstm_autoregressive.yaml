@@ -1,0 +1,43 @@
+component_type: model
+name: context_lstm_autoregressive
+aliases: []
+class_path: models.neural.lstm.context_lstm.AutoregressiveContextLSTM
+description: Scene-centered autoregressive LSTM with static single-lane map context.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  input_dim: {type: int, default: 2}
+  embedding_dim: {type: int, default: 128}
+  hidden_dim: {type: int, default: 256}
+  num_layers: {type: int, default: 2}
+  dropout: {type: float, default: 0.0}
+
+contracts:
+  training_input: "scene-layout loader batch with single-lane map data"
+  inference_input: "one raw scene sample containing objects and map_data"
+  output: "head-defined trajectory representation [B,N,pred_len,C]"
+
+compatibility:
+  dataloaders: [scene]
+  preprocessors: [displacement]
+  heads: [point, gaussian, bivariate_gaussian]
+  losses: [mse, nll, bivariate_nll]
+  map:
+    preprocessors: [single_lane]
+    encoders: [single_lane]
+  interaction:
+    preprocessors: []
+    encoders: []
+
+metadata:
+  allow_extra_params: false
+  composition:
+    head:
+      constructor_arg: prediction_head
+      input_dim_from: hidden_dim
+    components:
+      preprocessor: preprocessor
+      postprocessor: postprocessor
+      map_preprocessor: map_preprocessor
+      map_encoder: map_encoder

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-from .prediction_inspector import ScenarioInspector
+from .prediction import PredictionExplorer
 from .runner import run_gui
 from .validate import ensure_scenarios_available
 
@@ -18,7 +18,7 @@ def run_inspection_gui(
     max_objects=None,
     viz_mode="trajectory",
 ):
-    inspector = ScenarioInspector(
+    inspector = PredictionExplorer(
         checkpoint_path=checkpoint_path,
         dataset_name=dataset_name,
         data_path=data_path,

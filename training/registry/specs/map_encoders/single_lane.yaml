@@ -1,0 +1,19 @@
+component_type: map_encoder
+name: single_lane
+aliases: []
+class_path: models.components.map.single_lane_encoder.SingleLaneEncoder
+description: Encodes one nearest target-local lane and its offset/alignment features per agent.
+
+params:
+  embedding_dim: {type: int, default: 32}
+  hidden_dim: {type: any, default: null}
+  num_layers: {type: int, default: 2}
+  dropout: {type: float, default: 0.0}
+  pooling: {type: str, default: mean, choices: [mean, max]}
+
+compatibility:
+  map:
+    preprocessors: [single_lane]
+
+metadata:
+  allow_extra_params: false

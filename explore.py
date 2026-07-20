@@ -3,7 +3,7 @@
 
 import argparse
 
-from gui.dataset_explorer import LazyDatasetExplorer
+from gui.explorer import AsyncDatasetExplorer
 from gui.runner import run_gui
 from visualization.adapters import SUPPORTED_VIZ_MODES
 
@@ -46,7 +46,7 @@ def run_exploration_gui(
     scenario_ids=None,
     viz_mode="trajectory",
 ):
-    explorer = LazyDatasetExplorer(
+    explorer = AsyncDatasetExplorer(
         dataset_name=dataset_name,
         data_path=data_path,
         split=split,

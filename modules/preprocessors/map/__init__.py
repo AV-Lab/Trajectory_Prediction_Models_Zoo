@@ -3,13 +3,13 @@
 
 from .base import BaseMapFeaturePreprocessor, MapCropConfig
 from .multi_lane import MultiLanePreprocessor
-from .simple_lane import SimpleLanePreprocessor
+from .single_lane import SingleLanePreprocessor
 from .vectornet_style import VectorNetPreprocessor
 
 __all__ = [
     "BaseMapFeaturePreprocessor",
     "MapCropConfig",
     "MultiLanePreprocessor",
-    "SimpleLanePreprocessor",
+    "SingleLanePreprocessor",
     "VectorNetPreprocessor",
 ]
