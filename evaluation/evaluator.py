@@ -18,18 +18,6 @@ except ImportError:
     tqdm = None
 
 
-def _move_to_device(value, device):
-    if isinstance(value, torch.Tensor):
-        return value.to(device)
-    if isinstance(value, dict):
-        return {key: _move_to_device(item, device) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_move_to_device(item, device) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_move_to_device(item, device) for item in value)
-    return value
-
-
 def _resolve_protocol(
     name,
     model_obs_len,
@@ -134,29 +122,131 @@ def _build_evaluation_loader(dataloader_config, dataset, batch_size, num_workers
     )
 
 
-def _flatten_scene_tracks(value, scene_layout):
-    if value is None:
-        return None
-    if isinstance(value, dict):
-        return {
-            key: _flatten_scene_tracks(item, scene_layout)
-            for key, item in value.items()
-        }
-    if not isinstance(value, torch.Tensor) or not scene_layout:
-        return value
-    return value.reshape(value.size(0) * value.size(1), *value.shape[2:])
+def _object_observation(obj):
+    past = torch.as_tensor(obj.get("past_traj", []), dtype=torch.float32)
+    if past.numel() == 0:
+        past = torch.empty(0, 2, dtype=torch.float32)
+    current_state = obj.get("current_state")
+    if current_state is not None:
+        current = torch.as_tensor(current_state["center"], dtype=torch.float32)
+        past = torch.cat([past, current.unsqueeze(0)], dim=0)
+    if past.dim() != 2 or past.size(-1) != 2:
+        raise ValueError("Observed trajectory must have shape [T, 2].")
+    return past
 
 
-def _select_tracks(value, track_mask):
-    if value is None or track_mask is None:
-        return value
-    if isinstance(value, dict):
-        return {key: _select_tracks(item, track_mask) for key, item in value.items()}
-    if not isinstance(value, torch.Tensor):
-        return value
-    if value.dim() == 0 or value.size(0) != track_mask.numel():
-        return value
-    return value[track_mask]
+def _object_target(obj, pred_len):
+    future = torch.as_tensor(obj.get("future_traj", []), dtype=torch.float32)
+    if future.numel() == 0:
+        future = torch.empty(0, 2, dtype=torch.float32)
+    if future.dim() != 2 or future.size(-1) != 2:
+        raise ValueError("Future trajectory must have shape [T, 2].")
+
+    future = future[:pred_len]
+    target = torch.zeros(pred_len, 2, dtype=torch.float32)
+    mask = torch.zeros(pred_len, dtype=torch.bool)
+    if future.size(0):
+        target[:future.size(0)] = future
+        mask[:future.size(0)] = True
+    return target, mask
+
+
+def _select_prediction_tracks(prediction, track_mask, scene_prediction=False):
+    selected = {}
+    for key, value in prediction.items():
+        if value is None:
+            selected[key] = None
+            continue
+        if scene_prediction:
+            if value.size(0) != 1:
+                raise ValueError("Scene predict() must return one scene per call.")
+            value = value.squeeze(0)
+        selected[key] = value[track_mask]
+    return selected
+
+
+def _evaluate_track_batch(
+    predictor,
+    raw_batch,
+    pred_len,
+    minimum_observations,
+    trajectory_metrics,
+    uncertainty_metrics,
+):
+    trajectories = []
+    targets = []
+    masks = []
+    for obj in raw_batch.get("objects", []):
+        if not bool(obj.get("use_as_past", True)):
+            continue
+        if not bool(obj.get("target_agent", True)):
+            continue
+        observation = _object_observation(obj)
+        target, mask = _object_target(obj, pred_len)
+        if observation.size(0) < minimum_observations or not mask.any():
+            continue
+        trajectories.append(observation)
+        targets.append(target)
+        masks.append(mask)
+
+    if not trajectories:
+        return False
+
+    prediction = predictor.predict(trajectories)
+    target = torch.stack(targets)
+    mask = torch.stack(masks)
+    trajectory_metrics.update(prediction, target, mask)
+    uncertainty_metrics.update(prediction, target, mask)
+    return True
+
+
+def _evaluate_scene_batch(
+    predictor,
+    raw_batch,
+    pred_len,
+    minimum_observations,
+    trajectory_metrics,
+    uncertainty_metrics,
+):
+    updated = False
+    for sample in raw_batch.get("samples", []):
+        selected_objects = [
+            obj
+            for obj in sample.get("objects", [])
+            if bool(obj.get("use_as_past", True))
+        ]
+        targets = []
+        masks = []
+        target_tracks = []
+        for obj in selected_objects:
+            observation = _object_observation(obj)
+            target, mask = _object_target(obj, pred_len)
+            targets.append(target)
+            masks.append(mask)
+            target_tracks.append(
+                bool(obj.get("target_agent", True))
+                and observation.size(0) >= minimum_observations
+                and bool(mask.any())
+            )
+
+        if not target_tracks or not any(target_tracks):
+            continue
+
+        prediction = predictor.predict(sample)
+        track_mask = torch.tensor(
+            target_tracks,
+            dtype=torch.bool,
+            device=prediction["trajectories"].device,
+        )
+        prediction = _select_prediction_tracks(
+            prediction, track_mask, scene_prediction=True
+        )
+        target = torch.stack(targets)[target_tracks]
+        mask = torch.stack(masks)[target_tracks]
+        trajectory_metrics.update(prediction, target, mask)
+        uncertainty_metrics.update(prediction, target, mask)
+        updated = True
+    return updated
 
 
 def _progress(loader, split):
@@ -179,7 +269,6 @@ def evaluate_metrics(
 ):
     """Build configured evaluation data, run the model, and save metrics."""
     model = predictor.model
-    device = predictor.device
     model.eval()
 
     obs_len = int(evaluation_config["obs_len"])
@@ -210,61 +299,27 @@ def evaluate_metrics(
     )
 
     trajectory_metrics = TrajectoryMetricsAccumulator()
-    uncertainty_metrics = UncertaintyMetricsAccumulator(
-        evaluation_config["output_representation"]
-    )
+    uncertainty_metrics = UncertaintyMetricsAccumulator()
     num_batches = 0
     skipped_batches = 0
 
     for raw_batch in _progress(loader, split):
         num_batches += 1
-        batch = _move_to_device(model.preprocess(raw_batch), device)
-        model_output = batch["output"]
-        target = model_output["target"]
-        if target.numel() == 0:
-            skipped_batches += 1
-            continue
-
-        raw_prediction = model(batch["input"])
-        prediction = model.postprocess(raw_prediction, batch["input"])
-        scene_layout = target.dim() == 4
-
-        raw_prediction = _flatten_scene_tracks(raw_prediction, scene_layout)
-        prediction = _flatten_scene_tracks(prediction, scene_layout)
-        target = _flatten_scene_tracks(target, scene_layout)
-        future_trajectory = _flatten_scene_tracks(
-            model_output["future_traj"],
-            scene_layout,
+        evaluator = (
+            _evaluate_scene_batch
+            if raw_batch.get("layout") == "scene"
+            else _evaluate_track_batch
         )
-        future_mask = model_output.get("mask", model_output.get("future_mask"))
-        if future_mask is None:
-            future_mask = torch.ones(
-                model_output["target"].shape[:-1],
-                dtype=torch.bool,
-                device=device,
-            )
-        future_mask = _flatten_scene_tracks(future_mask, scene_layout)
-
-        target_tracks = model_output.get("target_agent")
-        target_tracks = _flatten_scene_tracks(target_tracks, scene_layout)
-        if target_tracks is not None:
-            target_tracks = target_tracks.to(device=device, dtype=torch.bool)
-            if target_tracks.numel() != target.size(0):
-                raise ValueError(
-                    "target_agent mask length does not match the processed track count."
-                )
-            if not target_tracks.any():
-                skipped_batches += 1
-                continue
-
-        prediction = _select_tracks(prediction, target_tracks)
-        raw_prediction = _select_tracks(raw_prediction, target_tracks)
-        target = _select_tracks(target, target_tracks)
-        future_trajectory = _select_tracks(future_trajectory, target_tracks)
-        future_mask = _select_tracks(future_mask, target_tracks)
-
-        trajectory_metrics.update(prediction, future_trajectory, future_mask)
-        uncertainty_metrics.update(raw_prediction, target, future_mask)
+        updated = evaluator(
+            predictor=predictor,
+            raw_batch=raw_batch,
+            pred_len=pred_len,
+            minimum_observations=getattr(model, "minimum_observations", 2),
+            trajectory_metrics=trajectory_metrics,
+            uncertainty_metrics=uncertainty_metrics,
+        )
+        if not updated:
+            skipped_batches += 1
 
     if num_batches == 0 or skipped_batches == num_batches:
         raise ValueError(

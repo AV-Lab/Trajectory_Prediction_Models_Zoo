@@ -93,7 +93,7 @@ class BaseModel(nn.Module, ABC):
             samples: Model-specific public inference input.
 
         Returns:
-            tuple: (raw_output, final_output). `raw_output` is the network's raw
-                output; `final_output` is the postprocessed prediction.
+            dict: Canonical public prediction containing ``trajectories``,
+                ``probabilities``, and ``covariances``.
         """
         raise NotImplementedError

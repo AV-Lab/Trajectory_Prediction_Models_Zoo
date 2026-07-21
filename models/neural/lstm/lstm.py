@@ -7,6 +7,7 @@ import torch
 import torch.nn as nn
 
 from models.base_model import BaseModel
+from models.prediction import make_prediction, prediction_from_single_mode_output
 
 
 def _make_mlp(input_dim, output_dim, hidden_dim=None, num_layers=2, dropout=0.0):
@@ -187,7 +188,13 @@ class _BaseTrajectoryLSTM(BaseModel):
         model_input["pred_len"] = self.pred_len
 
         raw_output = self.forward(model_input)
-        return raw_output, self.postprocess(raw_output, model_input)
+        output = self.postprocess(raw_output, model_input)
+        if isinstance(output, dict):
+            return make_prediction(
+                trajectories=output["pred_trajs"],
+                probabilities=output["confidences"],
+            )
+        return prediction_from_single_mode_output(output)
 
     def postprocess(self, raw_output, model_input):
         if self.postprocessor is None:

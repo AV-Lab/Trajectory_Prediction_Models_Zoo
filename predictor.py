@@ -3,6 +3,7 @@
 
 import torch
 
+from models.prediction import validate_prediction
 from training.registry import build_model, fetch_component
 
 
@@ -125,4 +126,4 @@ class Predictor:
     def predict(self, samples):
         """Pass public inference samples directly to the reconstructed model."""
         self.model.eval()
-        return self.model.predict(samples)
+        return validate_prediction(self.model.predict(samples))

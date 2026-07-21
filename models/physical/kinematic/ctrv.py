@@ -4,6 +4,7 @@
 import torch
 
 from models.base_model import BaseModel
+from models.prediction import make_prediction
 
 
 def wrap_to_pi(angle):
@@ -289,7 +290,8 @@ class ConstantTurnRateVelocityModel(BaseModel):
             "pred_len": self.pred_len,
         }
         raw_output = self.forward(inputs)
-        return raw_output, self.postprocess(raw_output, inputs)
+        prediction = self.postprocess(raw_output, inputs)
+        return make_prediction(prediction.unsqueeze(-3))
 
     def _object_observation(self, obj):
         past = torch.as_tensor(obj.get("past_traj", []), dtype=torch.float32)

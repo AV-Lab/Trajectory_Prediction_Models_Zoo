@@ -97,11 +97,9 @@ class TrajectoryMetricsAccumulator:
 
     @staticmethod
     def _prediction_parts(prediction):
-        if isinstance(prediction, dict):
-            trajectories = prediction["pred_trajs"]
-            scores = prediction.get("conf_logits", prediction.get("confidences"))
-            return trajectories, scores, True
-        return prediction.unsqueeze(1), None, False
+        trajectories = prediction["trajectories"]
+        probabilities = prediction["probabilities"]
+        return trajectories, probabilities, trajectories.size(-3) > 1
 
     @staticmethod
     def _selected_modes(scores, valid, num_modes):
