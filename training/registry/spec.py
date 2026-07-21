@@ -135,6 +135,14 @@ class ComponentSpec:
         }
 
         aliases = data.get("aliases") or ()
+        metadata = dict(data.get("metadata") or {})
+        if str(component_type) == "model":
+            requires_checkpoint = metadata.get("requires_checkpoint")
+            if not isinstance(requires_checkpoint, bool):
+                raise ValueError(
+                    "Model specs must declare Boolean "
+                    f"metadata.requires_checkpoint: {spec_path}"
+                )
         return cls(
             component_type=str(component_type),
             name=str(name),
@@ -144,7 +152,7 @@ class ComponentSpec:
             params=params,
             contracts=dict(data.get("contracts") or {}),
             compatibility=dict(data.get("compatibility") or {}),
-            metadata=dict(data.get("metadata") or {}),
+            metadata=metadata,
             spec_path=str(spec_path),
         )
 

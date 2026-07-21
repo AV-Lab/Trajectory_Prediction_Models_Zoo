@@ -1,0 +1,46 @@
+component_type: model
+name: constant_turn_rate_velocity
+aliases: [ctrv, physics_ctrv]
+class_path: models.physical.kinematic.ctrv.ConstantTurnRateVelocityModel
+description: Deterministic 2D constant-turn-rate and constant-speed trajectory baseline.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  input_dim: {type: int, default: 2}
+  speed_estimator:
+    type: str
+    default: last
+    choices: [last, mean]
+    description: Use the final speed or mean valid displacement magnitude.
+  turn_rate_estimator:
+    type: str
+    default: last
+    choices: [last, mean]
+    description: Use the final or mean valid wrapped heading change.
+  turn_rate_epsilon: {type: float, default: 0.0001}
+  speed_epsilon: {type: float, default: 0.000001}
+
+contracts:
+  training_input: "not trainable; preprocess accepts a track-layout loader batch"
+  inference_input: "one observed trajectory [T,2] or a collection [N,T,2]/list[[T_i,2]]"
+  output: "absolute deterministic trajectory [N,pred_len,2]"
+
+compatibility:
+  dataloaders: [track]
+  preprocessors: []
+  heads: [point]
+  losses: []
+  map:
+    preprocessors: []
+    encoders: []
+  interaction:
+    preprocessors: []
+    encoders: []
+
+metadata:
+  allow_extra_params: false
+  requires_checkpoint: false
+  output_representation: point
+  trainable: false
+  composition: {}

@@ -40,6 +40,7 @@ compatibility:
 
 metadata:
   allow_extra_params: false
+  requires_checkpoint: true
   alias_params:
     social_lstm_gaussian:
       output_type: gaussian

@@ -35,6 +35,7 @@ compatibility:
 
 metadata:
   allow_extra_params: false
+  requires_checkpoint: true
   composition:
     head:
       constructor_arg: prediction_head

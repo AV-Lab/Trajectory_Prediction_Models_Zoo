@@ -10,7 +10,7 @@ from evaluation.metrics import (
     TrajectoryMetricsAccumulator,
     UncertaintyMetricsAccumulator,
 )
-from training.registry import build_component, component_config, fetch_component
+from training.registry import build_component, resolve_component_config
 
 try:
     from tqdm.auto import tqdm
@@ -37,6 +37,7 @@ def _resolve_protocol(
     online_obs_len,
     min_future_len,
     sliding_window,
+    minimum_observations=2,
 ):
     name = str(name or "standard").lower()
     if name not in {"standard", "online"}:
@@ -48,8 +49,12 @@ def _resolve_protocol(
 
     if name == "online":
         sample_obs_len = int(online_obs_len)
-        if not 2 <= sample_obs_len <= model_obs_len:
-            raise ValueError("online_obs_len must be between 2 and the model obs_len.")
+        minimum_observations = int(minimum_observations)
+        if not minimum_observations <= sample_obs_len <= model_obs_len:
+            raise ValueError(
+                "online_obs_len must be between the model's minimum observation "
+                f"length ({minimum_observations}) and model obs_len ({model_obs_len})."
+            )
         return {
             "name": name,
             "sample_obs_len": sample_obs_len,
@@ -73,33 +78,17 @@ def _resolve_protocol(
 
 
 def _build_evaluation_dataset(
-    training_dataset_config,
-    requested_dataset_name,
-    data_path,
-    split,
+    base_dataset_config,
     obs_len,
     pred_len,
     protocol,
     load_map,
 ):
-    if not isinstance(training_dataset_config, dict):
-        raise ValueError("Checkpoint config does not contain a resolved training dataset.")
+    if not isinstance(base_dataset_config, dict) or not base_dataset_config.get("name"):
+        raise ValueError("Evaluation config does not contain a resolved dataset.")
 
-    checkpoint_dataset_name = training_dataset_config.get("name")
-    if not checkpoint_dataset_name:
-        raise ValueError("Checkpoint training dataset config does not contain a name.")
-
-    if requested_dataset_name is not None:
-        requested_name = fetch_component("dataset", requested_dataset_name).name
-        if requested_name != checkpoint_dataset_name:
-            raise ValueError(
-                f"Checkpoint was trained with dataset {checkpoint_dataset_name!r}, but "
-                f"evaluation requested {requested_dataset_name!r}."
-            )
-
-    params = dict(training_dataset_config.get("params", {}))
+    params = dict(base_dataset_config.get("params", {}))
     params.update({
-        "split": split,
         "obs_len": obs_len,
         "pred_len": pred_len,
         "sample_obs_len": protocol["sample_obs_len"],
@@ -107,8 +96,6 @@ def _build_evaluation_dataset(
         "min_future_len": protocol["min_future_len"],
         "sliding_window": protocol["sliding_window"],
     })
-    if data_path is not None:
-        params["root"] = data_path
     if "load_map" in params:
         params["load_map"] = load_map
     if "sample_fraction" in params:
@@ -116,23 +103,23 @@ def _build_evaluation_dataset(
     params.pop("scenario_ids", None)
     params.pop("max_scenarios", None)
 
-    dataset_config = component_config(
+    dataset_config = resolve_component_config(
         "dataset",
-        checkpoint_dataset_name,
-        params,
+        {"name": base_dataset_config["name"], "params": params},
     )
     dataset = build_component("dataset", dataset_config)
     if getattr(dataset, "has_future", True) is False:
         raise ValueError(
-            f"The {checkpoint_dataset_name} split {split!r} does not contain future ground truth."
+            f"The {dataset_config['name']} split {params.get('split')!r} does not "
+            "contain future ground truth."
         )
     return dataset, dataset_config
 
 
-def _build_evaluation_loader(config, dataset, batch_size, num_workers):
+def _build_evaluation_loader(dataloader_config, dataset, batch_size, num_workers):
     loader_cfg = {
-        "name": config["dataloader"]["name"],
-        "params": dict(config["dataloader"].get("params", {})),
+        "name": dataloader_config["name"],
+        "params": dict(dataloader_config.get("params", {})),
     }
     loader_cfg["params"].update({
         "batch_size": int(batch_size),
@@ -181,9 +168,7 @@ def _progress(loader, split):
 @torch.no_grad()
 def evaluate_metrics(
     predictor,
-    dataset_name,
-    data_path,
-    split,
+    evaluation_config,
     output_dir,
     batch_size=32,
     num_workers=0,
@@ -192,14 +177,15 @@ def evaluate_metrics(
     min_future_len=1,
     sliding_window=1,
 ):
-    """Build evaluation data, run a restored model, and save metrics."""
-    config = predictor.config
+    """Build configured evaluation data, run the model, and save metrics."""
     model = predictor.model
     device = predictor.device
     model.eval()
 
-    obs_len = int(config["data"]["obs_len"])
-    pred_len = int(config["data"]["pred_len"])
+    obs_len = int(evaluation_config["obs_len"])
+    pred_len = int(evaluation_config["pred_len"])
+    base_dataset_config = evaluation_config["dataset"]
+    split = base_dataset_config["params"]["split"]
     protocol = _resolve_protocol(
         name=eval_protocol,
         model_obs_len=obs_len,
@@ -207,26 +193,26 @@ def evaluate_metrics(
         online_obs_len=online_obs_len,
         min_future_len=min_future_len,
         sliding_window=sliding_window,
+        minimum_observations=getattr(model, "minimum_observations", 2),
     )
     dataset, dataset_config = _build_evaluation_dataset(
-        training_dataset_config=config.get("datasets", {}).get("train"),
-        requested_dataset_name=dataset_name,
-        data_path=data_path,
-        split=split,
+        base_dataset_config=base_dataset_config,
         obs_len=obs_len,
         pred_len=pred_len,
         protocol=protocol,
         load_map=getattr(model, "map_preprocessor", None) is not None,
     )
     loader = _build_evaluation_loader(
-        config=config,
+        dataloader_config=evaluation_config["dataloader"],
         dataset=dataset,
         batch_size=batch_size,
         num_workers=num_workers,
     )
 
     trajectory_metrics = TrajectoryMetricsAccumulator()
-    uncertainty_metrics = UncertaintyMetricsAccumulator(config["head"]["name"])
+    uncertainty_metrics = UncertaintyMetricsAccumulator(
+        evaluation_config["output_representation"]
+    )
     num_batches = 0
     skipped_batches = 0
 
@@ -288,10 +274,14 @@ def evaluate_metrics(
 
     results = {
         "mode": "metrics",
-        "checkpoint": predictor.checkpoint_path,
+        "model": evaluation_config["model"]["name"],
+        "model_params": evaluation_config["model"].get("params", {}),
+        "model_source": evaluation_config["model_source"],
+        "output_representation": evaluation_config["output_representation"],
+        "checkpoint": evaluation_config.get("checkpoint"),
         "dataset": dataset_config["name"],
         "dataset_params": dataset_config["params"],
-        "data_path": str(data_path),
+        "data_path": str(dataset_config["params"]["root"]),
         "split": split,
         "obs_len": obs_len,
         "sample_obs_len": protocol["sample_obs_len"],

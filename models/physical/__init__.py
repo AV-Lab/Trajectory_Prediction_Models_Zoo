@@ -1,4 +1,14 @@
-from .constant_velocity import ConstantVelocityModel
+from .kinematic import (
+    ConstantAccelerationModel,
+    ConstantTurnRateAccelerationModel,
+    ConstantTurnRateVelocityModel,
+    ConstantVelocityModel,
+)
 
 
-__all__ = ["ConstantVelocityModel"]
+__all__ = [
+    "ConstantAccelerationModel",
+    "ConstantTurnRateAccelerationModel",
+    "ConstantTurnRateVelocityModel",
+    "ConstantVelocityModel",
+]

@@ -5,24 +5,45 @@ import argparse
 
 import torch
 
-from evaluation import evaluate_metrics
+from evaluation import (
+    build_checkpoint_evaluation,
+    build_config_evaluation,
+    evaluate_metrics,
+)
 from predictor import Predictor
+from training.config import parse_component_param_args
+from training.registry import list_component_names
 
 
 def add_common_inference_args(parser):
-    parser.add_argument("--checkpoint", type=str, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--checkpoint", type=str)
+    source.add_argument(
+        "--model",
+        choices=list_component_names("model"),
+        help="Analytical model constructed directly from registry configuration.",
+    )
     parser.add_argument(
         "--dataset",
         type=str,
         default=None,
-        help="Optional dataset-name check. The dataset is restored from the checkpoint.",
+        choices=list_component_names("dataset"),
+        help="Required for config-built models; optional checkpoint consistency check.",
+    )
+    parser.add_argument(
+        "--dataloader",
+        default=None,
+        choices=list_component_names("dataloader"),
+        help="Dataloader used by a config-built model (default: track).",
     )
     parser.add_argument("--data_path", type=str, required=True)
     parser.add_argument("--split", type=str, default="test")
+    parser.add_argument("--obs_len", type=int)
+    parser.add_argument("--pred_len", type=int)
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
 
 
-def build_args():
+def build_args(argv=None):
     parser = argparse.ArgumentParser(description="TrajZoo inference and evaluation")
     subparsers = parser.add_subparsers(dest="mode", required=True)
 
@@ -36,7 +57,30 @@ def build_args():
     metrics.add_argument("--batch_size", type=int, default=32)
     metrics.add_argument("--num_workers", type=int, default=4)
 
-    return parser.parse_args()
+    args, unknown = parser.parse_known_args(argv)
+    component_params = parse_component_param_args(
+        unknown,
+        ("model", "dataset", "dataloader"),
+    )
+
+    if args.checkpoint is not None:
+        if any(component_params.values()):
+            parser.error(
+                "--model.*, --dataset.*, and --dataloader.* overrides are only "
+                "valid with --model."
+            )
+        if args.obs_len is not None or args.pred_len is not None:
+            parser.error("--obs_len and --pred_len are restored from the checkpoint.")
+        if args.dataloader is not None:
+            parser.error("--dataloader is restored from the checkpoint.")
+    else:
+        if args.dataset is None:
+            parser.error("--dataset is required with --model.")
+        if args.obs_len is None or args.pred_len is None:
+            parser.error("--obs_len and --pred_len are required with --model.")
+
+    args.component_params = component_params
+    return args
 
 
 def print_metrics_summary(results):
@@ -61,18 +105,39 @@ def print_metrics_summary(results):
     print(f"  saved:    {results['metrics_path']}")
 
 
-def main():
-    args = build_args()
+def main(argv=None):
+    args = build_args(argv)
 
-    predictor = Predictor.load_from_checkpoint(
-        checkpoint_path=args.checkpoint,
-        device=args.device,
-    )
+    if args.checkpoint is not None:
+        predictor = Predictor.load_from_checkpoint(
+            checkpoint_path=args.checkpoint,
+            device=args.device,
+        )
+        evaluation_config = build_checkpoint_evaluation(
+            predictor=predictor,
+            dataset_name=args.dataset,
+            data_path=args.data_path,
+            split=args.split,
+        )
+    else:
+        evaluation_config = build_config_evaluation(
+            model_name=args.model,
+            dataset_name=args.dataset,
+            dataloader_name=args.dataloader or "track",
+            data_path=args.data_path,
+            split=args.split,
+            obs_len=args.obs_len,
+            pred_len=args.pred_len,
+            component_params=args.component_params,
+        )
+        predictor = Predictor.from_config(
+            config=evaluation_config,
+            device=args.device,
+        )
+
     results = evaluate_metrics(
         predictor=predictor,
-        dataset_name=args.dataset,
-        data_path=args.data_path,
-        split=args.split,
+        evaluation_config=evaluation_config,
         output_dir=args.output_dir,
         batch_size=args.batch_size,
         num_workers=args.num_workers,

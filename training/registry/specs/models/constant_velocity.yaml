@@ -1,7 +1,7 @@
 component_type: model
 name: constant_velocity
 aliases: [cv]
-class_path: models.physical.constant_velocity.ConstantVelocityModel
+class_path: models.physical.kinematic.constant_velocity.ConstantVelocityModel
 description: Parameter-free 2D constant-velocity trajectory baseline.
 
 params:
@@ -33,6 +33,7 @@ compatibility:
 
 metadata:
   allow_extra_params: false
+  requires_checkpoint: false
   output_representation: point
   trainable: false
   composition: {}

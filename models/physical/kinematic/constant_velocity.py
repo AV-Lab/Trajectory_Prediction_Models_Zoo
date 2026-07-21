@@ -10,6 +10,7 @@ class ConstantVelocityModel(BaseModel):
     """Extrapolate observed 2D motion with a constant velocity."""
 
     VALID_ESTIMATORS = {"last", "average"}
+    minimum_observations = 2
 
     def __init__(
         self,
@@ -125,13 +126,8 @@ class ConstantVelocityModel(BaseModel):
 
     def forward(self, inputs):
         """Predict absolute future positions from masked observations."""
-        if not isinstance(inputs, dict):
-            raise TypeError("ConstantVelocityModel.forward expects an input dict.")
-
-        obs_traj = inputs.get("obs_traj")
-        obs_mask = inputs.get("obs_mask")
-        if obs_traj is None or obs_mask is None:
-            raise ValueError("CV input requires obs_traj and obs_mask.")
+        obs_traj = inputs["obs_traj"]
+        obs_mask = inputs["obs_mask"]
         if obs_traj.dim() < 3 or obs_traj.size(-1) != self.input_dim:
             raise ValueError("obs_traj must have shape [..., T, 2].")
         if obs_mask.shape != obs_traj.shape[:-1]:
@@ -226,12 +222,6 @@ class ConstantVelocityModel(BaseModel):
         return self._prepare_observation(past)
 
     def _prepare_observation(self, trajectory):
-        trajectory = torch.as_tensor(trajectory, dtype=torch.float32)
-        if trajectory.dim() != 2 or trajectory.size(-1) != self.input_dim:
-            raise ValueError("Each CV trajectory must have shape [T, 2].")
-        if trajectory.size(0) < 2:
-            raise ValueError("Each CV trajectory must contain at least two points.")
-
         trajectory = trajectory[-self.obs_len:]
         obs_traj = torch.zeros(self.obs_len, self.input_dim, dtype=torch.float32)
         obs_mask = torch.zeros(self.obs_len, dtype=torch.bool)
@@ -255,22 +245,28 @@ class ConstantVelocityModel(BaseModel):
         return future_traj, future_mask
 
     def _normalize_prediction_samples(self, samples):
-        if isinstance(samples, dict):
-            raise TypeError("CV prediction expects coordinates, not a dataset dict.")
-
         try:
             dense = torch.as_tensor(samples, dtype=torch.float32)
         except (TypeError, ValueError):
             dense = None
 
-        if dense is not None and dense.dim() == 2:
+        if dense is None:
+            if not isinstance(samples, (list, tuple)):
+                raise TypeError(
+                    "Expected one [T, 2] trajectory or a collection of them."
+                )
+            trajectories = [
+                torch.as_tensor(item, dtype=torch.float32)
+                for item in samples
+            ]
+        elif dense.dim() == 2:
             trajectories = [dense]
-        elif dense is not None and dense.dim() == 3:
+        elif dense.dim() == 3:
             trajectories = list(dense)
-        elif isinstance(samples, (list, tuple)):
-            trajectories = [torch.as_tensor(item, dtype=torch.float32) for item in samples]
         else:
-            raise TypeError("Expected one [T, 2] trajectory or a collection of them.")
+            raise ValueError(
+                "Expected one [T, 2] trajectory or a collection of them."
+            )
 
         if not trajectories:
             raise ValueError("Prediction received no trajectories.")
