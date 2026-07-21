@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/trajzoo-logo.png" alt="TrajZoo logo" width="900">
+  <img src="assets/trajzoo-logo.png" alt="TrajZoo logo" width="450">
 </p>
 
-<h1 align="center">TrajZoo: open-source framework for comparatively evaluating trajectory-prediction models for autonomous driving</h1>
+<h3 align="center">TrajZoo: open-source framework for comparatively evaluating trajectory-prediction models for autonomous driving</h3>
 
 <p align="center">
   <a href="https://github.com/AV-Lab/Trajectory_Prediction_Models_Zoo/wiki/Installation">Installation</a> |
