@@ -1,0 +1,56 @@
+component_type: model
+name: gp
+aliases: []
+class_path: models.ml.gp.GP
+description: Globally trained exact multitask GP over relative trajectories.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  input_dim: {type: int, default: 2}
+  smooth_kernel:
+    type: str
+    default: rbf
+    choices: [rbf, matern]
+    description: Smooth nonlinear temporal kernel added to the linear kernel.
+  matern_nu:
+    type: float
+    default: 1.5
+    choices: [0.5, 1.5, 2.5]
+  task_rank:
+    type: any
+    default: null
+    description: Coregionalization rank; null uses input_dim.
+  initial_lengthscale: {type: float, default: 2.0}
+  initial_noise:
+    type: float
+    default: 0.01
+    description: Initial shared observation-noise variance.
+  jitter: {type: float, default: 1.0e-6}
+
+contracts:
+  training_input: "complete track-layout trajectories"
+  inference_input: "one observed trajectory [T,D] or a collection [N,T,D]/list[[T_i,D]]"
+  output: "one latent Gaussian trajectory mode with per-step [D,D] covariance"
+
+compatibility:
+  dataloaders: [track]
+  preprocessors: [relative_position]
+  heads: []
+  losses: [mll]
+  map:
+    preprocessors: []
+    encoders: []
+  interaction:
+    preprocessors: []
+    encoders: []
+
+metadata:
+  allow_extra_params: false
+  requires_checkpoint: true
+  output_representation: gaussian_covariance
+  trainable: true
+  composition:
+    components:
+      preprocessor: preprocessor
+      postprocessor: postprocessor

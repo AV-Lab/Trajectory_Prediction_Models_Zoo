@@ -1,0 +1,70 @@
+component_type: model
+name: imm
+aliases: []
+class_path: models.physical.filtering.imm.IMM
+description: Three-mode UKF interacting multiple model with internal CV, CA, and CTRV motion regimes.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  input_dim: {type: int, default: 2}
+  transition_matrix:
+    type: list
+    default: [[0.95, 0.025, 0.025], [0.025, 0.95, 0.025], [0.025, 0.025, 0.95]]
+  initial_mode_probabilities:
+    type: list
+    default: [0.3333333333, 0.3333333333, 0.3333333333]
+  alpha: {type: float, default: 1.0}
+  beta: {type: float, default: 2.0}
+  kappa:
+    type: float
+    default: 0.0
+    description: Zero keeps the six-state IMM sigma-point covariance weights nonnegative.
+  cv_process_position_std: {type: float, default: 0.05}
+  cv_process_speed_std: {type: float, default: 0.1}
+  cv_process_heading_std: {type: float, default: 0.05}
+  cv_process_acceleration_std: {type: float, default: 0.01}
+  cv_process_yaw_rate_std: {type: float, default: 0.01}
+  ca_process_position_std: {type: float, default: 0.05}
+  ca_process_speed_std: {type: float, default: 0.1}
+  ca_process_heading_std: {type: float, default: 0.05}
+  ca_process_acceleration_std: {type: float, default: 0.1}
+  ca_process_yaw_rate_std: {type: float, default: 0.01}
+  ctrv_process_position_std: {type: float, default: 0.05}
+  ctrv_process_speed_std: {type: float, default: 0.1}
+  ctrv_process_heading_std: {type: float, default: 0.05}
+  ctrv_process_acceleration_std: {type: float, default: 0.01}
+  ctrv_process_yaw_rate_std: {type: float, default: 0.05}
+  measurement_position_std: {type: float, default: 0.05}
+  initial_position_std: {type: float, default: 0.05}
+  initial_speed_std: {type: float, default: 1.0}
+  initial_heading_std: {type: float, default: 0.5}
+  initial_acceleration_std: {type: float, default: 0.5}
+  initial_yaw_rate_std: {type: float, default: 0.5}
+  turn_rate_epsilon: {type: float, default: 0.0001}
+  speed_epsilon: {type: float, default: 0.000001}
+  probability_floor: {type: float, default: 0.000000000001}
+
+contracts:
+  training_input: "not trainable; preprocess accepts a track-layout loader batch"
+  inference_input: "one observed trajectory [T,2] or a collection [N,T,2]/list[[T_i,2]]"
+  output: "moment-matched pred_traj [N,pred_len,2], position covariance [N,pred_len,2,2], and internal CV/CA/CTRV probabilities"
+
+compatibility:
+  dataloaders: [track]
+  preprocessors: []
+  heads: []
+  losses: []
+  map:
+    preprocessors: []
+    encoders: []
+  interaction:
+    preprocessors: []
+    encoders: []
+
+metadata:
+  allow_extra_params: false
+  requires_checkpoint: false
+  output_representation: gaussian_covariance
+  trainable: false
+  composition: {}

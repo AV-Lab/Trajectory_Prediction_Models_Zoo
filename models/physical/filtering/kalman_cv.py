@@ -4,7 +4,6 @@
 import torch
 
 from models.base_model import BaseModel
-from models.prediction import make_prediction
 
 
 class KalmanCV(BaseModel):
@@ -269,10 +268,16 @@ class KalmanCV(BaseModel):
         }
         raw_output = self.forward(inputs)
         output = self.postprocess(raw_output, inputs)
-        return make_prediction(
-            trajectories=output["pred_traj"].unsqueeze(-3),
-            covariances=output["covariance"].unsqueeze(-4),
-        )
+        trajectories = output["pred_traj"].unsqueeze(-3)
+        return {
+            "trajectories": trajectories,
+            "probabilities": torch.ones(
+                trajectories.shape[:-2],
+                device=trajectories.device,
+                dtype=trajectories.dtype,
+            ),
+            "covariances": output["covariance"].unsqueeze(-4),
+        }
 
     def _matrices(self, reference):
         transition = self._transition.to(reference)

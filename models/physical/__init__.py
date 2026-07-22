@@ -1,4 +1,4 @@
-from .filtering import KalmanCV
+from .filtering import IMM, KalmanCA, KalmanCV, UKFCTRV
 from .kinematic import (
     ConstantAccelerationModel,
     ConstantTurnRateAccelerationModel,
@@ -8,7 +8,10 @@ from .kinematic import (
 
 
 __all__ = [
+    "IMM",
+    "KalmanCA",
     "KalmanCV",
+    "UKFCTRV",
     "ConstantAccelerationModel",
     "ConstantTurnRateAccelerationModel",
     "ConstantTurnRateVelocityModel",

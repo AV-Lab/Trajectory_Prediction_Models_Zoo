@@ -1,0 +1,15 @@
+component_type: loss
+name: mll
+aliases: []
+class_path: modules.losses.mll_loss.MLL
+description: Negative marginal log likelihood for an exact multitask GP.
+
+params: {}
+
+contracts:
+  prediction: "GPyTorch latent multitask distribution and Gaussian likelihood"
+  output: "relative multitask trajectory target [B,T,D]"
+
+compatibility:
+  models: [gp]
+  heads: []

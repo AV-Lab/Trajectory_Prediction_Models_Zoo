@@ -1,0 +1,21 @@
+component_type: postprocessor
+name: translation
+aliases: []
+class_path: modules.postprocessors.TranslationPostprocessor
+description: Adds the final observed position to relative trajectory predictions.
+
+params: {}
+
+contracts:
+  input:
+    prediction: relative_position_tensor_or_dict
+    last_position: tensor
+  output:
+    prediction: absolute_position_tensor_or_dict
+
+compatibility:
+  models: [gp]
+  heads: []
+
+metadata:
+  allow_extra_params: false

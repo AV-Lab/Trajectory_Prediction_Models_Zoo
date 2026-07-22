@@ -1,0 +1,14 @@
+component_type: preprocessor
+name: relative_position
+aliases: []
+class_path: modules.preprocessors.trajectory.RelativePositionPreprocessor
+description: Translates observed and future positions by the final observed position.
+
+params: {}
+
+contracts:
+  input: "one absolute trajectory with optional current and future positions"
+  output: "relative obs_traj/future_traj, validity masks, and last_position anchor"
+
+metadata:
+  allow_extra_params: false

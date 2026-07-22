@@ -3,7 +3,6 @@
 
 import torch
 
-from models.prediction import validate_prediction
 from training.registry import build_model, fetch_component
 
 
@@ -90,7 +89,10 @@ class Predictor:
                 "does not accept a checkpoint."
             )
 
-        output_representation = config.get("head", {}).get("name")
+        head_config = config.get("head")
+        output_representation = (
+            head_config.get("name") if isinstance(head_config, dict) else None
+        )
         if not output_representation:
             output_representation = model_spec.metadata.get("output_representation")
         if not output_representation:
@@ -126,4 +128,4 @@ class Predictor:
     def predict(self, samples):
         """Pass public inference samples directly to the reconstructed model."""
         self.model.eval()
-        return validate_prediction(self.model.predict(samples))
+        return self.model.predict(samples)

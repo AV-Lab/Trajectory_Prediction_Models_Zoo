@@ -107,7 +107,7 @@ def build_parser():
     parser.add_argument(
         "--head",
         default=DEFAULT_COMPONENTS["head"],
-        choices=list_component_names("head"),
+        choices=["none", *list_component_names("head")],
         help=f"Prediction head name (default: {DEFAULT_COMPONENTS['head']}).",
     )
     parser.add_argument(

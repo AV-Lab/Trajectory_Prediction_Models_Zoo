@@ -312,14 +312,17 @@ def validate_compatibility(cfg):
     dataloader_spec = fetch_component("dataloader", names["dataloader"])
     validate_compatible(dataloader_spec, "preprocessors", names["preprocessor"], "preprocessor")
 
-    head_spec = fetch_component("head", names["head"])
-    validate_compatible(head_spec, "losses", names["loss"], "loss")
+    if not is_none_component(names["head"]):
+        head_spec = fetch_component("head", names["head"])
+        validate_compatible(head_spec, "losses", names["loss"], "loss")
 
     loss_spec = fetch_component("loss", names["loss"])
     validate_compatible(loss_spec, "heads", names["head"], "head")
+    validate_compatible(loss_spec, "models", names["model"], "model")
 
     postprocessor_spec = fetch_component("postprocessor", names["postprocessor"])
     validate_compatible(postprocessor_spec, "heads", names["head"], "head")
+    validate_compatible(postprocessor_spec, "models", names["model"], "model")
 
     _validate_map_compatibility(model_spec, dataloader_spec, names)
     _validate_interaction_compatibility(model_spec, names)

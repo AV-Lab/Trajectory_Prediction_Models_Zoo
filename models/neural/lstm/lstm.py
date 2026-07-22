@@ -7,7 +7,6 @@ import torch
 import torch.nn as nn
 
 from models.base_model import BaseModel
-from models.prediction import make_prediction, prediction_from_single_mode_output
 
 
 def _make_mlp(input_dim, output_dim, hidden_dim=None, num_layers=2, dropout=0.0):
@@ -190,11 +189,47 @@ class _BaseTrajectoryLSTM(BaseModel):
         raw_output = self.forward(model_input)
         output = self.postprocess(raw_output, model_input)
         if isinstance(output, dict):
-            return make_prediction(
-                trajectories=output["pred_trajs"],
-                probabilities=output["confidences"],
-            )
-        return prediction_from_single_mode_output(output)
+            return {
+                "trajectories": output["pred_trajs"],
+                "probabilities": output["confidences"],
+                "covariances": None,
+            }
+        return self._format_single_mode_prediction(output)
+
+    @staticmethod
+    def _format_single_mode_prediction(output):
+        """Interpret this model family's point or Gaussian head channels."""
+        if output.size(-1) not in {2, 4, 5}:
+            raise ValueError("LSTM prediction output must end in 2, 4, or 5 channels.")
+
+        trajectories = output[..., :2].unsqueeze(-3)
+        covariances = None
+        if output.size(-1) == 4:
+            variance = torch.exp(output[..., 2:4].clamp(min=-20.0, max=20.0))
+            covariances = torch.cumsum(
+                torch.diag_embed(variance), dim=-3
+            ).unsqueeze(-4)
+        elif output.size(-1) == 5:
+            scale_x = torch.exp(output[..., 2].clamp(min=-20.0, max=20.0))
+            scale_y = torch.exp(output[..., 3].clamp(min=-20.0, max=20.0))
+            correlation = torch.tanh(output[..., 4])
+            step_covariance = torch.stack([
+                scale_x.square(),
+                correlation * scale_x * scale_y,
+                correlation * scale_x * scale_y,
+                scale_y.square(),
+            ], dim=-1).reshape(*output.shape[:-1], 2, 2)
+            covariances = torch.cumsum(step_covariance, dim=-3).unsqueeze(-4)
+
+        return {
+            "trajectories": trajectories,
+            "probabilities": torch.ones(
+                trajectories.shape[:-2],
+                device=trajectories.device,
+                dtype=trajectories.dtype,
+            ),
+            "covariances": covariances,
+        }
 
     def postprocess(self, raw_output, model_input):
         if self.postprocessor is None:

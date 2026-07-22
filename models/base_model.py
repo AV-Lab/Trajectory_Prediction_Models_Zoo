@@ -27,6 +27,25 @@ class BaseModel(nn.Module, ABC):
     defines the samples it accepts (for example, a track-centered model accepts
     observed trajectories, while a scene-centered model accepts the observed
     trajectories belonging to one scene).
+
+    Every concrete ``predict()`` implementation is responsible for returning
+    exactly this public contract::
+
+        {
+            "trajectories": Tensor[..., K, pred_len, D],
+            "probabilities": Tensor[..., K],
+            "covariances": Tensor[..., K, pred_len, D, D] or None,
+        }
+
+    ``K`` is the number of trajectory modes. Probabilities must be finite,
+    nonnegative, share the trajectories' device and dtype, and sum to one over
+    ``K``. Covariances, when present, describe the corresponding absolute
+    trajectory positions and must share the trajectories' batch, mode, time,
+    coordinate, device, and dtype dimensions. A deterministic or fused
+    single-mode model uses ``K=1`` and probability one. Construction of this
+    dictionary belongs to the concrete model because only that model knows the
+    meaning of its outputs; it is not delegated to a postprocessor or global
+    conversion utility.
     """
 
     def __init__(self, preprocessor=None, postprocessor=None):
@@ -93,7 +112,7 @@ class BaseModel(nn.Module, ABC):
             samples: Model-specific public inference input.
 
         Returns:
-            dict: Canonical public prediction containing ``trajectories``,
-                ``probabilities``, and ``covariances``.
+            dict: Exactly ``trajectories``, ``probabilities``, and
+                ``covariances`` following the class-level public contract.
         """
         raise NotImplementedError

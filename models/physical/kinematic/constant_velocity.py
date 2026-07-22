@@ -4,7 +4,6 @@
 import torch
 
 from models.base_model import BaseModel
-from models.prediction import make_prediction
 
 
 class ConstantVelocityModel(BaseModel):
@@ -209,7 +208,16 @@ class ConstantVelocityModel(BaseModel):
         }
         raw_output = self.forward(inputs)
         prediction = self.postprocess(raw_output, inputs)
-        return make_prediction(prediction.unsqueeze(-3))
+        trajectories = prediction.unsqueeze(-3)
+        return {
+            "trajectories": trajectories,
+            "probabilities": torch.ones(
+                trajectories.shape[:-2],
+                device=trajectories.device,
+                dtype=trajectories.dtype,
+            ),
+            "covariances": None,
+        }
 
     def _object_observation(self, obj):
         past = torch.as_tensor(obj.get("past_traj", []), dtype=torch.float32)
