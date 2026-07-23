@@ -24,7 +24,13 @@ import torch
 import argparse
 
 from training.config import build_config, parse_component_param_args
-from training.registry import build_component, build_model, list_component_names
+from training.registry import (
+    build_component,
+    build_model,
+    fetch_component,
+    list_component_names,
+)
+from training.offline_trainer import OfflineTrainer
 from training.trainer import Trainer
 
 
@@ -115,7 +121,7 @@ def build_parser():
         "--loss_name",
         dest="loss",
         default=DEFAULT_COMPONENTS["loss"],
-        choices=list_component_names("loss"),
+        choices=["none", *list_component_names("loss")],
         help=f"Loss component name (default: {DEFAULT_COMPONENTS['loss']}).",
     )
     parser.add_argument(
@@ -123,19 +129,19 @@ def build_parser():
         "--optimizer_name",
         dest="optimizer",
         default=DEFAULT_COMPONENTS["optimizer"],
-        choices=list_component_names("optimizer"),
+        choices=["none", *list_component_names("optimizer")],
         help=f"Optimizer component name (default: {DEFAULT_COMPONENTS['optimizer']}).",
     )
     parser.add_argument(
         "--preprocessor",
         default=DEFAULT_COMPONENTS["preprocessor"],
-        choices=list_component_names("preprocessor"),
+        choices=["none", *list_component_names("preprocessor")],
         help=f"Preprocessor component name (default: {DEFAULT_COMPONENTS['preprocessor']}).",
     )
     parser.add_argument(
         "--postprocessor",
         default=DEFAULT_COMPONENTS["postprocessor"],
-        choices=list_component_names("postprocessor"),
+        choices=["none", *list_component_names("postprocessor")],
         help=f"Postprocessor component name (default: {DEFAULT_COMPONENTS['postprocessor']}).",
     )
     parser.add_argument(
@@ -214,6 +220,11 @@ def main(argv=None):
     """
     args, raw_component_params = parse_args(argv)
     cfg = build_config(args, raw_component_params, DEFAULT_COMPONENTS)
+    model_spec = fetch_component("model", cfg["model"]["name"])
+    training_strategy = model_spec.metadata.get(
+        "training_strategy",
+        "gradient",
+    )
 
     print("[train] building train dataset", flush=True)
     train_dataset = build_component("dataset", cfg["datasets"]["train"])
@@ -230,7 +241,7 @@ def main(argv=None):
         "dataloader",
         cfg["dataloader"],
         dataset=train_dataset,
-        shuffle=True,
+        shuffle=training_strategy != "offline",
     )
     val_loader = None
     if val_dataset is not None:
@@ -241,8 +252,39 @@ def main(argv=None):
             shuffle=False,
         )
 
-    print("[train] building model, loss, optimizer, scheduler", flush=True)
+    print("[train] building model", flush=True)
     model = build_model(cfg)
+
+    if training_strategy == "offline":
+        incompatible = [
+            name
+            for name in ("head", "loss", "optimizer", "scheduler")
+            if cfg.get(name) is not None
+        ]
+        if incompatible:
+            flags = ", ".join(f"--{name} none" for name in incompatible)
+            raise ValueError(
+                f"model/{model_spec.name} uses offline training; disable "
+                f"gradient components with: {flags}"
+            )
+
+        trainer = OfflineTrainer(
+            model=model,
+            train_cfg=cfg["training"],
+            checkpoint_cfg=cfg,
+            device=torch.device(cfg["training"]["device"]),
+        )
+        print("[train] starting offline training", flush=True)
+        trainer.fit(train_loader, val_loader)
+        return
+
+    if training_strategy != "gradient":
+        raise ValueError(
+            f"model/{model_spec.name} declares unknown training strategy "
+            f"{training_strategy!r}."
+        )
+
+    print("[train] building loss, optimizer, scheduler", flush=True)
     criterion = build_component("loss", cfg["loss"])
     optimizer = build_component("optimizer", cfg["optimizer"], model.parameters())
     scheduler = build_component("scheduler", cfg["scheduler"], optimizer)

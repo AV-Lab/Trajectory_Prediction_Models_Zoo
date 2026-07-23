@@ -189,12 +189,53 @@ class _BaseTrajectoryLSTM(BaseModel):
         raw_output = self.forward(model_input)
         output = self.postprocess(raw_output, model_input)
         if isinstance(output, dict):
+            if "mode_means" in output:
+                return self._format_gmm_prediction(output)
             return {
                 "trajectories": output["pred_trajs"],
                 "probabilities": output["confidences"],
                 "covariances": None,
             }
         return self._format_single_mode_prediction(output)
+
+    @staticmethod
+    def _format_gmm_prediction(output):
+        """Sort mixture components by probability for public evaluation."""
+        trajectories = output["mode_means"]
+        probabilities = output["mode_probabilities"]
+        covariances = output["mode_covariances"]
+        sorted_probabilities, indices = probabilities.sort(
+            dim=-1,
+            descending=True,
+        )
+
+        trajectory_index = indices.unsqueeze(-1).unsqueeze(-1).expand(
+            *indices.shape,
+            trajectories.size(-2),
+            trajectories.size(-1),
+        )
+        covariance_index = (
+            indices.unsqueeze(-1)
+            .unsqueeze(-1)
+            .unsqueeze(-1)
+            .expand(
+                *indices.shape,
+                covariances.size(-3),
+                covariances.size(-2),
+                covariances.size(-1),
+            )
+        )
+        return {
+            "trajectories": trajectories.gather(
+                dim=-3,
+                index=trajectory_index,
+            ),
+            "probabilities": sorted_probabilities,
+            "covariances": covariances.gather(
+                dim=-4,
+                index=covariance_index,
+            ),
+        }
 
     @staticmethod
     def _format_single_mode_prediction(output):
@@ -234,6 +275,33 @@ class _BaseTrajectoryLSTM(BaseModel):
     def postprocess(self, raw_output, model_input):
         if self.postprocessor is None:
             return raw_output
+        if isinstance(raw_output, dict) and "mode_means" in raw_output:
+            postprocessor_input = dict(raw_output)
+            postprocessor_input["pred_trajs"] = raw_output["mode_means"]
+            processed = self.postprocessor.process(
+                postprocessor_input,
+                model_input["last_position"],
+            )
+            absolute_means = processed.pop("pred_trajs")
+            probabilities = raw_output["mode_probabilities"]
+            top_mode = probabilities.argmax(dim=-1)
+            gather_index = top_mode.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
+            gather_index = gather_index.expand(
+                *top_mode.shape,
+                1,
+                absolute_means.size(-2),
+                absolute_means.size(-1),
+            )
+            processed["pred_traj"] = absolute_means.gather(
+                dim=-3,
+                index=gather_index,
+            ).squeeze(-3)
+            processed["mode_means"] = absolute_means
+            processed["mode_covariances"] = torch.cumsum(
+                raw_output["mode_covariances"],
+                dim=-3,
+            )
+            return processed
         return self.postprocessor.process(raw_output, model_input["last_position"])
 
     def _encode(self, obs_input):
@@ -335,9 +403,22 @@ class DirectLSTMModel(_BaseTrajectoryLSTM):
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
-        self.num_modes = int(num_modes)
+        self.trajectory_level_head = bool(
+            getattr(self.prediction_head, "trajectory_level", False)
+        )
+        effective_num_modes = (
+            self.prediction_head.num_modes
+            if self.trajectory_level_head
+            else num_modes
+        )
+        self.num_modes = int(effective_num_modes)
         if self.num_modes < 1:
             raise ValueError("num_modes must be at least 1.")
+
+        if self.trajectory_level_head:
+            self.direct_decoder = None
+            self.confidence_head = None
+            return
 
         decoder_output_dim = self.num_modes * self.pred_len * self.hidden_dim
         self.direct_decoder = _make_mlp(
@@ -362,6 +443,9 @@ class DirectLSTMModel(_BaseTrajectoryLSTM):
 
         hidden, _ = self._encode(obs_input)
         latent = hidden[-1]
+        if self.trajectory_level_head:
+            return self.prediction_head(latent)
+
         features = self.direct_decoder(latent).view(
             latent.size(0),
             self.num_modes,

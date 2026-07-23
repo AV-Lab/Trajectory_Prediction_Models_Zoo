@@ -68,7 +68,18 @@ def build_config(args, raw_component_params, default_components):
     )
 
     model_spec = fetch_component("model", selected["model"])
-    _inject_shared_sequence_lengths(component_params, args.obs_len, args.pred_len, model_spec)
+    head_spec = (
+        None
+        if is_none_component(selected["head"])
+        else fetch_component("head", selected["head"])
+    )
+    _inject_shared_sequence_lengths(
+        component_params,
+        args.obs_len,
+        args.pred_len,
+        model_spec,
+        head_spec,
+    )
     _inject_dataset_root(component_params["dataset"], args.data_path)
     _inject_map_data_flags(selected, component_params)
 
@@ -316,13 +327,24 @@ def validate_compatibility(cfg):
         head_spec = fetch_component("head", names["head"])
         validate_compatible(head_spec, "losses", names["loss"], "loss")
 
-    loss_spec = fetch_component("loss", names["loss"])
-    validate_compatible(loss_spec, "heads", names["head"], "head")
-    validate_compatible(loss_spec, "models", names["model"], "model")
+    if not is_none_component(names["loss"]):
+        loss_spec = fetch_component("loss", names["loss"])
+        validate_compatible(loss_spec, "heads", names["head"], "head")
+        validate_compatible(loss_spec, "models", names["model"], "model")
 
-    postprocessor_spec = fetch_component("postprocessor", names["postprocessor"])
-    validate_compatible(postprocessor_spec, "heads", names["head"], "head")
-    validate_compatible(postprocessor_spec, "models", names["model"], "model")
+    validate_compatible(
+        model_spec,
+        "postprocessors",
+        names["postprocessor"],
+        "postprocessor",
+    )
+    if not is_none_component(names["postprocessor"]):
+        postprocessor_spec = fetch_component(
+            "postprocessor",
+            names["postprocessor"],
+        )
+        validate_compatible(postprocessor_spec, "heads", names["head"], "head")
+        validate_compatible(postprocessor_spec, "models", names["model"], "model")
 
     _validate_map_compatibility(model_spec, dataloader_spec, names)
     _validate_interaction_compatibility(model_spec, names)
@@ -440,7 +462,13 @@ def _coerce_all_component_params(selected, raw_component_params, component_types
     }
 
 
-def _inject_shared_sequence_lengths(component_params, obs_len, pred_len, model_spec):
+def _inject_shared_sequence_lengths(
+    component_params,
+    obs_len,
+    pred_len,
+    model_spec,
+    head_spec=None,
+):
     """
     Push the top-level `--obs_len`/`--pred_len` into every component whose
     param set depends on them, erroring if a component was also given a
@@ -463,6 +491,8 @@ def _inject_shared_sequence_lengths(component_params, obs_len, pred_len, model_s
         _set_shared_param(component_params["model"], "obs_len", obs_len, "model")
     if "pred_len" in model_spec.params:
         _set_shared_param(component_params["model"], "pred_len", pred_len, "model")
+    if head_spec is not None and "pred_len" in head_spec.params:
+        _set_shared_param(component_params["head"], "pred_len", pred_len, "head")
 
 
 def _inject_dataset_root(dataset_params, data_path):

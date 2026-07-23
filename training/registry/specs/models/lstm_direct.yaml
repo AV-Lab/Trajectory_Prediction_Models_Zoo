@@ -24,8 +24,8 @@ contracts:
 compatibility:
   dataloaders: [track]
   preprocessors: [displacement]
-  heads: [point]
-  losses: [multimodal_min_k]
+  heads: [point, gmm]
+  losses: [multimodal_min_k, gmm_nll]
   map:
     preprocessors: []
     encoders: []

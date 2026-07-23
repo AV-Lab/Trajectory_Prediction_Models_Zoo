@@ -2,7 +2,7 @@ component_type: loss
 name: mll
 aliases: []
 class_path: modules.losses.mll_loss.MLL
-description: Negative marginal log likelihood for an exact multitask GP.
+description: Negative marginal log likelihood for a multitask GP.
 
 params: {}
 

@@ -3,6 +3,7 @@
 
 from abc import ABC, abstractmethod
 
+import torch
 import torch.nn as nn
 
 
@@ -55,3 +56,118 @@ class BivariateGaussianHead(_MeanPositionHead):
     """Predict 2D mean, log-scales, and raw correlation."""
 
     output_dim = 5
+
+
+class GMMTrajectoryHead(nn.Module):
+    """Predict a trajectory-level mixture of bivariate Gaussian sequences."""
+
+    trajectory_level = True
+    output_dim = 5
+
+    def __init__(
+        self,
+        input_dim,
+        pred_len,
+        num_modes=6,
+        min_std=1e-3,
+        min_log_std=-5.0,
+        max_log_std=5.0,
+        rho_epsilon=1e-4,
+        covariance_epsilon=1e-6,
+    ):
+        super().__init__()
+        self.input_dim = int(input_dim)
+        self.pred_len = int(pred_len)
+        self.num_modes = int(num_modes)
+        self.min_std = float(min_std)
+        self.min_log_std = float(min_log_std)
+        self.max_log_std = float(max_log_std)
+        self.rho_epsilon = float(rho_epsilon)
+        self.covariance_epsilon = float(covariance_epsilon)
+
+        if self.input_dim < 1:
+            raise ValueError("input_dim must be positive.")
+        if self.pred_len < 1:
+            raise ValueError("pred_len must be positive.")
+        if self.num_modes < 1:
+            raise ValueError("num_modes must be positive.")
+        if self.min_std <= 0.0:
+            raise ValueError("min_std must be positive.")
+        if self.min_log_std > self.max_log_std:
+            raise ValueError("min_log_std must not exceed max_log_std.")
+        if not 0.0 < self.rho_epsilon < 1.0:
+            raise ValueError("rho_epsilon must be between zero and one.")
+        if self.covariance_epsilon <= 0.0:
+            raise ValueError("covariance_epsilon must be positive.")
+
+        self.parameter_projection = nn.Linear(
+            self.input_dim,
+            self.num_modes * self.pred_len * self.output_dim,
+        )
+        self.mode_projection = nn.Linear(self.input_dim, self.num_modes)
+
+    def forward(self, features):
+        if features.size(-1) != self.input_dim:
+            raise ValueError(
+                f"GMM head expected feature dimension {self.input_dim}, "
+                f"got {features.size(-1)}."
+            )
+
+        leading_shape = features.shape[:-1]
+        raw = self.parameter_projection(features).view(
+            *leading_shape,
+            self.num_modes,
+            self.pred_len,
+            self.output_dim,
+        )
+        means = raw[..., :2]
+        log_scales = raw[..., 2:4].clamp(
+            min=self.min_log_std,
+            max=self.max_log_std,
+        )
+        scales = torch.exp(log_scales).clamp_min(self.min_std)
+        correlation = torch.tanh(raw[..., 4]) * (1.0 - self.rho_epsilon)
+
+        scale_x = scales[..., 0]
+        scale_y = scales[..., 1]
+        covariance_xy = correlation * scale_x * scale_y
+        covariances = torch.stack(
+            [
+                scale_x.square() + self.covariance_epsilon,
+                covariance_xy,
+                covariance_xy,
+                scale_y.square() + self.covariance_epsilon,
+            ],
+            dim=-1,
+        ).view(
+            *leading_shape,
+            self.num_modes,
+            self.pred_len,
+            2,
+            2,
+        )
+
+        mode_logits = self.mode_projection(features)
+        mode_probabilities = torch.softmax(mode_logits, dim=-1)
+        top_mode = mode_probabilities.argmax(dim=-1)
+        gather_index = top_mode.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
+        gather_index = gather_index.expand(
+            *leading_shape,
+            1,
+            self.pred_len,
+            2,
+        )
+        top_mean = means.gather(dim=-3, index=gather_index).squeeze(-3)
+
+        return {
+            "pred_traj": top_mean,
+            "mode_means": means,
+            "mode_covariances": covariances,
+            "mode_logits": mode_logits,
+            "mode_probabilities": mode_probabilities,
+        }
+
+    @staticmethod
+    def position(output):
+        """Return the highest-probability complete mean trajectory."""
+        return output["pred_traj"]

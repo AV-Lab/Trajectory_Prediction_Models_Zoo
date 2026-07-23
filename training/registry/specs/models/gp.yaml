@@ -2,7 +2,7 @@ component_type: model
 name: gp
 aliases: []
 class_path: models.ml.gp.GP
-description: Globally trained exact multitask GP over relative trajectories.
+description: Globally trained multitask GP over relative trajectories.
 
 params:
   obs_len: {type: int, required: true}

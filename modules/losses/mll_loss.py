@@ -6,7 +6,7 @@ import torch.nn as nn
 
 
 class MLL(nn.Module):
-    """Negative marginal log likelihood for batched exact multitask GPs."""
+    """Negative marginal log likelihood for batched multitask GPs."""
 
     def forward(self, prediction, output):
         target = output["target"]

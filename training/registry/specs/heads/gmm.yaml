@@ -1,0 +1,17 @@
+component_type: head
+name: gmm
+aliases: []
+class_path: models.components.heads.trajectory_head.GMMTrajectoryHead
+description: Trajectory-level mixture of full-covariance bivariate Gaussians.
+
+params:
+  pred_len: {type: int, required: true}
+  num_modes: {type: int, default: 6}
+  min_std: {type: float, default: 0.001}
+  min_log_std: {type: float, default: -5.0}
+  max_log_std: {type: float, default: 5.0}
+  rho_epsilon: {type: float, default: 0.0001}
+  covariance_epsilon: {type: float, default: 1.0e-6}
+
+compatibility:
+  losses: [gmm_nll]

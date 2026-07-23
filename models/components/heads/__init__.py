@@ -4,6 +4,7 @@
 from .trajectory_head import (
     BaseTrajectoryHead,
     BivariateGaussianHead,
+    GMMTrajectoryHead,
     GaussianHead,
     PointHead,
 )
@@ -11,6 +12,7 @@ from .trajectory_head import (
 __all__ = [
     "BaseTrajectoryHead",
     "BivariateGaussianHead",
+    "GMMTrajectoryHead",
     "GaussianHead",
     "PointHead",
 ]

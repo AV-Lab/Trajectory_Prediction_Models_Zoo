@@ -7,8 +7,8 @@ import torch
 from models.base_model import BaseModel
 
 
-class _ExactMultitaskGP(gpytorch.models.ExactGP):
-    """Exact vector-valued GP with shared temporal and task kernels."""
+class _MultitaskGP(gpytorch.models.ExactGP):
+    """Vector-valued GP with shared temporal and task kernels."""
 
     def __init__(
         self,
@@ -47,7 +47,7 @@ class _ExactMultitaskGP(gpytorch.models.ExactGP):
 
 
 class GP(BaseModel):
-    """Globally trained exact multitask Gaussian-process predictor.
+    """Globally trained multitask Gaussian-process predictor.
 
     Trajectories are translated so their final observed position is the
     origin. A linear temporal kernel models persistent motion while an RBF or
@@ -121,7 +121,7 @@ class GP(BaseModel):
         sequence_len = self.obs_len + self.pred_len
         dummy_time = torch.zeros(1, sequence_len, 1)
         dummy_target = torch.zeros(1, sequence_len, self.input_dim)
-        self.gp = _ExactMultitaskGP(
+        self.gp = _MultitaskGP(
             train_x=dummy_time,
             train_y=dummy_target,
             likelihood=likelihood,
@@ -206,9 +206,10 @@ class GP(BaseModel):
         targets = inputs["targets"]
         self.gp.set_train_data(inputs=times, targets=targets, strict=False)
 
-        # ExactGP must evaluate its training inputs in training mode to return
-        # the latent prior consumed by the marginal likelihood. This is also
-        # the correct validation objective; GP has no dropout or batch norm.
+        # The GPyTorch base model must evaluate its training inputs in training
+        # mode to return the latent prior consumed by the marginal likelihood.
+        # This is also the correct validation objective; GP has no dropout or
+        # batch norm.
         self.gp.train()
         self.likelihood.train()
         with gpytorch.settings.cholesky_jitter(self.jitter):
