@@ -16,7 +16,9 @@ anything.
 from .builders import (
     build_component,
     build_head,
+    build_loss,
     build_model,
+    build_trainer,
     component_config,
     resolve_component_config,
 )
@@ -35,7 +37,9 @@ __all__ = [
     "ParamSpec",
     "build_component",
     "build_head",
+    "build_loss",
     "build_model",
+    "build_trainer",
     "component_config",
     "fetch_component",
     "is_none_name",

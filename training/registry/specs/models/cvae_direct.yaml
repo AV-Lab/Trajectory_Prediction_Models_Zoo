@@ -1,0 +1,48 @@
+component_type: model
+name: cvae_direct
+aliases: []
+class_path: models.neural.cvae.cvae.DirectCVAE
+description: Conditional VAE with a direct complete-trajectory decoder.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  input_dim: {type: int, default: 2}
+  embedding_dim: {type: int, default: 128}
+  hidden_dim: {type: int, default: 256}
+  num_layers: {type: int, default: 2}
+  dropout: {type: float, default: 0.0}
+  latent_dim: {type: int, default: 16}
+  num_modes: {type: int, default: 6}
+  min_latent_log_variance: {type: float, default: -10.0}
+  max_latent_log_variance: {type: float, default: 10.0}
+  decoder_hidden_dim: {type: any, default: null}
+  decoder_num_layers: {type: int, default: 2}
+
+compatibility:
+  dataloaders: [track]
+  preprocessors: [displacement]
+  postprocessors: [trajectory]
+  heads: [point, gaussian, bivariate_gaussian]
+  losses: [mse, nll, bivariate_nll, kl_divergence]
+  map: {preprocessors: [], encoders: []}
+  interaction: {preprocessors: [], encoders: []}
+
+metadata:
+  allow_extra_params: false
+  requires_checkpoint: true
+  objectives:
+    point:
+      - {name: mse, key: reconstruction, weight: 1.0}
+      - {name: kl_divergence, key: latent, weight: 0.1}
+    gaussian:
+      - {name: nll, key: reconstruction, weight: 1.0}
+      - {name: kl_divergence, key: latent, weight: 0.1}
+    bivariate_gaussian:
+      - {name: bivariate_nll, key: reconstruction, weight: 1.0}
+      - {name: kl_divergence, key: latent, weight: 0.1}
+  composition:
+    head: {constructor_arg: prediction_head, input_dim_from: hidden_dim}
+    components:
+      preprocessor: preprocessor
+      postprocessor: postprocessor

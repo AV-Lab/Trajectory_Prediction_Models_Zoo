@@ -27,15 +27,14 @@ from training.config import build_config, parse_component_param_args
 from training.registry import (
     build_component,
     build_model,
-    fetch_component,
+    build_trainer,
     list_component_names,
 )
-from training.offline_trainer import OfflineTrainer
-from training.trainer import Trainer
 
 
 DEFAULT_COMPONENTS = {
     "model": "lstm_autoregressive",
+    "trainer": "auto",
     "dataloader": "track",
     "head": "point",
     "loss": "mse",
@@ -100,6 +99,12 @@ def build_parser():
         default=DEFAULT_COMPONENTS["model"],
         choices=list_component_names("model"),
         help=f"Model component name (default: {DEFAULT_COMPONENTS['model']}).",
+    )
+    parser.add_argument(
+        "--trainer",
+        default=DEFAULT_COMPONENTS["trainer"],
+        choices=["auto", *list_component_names("trainer")],
+        help="Training strategy component (default: selected by the model).",
     )
     parser.add_argument(
         "--dataloader",
@@ -220,11 +225,7 @@ def main(argv=None):
     """
     args, raw_component_params = parse_args(argv)
     cfg = build_config(args, raw_component_params, DEFAULT_COMPONENTS)
-    model_spec = fetch_component("model", cfg["model"]["name"])
-    training_strategy = model_spec.metadata.get(
-        "training_strategy",
-        "gradient",
-    )
+    trainer_name = cfg["trainer"]["name"]
 
     print("[train] building train dataset", flush=True)
     train_dataset = build_component("dataset", cfg["datasets"]["train"])
@@ -241,7 +242,7 @@ def main(argv=None):
         "dataloader",
         cfg["dataloader"],
         dataset=train_dataset,
-        shuffle=training_strategy != "offline",
+        shuffle=trainer_name != "offline",
     )
     val_loader = None
     if val_dataset is not None:
@@ -254,57 +255,15 @@ def main(argv=None):
 
     print("[train] building model", flush=True)
     model = build_model(cfg)
-
-    if training_strategy == "offline":
-        incompatible = [
-            name
-            for name in ("head", "loss", "optimizer", "scheduler")
-            if cfg.get(name) is not None
-        ]
-        if incompatible:
-            flags = ", ".join(f"--{name} none" for name in incompatible)
-            raise ValueError(
-                f"model/{model_spec.name} uses offline training; disable "
-                f"gradient components with: {flags}"
-            )
-
-        trainer = OfflineTrainer(
-            model=model,
-            train_cfg=cfg["training"],
-            checkpoint_cfg=cfg,
-            device=torch.device(cfg["training"]["device"]),
-        )
-        print("[train] starting offline training", flush=True)
-        trainer.fit(train_loader, val_loader)
-        return
-
-    if training_strategy != "gradient":
-        raise ValueError(
-            f"model/{model_spec.name} declares unknown training strategy "
-            f"{training_strategy!r}."
-        )
-
-    print("[train] building loss, optimizer, scheduler", flush=True)
-    criterion = build_component("loss", cfg["loss"])
-    optimizer = build_component("optimizer", cfg["optimizer"], model.parameters())
-    scheduler = build_component("scheduler", cfg["scheduler"], optimizer)
-
-    trainer = Trainer(
+    print(f"[train] building trainer strategy={trainer_name}", flush=True)
+    trainer = build_trainer(
+        cfg,
         model=model,
-        criterion=criterion,
-        optimizer=optimizer,
-        scheduler=scheduler,
-        train_cfg=cfg["training"],
-        checkpoint_cfg=cfg,
         device=torch.device(cfg["training"]["device"]),
     )
 
     print("[train] starting training", flush=True)
-    trainer.fit(
-        train_loader,
-        val_loader,
-        eval_every=cfg["training"]["eval_every"],
-    )
+    trainer.fit(train_loader, val_loader)
 
 
 if __name__ == "__main__":

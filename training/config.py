@@ -61,13 +61,19 @@ def build_config(args, raw_component_params, default_components):
         },
     }
 
+    model_spec = fetch_component("model", selected["model"])
+    if selected.get("trainer") == "auto":
+        selected["trainer"] = model_spec.metadata.get(
+            "default_trainer",
+            model_spec.metadata.get("training_strategy", "gradient"),
+        )
+
     component_params = _coerce_all_component_params(
         selected,
         raw_component_params,
         component_types,
     )
 
-    model_spec = fetch_component("model", selected["model"])
     head_spec = (
         None
         if is_none_component(selected["head"])
@@ -99,6 +105,22 @@ def build_config(args, raw_component_params, default_components):
         loss_name,
         raw_component_params.get("loss", {}),
     )
+    loss_spec = (
+        None if is_none_component(loss_name) else fetch_component("loss", loss_name)
+    )
+    if (
+        loss_spec is not None
+        and loss_spec.metadata.get("composite", False)
+        and "terms" not in loss_params
+    ):
+        objectives = model_spec.metadata.get("objectives", {})
+        default_terms = objectives.get(head_cfg["name"])
+        if default_terms is None:
+            raise ValueError(
+                f"model/{model_spec.name} has no default objective for "
+                f"head/{head_cfg['name']}; provide --loss.terms."
+            )
+        loss_params["terms"] = default_terms
 
     cfg = {
         "datasets": {
@@ -126,6 +148,10 @@ def build_config(args, raw_component_params, default_components):
             {"name": selected["dataloader"], "params": component_params["dataloader"]},
         ),
         "model": model_cfg,
+        "trainer": resolve_component_config(
+            "trainer",
+            {"name": selected["trainer"], "params": component_params["trainer"]},
+        ),
         "head": head_cfg,
         "loss": resolve_component_config(
             "loss",
@@ -303,6 +329,7 @@ def validate_compatibility(cfg):
     """
     names = {
         "model": _component_name(cfg["model"]),
+        "trainer": _component_name(cfg["trainer"]),
         "dataloader": _component_name(cfg["dataloader"]),
         "preprocessor": _component_name(cfg["preprocessor"]),
         "head": _component_name(cfg["head"]),
@@ -315,20 +342,43 @@ def validate_compatibility(cfg):
     }
 
     model_spec = fetch_component("model", names["model"])
+    declared_trainers = model_spec.compatibility.get("trainers")
+    default_trainer = model_spec.metadata.get(
+        "default_trainer",
+        model_spec.metadata.get("training_strategy", "gradient"),
+    )
+    if declared_trainers is None and names["trainer"] != default_trainer:
+        raise ValueError(
+            f"model/{model_spec.name} requires trainer={default_trainer!r}, "
+            f"got {names['trainer']!r}."
+        )
+    validate_compatible(model_spec, "trainers", names["trainer"], "trainer")
     validate_compatible(model_spec, "dataloaders", names["dataloader"], "dataloader")
     validate_compatible(model_spec, "preprocessors", names["preprocessor"], "preprocessor")
     validate_compatible(model_spec, "heads", names["head"], "head")
-    validate_compatible(model_spec, "losses", names["loss"], "loss")
+    loss_spec = (
+        None
+        if is_none_component(names["loss"])
+        else fetch_component("loss", names["loss"])
+    )
+    composite_loss = bool(
+        loss_spec is not None and loss_spec.metadata.get("composite", False)
+    )
+    if composite_loss:
+        _validate_composite_loss(
+            cfg["loss"], model_spec, names["head"], names["model"]
+        )
+    else:
+        validate_compatible(model_spec, "losses", names["loss"], "loss")
 
     dataloader_spec = fetch_component("dataloader", names["dataloader"])
     validate_compatible(dataloader_spec, "preprocessors", names["preprocessor"], "preprocessor")
 
-    if not is_none_component(names["head"]):
+    if not is_none_component(names["head"]) and not composite_loss:
         head_spec = fetch_component("head", names["head"])
         validate_compatible(head_spec, "losses", names["loss"], "loss")
 
-    if not is_none_component(names["loss"]):
-        loss_spec = fetch_component("loss", names["loss"])
+    if loss_spec is not None and not composite_loss:
         validate_compatible(loss_spec, "heads", names["head"], "head")
         validate_compatible(loss_spec, "models", names["model"], "model")
 
@@ -348,6 +398,19 @@ def validate_compatibility(cfg):
 
     _validate_map_compatibility(model_spec, dataloader_spec, names)
     _validate_interaction_compatibility(model_spec, names)
+
+
+def _validate_composite_loss(loss_cfg, model_spec, head_name, model_name):
+    """Validate every atomic term while keeping the composite model-agnostic."""
+    for term in loss_cfg["params"]["terms"]:
+        if not isinstance(term, dict) or "name" not in term:
+            raise ValueError("Every composite loss term must declare a name.")
+        atomic_spec = fetch_component("loss", term["name"])
+        if atomic_spec.metadata.get("composite", False):
+            raise ValueError("Nested composite losses are not supported.")
+        validate_compatible(model_spec, "losses", atomic_spec.name, "loss")
+        validate_compatible(atomic_spec, "heads", head_name, "head")
+        validate_compatible(atomic_spec, "models", model_name, "model")
 
 
 def _validate_map_compatibility(model_spec, dataloader_spec, names):

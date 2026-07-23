@@ -1,0 +1,13 @@
+component_type: loss
+name: weighted_sum
+aliases: []
+class_path: modules.losses.weighted_sum_loss.WeightedSumLoss
+description: Weighted composition of explicitly routed atomic losses.
+
+params:
+  terms: {type: list, required: true}
+
+compatibility: {}
+
+metadata:
+  composite: true

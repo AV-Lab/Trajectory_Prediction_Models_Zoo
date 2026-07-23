@@ -10,13 +10,16 @@ module only owns *how* an epoch runs and what gets saved.
 import os
 import torch
 
+from training.registry.builders import build_component, build_loss
+from training.trainers.base import BaseTrainer
+
 try:
     from tqdm.auto import tqdm
 except ImportError:
     tqdm = None
 
 
-class Trainer:
+class GradientTrainer(BaseTrainer):
     """
     Runs training/validation epochs and manages checkpointing.
 
@@ -67,6 +70,30 @@ class Trainer:
         self.best_val_loss = float("inf")
 
         os.makedirs(self.save_dir, exist_ok=True)
+
+    @classmethod
+    def from_config(cls, model, config, device):
+        """Build gradient components from the resolved training config."""
+        criterion = build_loss(config["loss"])
+        optimizer = build_component(
+            "optimizer",
+            config["optimizer"],
+            model.parameters(),
+        )
+        scheduler = build_component(
+            "scheduler",
+            config["scheduler"],
+            optimizer,
+        )
+        return cls(
+            model=model,
+            criterion=criterion,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            train_cfg=config["training"],
+            checkpoint_cfg=config,
+            device=device,
+        )
 
     def _move_to_device(self, value):
         """
@@ -319,7 +346,7 @@ class Trainer:
         Raises:
             ValueError: If `eval_every` is not positive.
         """
-        eval_every = int(eval_every)
+        eval_every = int(self.train_cfg.get("eval_every", eval_every))
         if eval_every <= 0:
             raise ValueError("eval_every must be positive.")
 

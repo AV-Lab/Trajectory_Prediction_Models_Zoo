@@ -5,8 +5,10 @@ import os
 
 import torch
 
+from training.trainers.base import BaseTrainer
 
-class OfflineTrainer:
+
+class OfflineTrainer(BaseTrainer):
     """Fit dataset-level estimators and save standard TRAJZOO checkpoints."""
 
     def __init__(self, model, train_cfg, checkpoint_cfg, device):
@@ -16,6 +18,27 @@ class OfflineTrainer:
         self.device = torch.device(device)
         self.save_dir = train_cfg["save_dir"]
         os.makedirs(self.save_dir, exist_ok=True)
+
+    @classmethod
+    def from_config(cls, model, config, device):
+        """Build an offline trainer after rejecting gradient-only components."""
+        incompatible = [
+            name
+            for name in ("head", "loss", "optimizer", "scheduler")
+            if config.get(name) is not None
+        ]
+        if incompatible:
+            flags = ", ".join(f"--{name} none" for name in incompatible)
+            raise ValueError(
+                "Offline training does not use gradient components; disable "
+                f"them with: {flags}"
+            )
+        return cls(
+            model=model,
+            train_cfg=config["training"],
+            checkpoint_cfg=config,
+            device=device,
+        )
 
     def save_checkpoint(self, filename, training_summary):
         """Save fitted model buffers and reconstruction configuration."""

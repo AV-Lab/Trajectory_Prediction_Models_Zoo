@@ -33,6 +33,7 @@ contracts:
   output: "one Gaussian trajectory mode plus decoded and marginal hidden-state diagnostics"
 
 compatibility:
+  trainers: [offline]
   dataloaders: [track]
   preprocessors: []
   postprocessors: []
@@ -51,5 +52,6 @@ metadata:
   output_representation: gaussian_covariance
   trainable: true
   training_strategy: offline
+  default_trainer: offline
   composition:
     components: {}

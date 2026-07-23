@@ -210,6 +210,57 @@ def build_head(head_cfg, input_dim, registry=None):
     )
 
 
+def build_loss(loss_cfg, registry=None):
+    """Build an atomic loss or a declarative weighted composition."""
+    if is_none_component(loss_cfg):
+        return None
+    registry = registry or _load_registry()
+    spec, resolved_cfg = _resolve_component("loss", loss_cfg, registry)
+    if not spec.metadata.get("composite", False):
+        return build_component("loss", resolved_cfg, registry=registry)
+
+    terms = []
+    for term in resolved_cfg["params"]["terms"]:
+        if not isinstance(term, dict):
+            raise TypeError("Each weighted loss term must be a mapping.")
+        missing = {"name", "key", "weight"} - set(term)
+        if missing:
+            raise ValueError(
+                f"Weighted loss term is missing: {', '.join(sorted(missing))}."
+            )
+        atomic_spec = fetch_component("loss", term["name"], registry=registry)
+        if atomic_spec.metadata.get("composite", False):
+            raise ValueError("Nested composite losses are not supported.")
+        terms.append(
+            {
+                "name": atomic_spec.name,
+                "key": term["key"],
+                "weight": term["weight"],
+                "loss": build_component(
+                    "loss",
+                    {"name": term["name"], "params": term.get("params", {})},
+                    registry=registry,
+                ),
+            }
+        )
+    target = import_from_path(spec.class_path)
+    return target(terms=terms)
+
+
+def build_trainer(cfg, model, device, registry=None):
+    """Build the model-selected trainer with its runtime dependencies."""
+    trainer_cfg = cfg.get("trainer")
+    if is_none_component(trainer_cfg):
+        raise ValueError("Training configuration does not select a trainer.")
+    registry = registry or _load_registry()
+    spec, _ = _resolve_component("trainer", trainer_cfg, registry)
+    target = import_from_path(spec.class_path)
+    factory = getattr(target, "from_config", None)
+    if callable(factory):
+        return factory(model=model, config=cfg, device=device)
+    return target(model=model, config=cfg, device=device)
+
+
 def build_model(cfg, registry=None):
     """
     Build a complete model from registry-declared composition metadata.
