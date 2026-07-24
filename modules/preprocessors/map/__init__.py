@@ -2,14 +2,12 @@
 # -*- coding: utf-8 -*-
 
 from .base import BaseMapFeaturePreprocessor, MapCropConfig
-from .multi_lane import MultiLanePreprocessor
-from .single_lane import SingleLanePreprocessor
+from .simple_route import SimpleRoutePreprocessor
 from .vectornet_style import VectorNetPreprocessor
 
 __all__ = [
     "BaseMapFeaturePreprocessor",
     "MapCropConfig",
-    "MultiLanePreprocessor",
-    "SingleLanePreprocessor",
+    "SimpleRoutePreprocessor",
     "VectorNetPreprocessor",
 ]

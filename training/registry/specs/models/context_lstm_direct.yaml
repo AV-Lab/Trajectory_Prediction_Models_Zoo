@@ -2,7 +2,7 @@ component_type: model
 name: context_lstm_direct
 aliases: []
 class_path: models.neural.lstm.context_lstm.DirectContextLSTM
-description: Scene-centered direct LSTM producing K future hypotheses with static single-lane map context.
+description: Scene-centered direct LSTM producing K future hypotheses with static simple-route map context.
 
 params:
   obs_len: {type: int, required: true}
@@ -17,7 +17,7 @@ params:
   decoder_num_layers: {type: int, default: 2}
 
 contracts:
-  training_input: "scene-layout loader batch with single-lane map data"
+  training_input: "scene-layout loader batch with simple-route map data"
   inference_input: "one raw scene sample containing objects and map_data"
   output: "pred_trajs [B,N,K,pred_len,2] plus mode confidence logits [B,N,K]"
 
@@ -27,8 +27,8 @@ compatibility:
   heads: [point]
   losses: [multimodal_min_k]
   map:
-    preprocessors: [single_lane]
-    encoders: [single_lane]
+    preprocessors: [simple_route]
+    encoders: [simple_route]
   interaction:
     preprocessors: []
     encoders: []

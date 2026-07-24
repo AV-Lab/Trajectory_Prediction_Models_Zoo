@@ -1,0 +1,19 @@
+component_type: map_encoder
+name: simple_route
+class_path: models.components.map.simple_route_encoder.SimpleRouteEncoder
+description: Encodes K ranked fixed-size target-local routes while preserving point and route order.
+
+params:
+  embedding_dim: {type: int, default: 32}
+  num_points: {type: int, default: 20}
+  num_routes: {type: int, default: 1}
+  hidden_dim: {type: any, default: null}
+  num_layers: {type: int, default: 2}
+  dropout: {type: float, default: 0.0}
+
+compatibility:
+  map:
+    preprocessors: [simple_route]
+
+metadata:
+  allow_extra_params: false

@@ -120,22 +120,6 @@ def _append_geometry(polylines, item):
         polylines.append(points)
 
 
-def _append_stop_sign(polylines, item):
-    if isinstance(item, dict):
-        point = item.get("position") or item.get("point") or item.get("center")
-    else:
-        point = item
-
-    point = np.asarray(point, dtype=np.float32).reshape(-1) if point is not None else None
-    if point is None or point.shape[0] < 2 or not np.isfinite(point[:2]).all():
-        return
-
-    x, y = point[:2]
-    radius = 1.2
-    polylines.append(np.asarray([[x - radius, y], [x + radius, y]], dtype=np.float32))
-    polylines.append(np.asarray([[x, y - radius], [x, y + radius]], dtype=np.float32))
-
-
 class BaseMapFeaturePreprocessor(ABC):
     """
     Base class for target-local map feature builders.
@@ -319,45 +303,6 @@ class BaseMapFeaturePreprocessor(ABC):
         directions[:-1] = unit
         directions[-1] = unit[-1]
         return directions.astype(np.float32)
-
-    @staticmethod
-    def lane_offset_alignment(local_points):
-        """
-        Compute the query's situatedness relative to a target-local lane.
-
-        Both quantities are measured at the query (origin of the local frame,
-        which is the agent's current position facing +x):
-            - lateral offset: signed cross-track distance to the nearest point of
-              the lane (positive = lane is to the query's left).
-            - heading alignment: cosine of the angle between the query's forward
-              axis (+x) and the lane's tangent at that nearest point (1 = aligned,
-              0 = perpendicular, -1 = opposing).
-
-        Args:
-            local_points (np.ndarray): Lane points in the query's local frame
-                [M, 2].
-
-        Returns:
-            np.ndarray: [lateral_offset, heading_alignment], shape [2].
-        """
-        local_points = np.asarray(local_points, dtype=np.float32)
-        if local_points.shape[0] < 1:
-            return np.zeros(2, dtype=np.float32)
-
-        distances = np.linalg.norm(local_points, axis=-1)
-        nearest = int(np.argmin(distances))
-
-        # Lateral offset: the local-y of the nearest lane point (query is at
-        # origin), so a positive value means the lane sits to the query's left.
-        lateral_offset = float(local_points[nearest, 1])
-
-        # Heading alignment: cosine between +x and the lane tangent at nearest.
-        directions = BaseMapFeaturePreprocessor.polyline_directions(local_points)
-        tangent = directions[nearest]
-        norm = float(np.linalg.norm(tangent))
-        heading_alignment = float(tangent[0] / norm) if norm > 1.0e-6 else 0.0
-
-        return np.asarray([lateral_offset, heading_alignment], dtype=np.float32)
 
     def _sample_polyline(self, points):
         points = as_xy_array(points)

@@ -46,7 +46,7 @@ class _BaseContextLSTM(BaseModel):
     Shared scene-level LSTM-with-map base for the context LSTM family.
 
     This family-internal base owns everything the autoregressive and direct
-    context models share: scene-layout preprocessing (including single-lane map
+    context models share: scene-layout preprocessing (including simple-route map
     features), the motion encoder, the end map fusion, postprocessing, and
     inference. Only the decoder differs between subclasses, and (by design) the
     decoder belongs to the model, so each subclass implements its own `forward`.
@@ -92,6 +92,27 @@ class _BaseContextLSTM(BaseModel):
         self.map_encoder = map_encoder
         self.map_preprocessor = map_preprocessor
         self.output_dim = prediction_head.output_dim
+
+        map_num_points = getattr(map_encoder, "num_points", None)
+        preprocessor_num_points = getattr(map_preprocessor, "num_points", None)
+        if (
+            map_num_points is not None
+            and preprocessor_num_points is not None
+            and int(map_num_points) != int(preprocessor_num_points)
+        ):
+            raise ValueError(
+                "map_encoder.num_points must match map_preprocessor.num_points."
+            )
+        map_num_routes = getattr(map_encoder, "num_routes", None)
+        preprocessor_num_routes = getattr(map_preprocessor, "num_routes", None)
+        if (
+            map_num_routes is not None
+            and preprocessor_num_routes is not None
+            and int(map_num_routes) != int(preprocessor_num_routes)
+        ):
+            raise ValueError(
+                "map_encoder.num_routes must match map_preprocessor.num_routes."
+            )
 
         self.input_embedding = nn.Sequential(
             nn.Linear(self.input_dim, self.embedding_dim),
@@ -155,6 +176,7 @@ class _BaseContextLSTM(BaseModel):
         batch_size = len(scenes)
         max_agents = max(max((len(objects) for objects in scenes), default=0), 1)
         num_points = int(getattr(self.map_preprocessor, "num_points", 20))
+        num_routes = int(getattr(self.map_preprocessor, "num_routes", 1))
 
         obs_traj = torch.zeros(batch_size, max_agents, self.obs_len, self.input_dim)
         obs_disp = torch.zeros(batch_size, max_agents, self.obs_len - 1, self.input_dim)
@@ -166,9 +188,12 @@ class _BaseContextLSTM(BaseModel):
         agent_mask = torch.zeros(batch_size, max_agents, dtype=torch.bool)
         target_agent = torch.zeros(batch_size, max_agents, dtype=torch.bool)
 
-        lane_points = torch.zeros(batch_size, max_agents, num_points, 4)
-        lane_offset = torch.zeros(batch_size, max_agents, 2)
-        lane_mask = torch.zeros(batch_size, max_agents, dtype=torch.bool)
+        routes = torch.zeros(
+            batch_size, max_agents, num_routes, num_points, 4
+        )
+        route_mask = torch.zeros(
+            batch_size, max_agents, num_routes, dtype=torch.bool
+        )
 
         for scene_index, objects in enumerate(scenes):
             for agent_index, obj in enumerate(objects):
@@ -195,7 +220,7 @@ class _BaseContextLSTM(BaseModel):
                     future_mask[scene_index, agent_index] = processed["future_mask"]
 
             self._fill_scene_map(
-                scene_index, objects, samples, lane_points, lane_offset, lane_mask
+                scene_index, objects, samples, routes, route_mask
             )
 
         model_input = {
@@ -205,9 +230,8 @@ class _BaseContextLSTM(BaseModel):
             "agent_mask": agent_mask,
             "last_position": last_position,
             "target_agent": target_agent,
-            "lane_points": lane_points,
-            "lane_offset": lane_offset,
-            "lane_mask": lane_mask,
+            "routes": routes,
+            "route_mask": route_mask,
             "pred_len": self.pred_len,
         }
         model_output = {
@@ -241,16 +265,15 @@ class _BaseContextLSTM(BaseModel):
         }
         return model_batch
 
-    def _fill_scene_map(self, scene_index, objects, samples, lane_points, lane_offset, lane_mask):
+    def _fill_scene_map(self, scene_index, objects, samples, routes, route_mask):
         """
-        Compute and place single-lane map features for one scene, if available.
+        Compute and place simple-route map features for one scene, if available.
 
         Args:
             scene_index (int): Scene index within the batch.
             objects (list): Raw objects of the scene (order preserved).
             samples (list): Optional raw samples providing map_data.
-            lane_points, lane_offset, lane_mask (torch.Tensor): Padded map tensors
-                to fill in place.
+            routes, route_mask (torch.Tensor): Padded map tensors to fill in place.
         """
         if self.map_preprocessor is None:
             return
@@ -260,10 +283,9 @@ class _BaseContextLSTM(BaseModel):
             return
 
         features = self.map_preprocessor.process_sample(sample, objects=objects)
-        num_agents = min(len(objects), int(features["lane_points"].shape[0]))
-        lane_points[scene_index, :num_agents] = features["lane_points"][:num_agents]
-        lane_offset[scene_index, :num_agents] = features["lane_offset"][:num_agents]
-        lane_mask[scene_index, :num_agents] = features["lane_mask"][:num_agents]
+        num_agents = min(len(objects), int(features["routes"].shape[0]))
+        routes[scene_index, :num_agents] = features["routes"][:num_agents]
+        route_mask[scene_index, :num_agents] = features["route_mask"][:num_agents]
 
     # ------------------------------------------------------------------ #
     # Shared encode + map fusion
@@ -274,8 +296,8 @@ class _BaseContextLSTM(BaseModel):
         into the final hidden state (end fusion).
 
         Args:
-            inputs (dict): Model input with obs_disp/obs_traj, lane_points,
-                lane_offset, lane_mask.
+            inputs (dict): Model input with obs_disp/obs_traj, routes and
+                route_mask.
 
         Returns:
             tuple: (fused_hidden, cell, batch_size, num_agents), where
@@ -294,9 +316,8 @@ class _BaseContextLSTM(BaseModel):
 
         # Map embedding once, per agent.
         map_embedding = self.map_encoder(
-            inputs["lane_points"],
-            lane_offset=inputs.get("lane_offset"),
-            lane_mask=inputs.get("lane_mask"),
+            inputs["routes"],
+            route_mask=inputs.get("route_mask"),
         )
         map_flat = map_embedding.reshape(batch_size * num_agents, -1)
 
