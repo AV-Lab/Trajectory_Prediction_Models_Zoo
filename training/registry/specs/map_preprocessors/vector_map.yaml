@@ -1,8 +1,8 @@
 component_type: map_preprocessor
-name: vectornet_style
-aliases: [vectornet]
-class_path: modules.preprocessors.map.VectorNetPreprocessor
-description: Builds directed, typed, target-centered map-vector polylines for a VectorNet local subgraph.
+name: vector_map
+aliases: []
+class_path: modules.preprocessors.map.VectorMapPreprocessor
+description: Builds directed, typed, target-centered map and optional agent polylines.
 
 params:
   max_vectors: {type: int, default: 20}
@@ -10,6 +10,7 @@ params:
   vector_spacing_m: {type: float, default: 1.0}
   front_radius_m: {type: float, default: 100.0}
   side_back_radius_m: {type: float, default: 30.0}
+  include_agent_polylines: {type: bool, default: false}
 
 contracts:
   input:
@@ -22,4 +23,4 @@ contracts:
       polyline_mask: "[N,M]"
       polyline_types: "[N,M]"
       map_positions: "[N,M,2]"
-    coordinates: "translated to the target origin without axis rotation"
+    coordinates: "map-only output preserves world axes; map-plus-agent output is target-heading aligned"

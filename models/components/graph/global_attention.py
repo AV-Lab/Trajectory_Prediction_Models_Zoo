@@ -7,8 +7,8 @@ import torch
 import torch.nn as nn
 
 
-class VectorNetGlobalLayer(nn.Module):
-    """One masked, fully connected VectorNet attention layer."""
+class GlobalAttentionLayer(nn.Module):
+    """One masked, fully connected polyline self-attention layer."""
 
     def __init__(self, hidden_dim):
         super().__init__()
@@ -35,8 +35,8 @@ class VectorNetGlobalLayer(nn.Module):
         return context * token_mask.unsqueeze(-1).to(dtype=context.dtype)
 
 
-class VectorNetGlobalGraph(nn.Module):
-    """Stack fully connected global interaction layers over polyline tokens."""
+class GlobalAttentionGraph(nn.Module):
+    """Stack fully connected attention layers over scene-polyline tokens."""
 
     def __init__(self, hidden_dim=128, num_layers=1):
         super().__init__()
@@ -44,7 +44,7 @@ class VectorNetGlobalGraph(nn.Module):
         if num_layers <= 0:
             raise ValueError("num_layers must be positive.")
         self.layers = nn.ModuleList(
-            VectorNetGlobalLayer(hidden_dim) for _ in range(num_layers)
+            GlobalAttentionLayer(hidden_dim) for _ in range(num_layers)
         )
 
     def forward(self, tokens, token_mask):

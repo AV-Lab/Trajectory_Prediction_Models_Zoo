@@ -575,13 +575,13 @@ class Argoverse1Dataset(BaseTrajectoryDataset):
                 lanes.append({
                     "id": lane["id"],
                     "centerline": polyline[:, :2].tolist(),
-                    "predecessors": [],
-                    "successors": [],
-                    "left_neighbor": None,
-                    "right_neighbor": None,
-                    "is_intersection": None,
-                    "has_traffic_control": None,
-                    "turn_direction": None,
+                    "predecessors": lane["predecessors"],
+                    "successors": lane["successors"],
+                    "left_neighbor": lane["left_neighbor"],
+                    "right_neighbor": lane["right_neighbor"],
+                    "is_intersection": lane["is_intersection"],
+                    "has_traffic_control": lane["has_traffic_control"],
+                    "turn_direction": lane["turn_direction"],
                 })
                 if len(lanes) >= self.MAX_MAP_POLYLINES:
                     break
@@ -612,8 +612,9 @@ class Argoverse1Dataset(BaseTrajectoryDataset):
             vector_map_path (Path): Path to the city vector-map XML.
 
         Returns:
-            list[dict]: Lanes, each {"id", "polyline" (np.ndarray of [x, y])}.
-                Only ways with at least two resolvable nodes are kept.
+            list[dict]: Lane geometry, topology, neighbors, and semantic
+                attributes. Only ways with a lane id and at least two
+                resolvable nodes are kept.
         """
         tree = ET.parse(vector_map_path)
         root = tree.getroot()
@@ -626,10 +627,38 @@ class Argoverse1Dataset(BaseTrajectoryDataset):
             nodes[node_id] = (float(node.attrib["x"]), float(node.attrib["y"]))
 
         lanes = []
-        # TODO: parse AV1 lane semantics (turn_direction, is_intersection,
-        # has_traffic_control, predecessors/successors, neighbors) from the
-        # OSM XML tags/relations in a follow-up task.
+
+        def optional_id(value):
+            if value is None or str(value).strip().lower() == "none":
+                return None
+            return str(value)
+
+        def boolean(value):
+            if value is None or str(value).strip().lower() == "none":
+                return None
+            normalized = str(value).strip().lower()
+            if normalized == "true":
+                return True
+            if normalized == "false":
+                return False
+            raise ValueError(
+                f"Invalid boolean lane tag {value!r} in {vector_map_path}."
+            )
+
         for way in root.findall("way"):
+            lane_id = optional_id(
+                way.attrib.get("lane_id", way.attrib.get("id"))
+            )
+            if lane_id is None:
+                continue
+
+            tags = {}
+            for tag in way.findall("tag"):
+                key = tag.attrib.get("k")
+                value = tag.attrib.get("v")
+                if key is not None and value is not None:
+                    tags.setdefault(key, []).append(value)
+
             points = [
                 nodes[nd.attrib["ref"]]
                 for nd in way.findall("nd")
@@ -637,8 +666,43 @@ class Argoverse1Dataset(BaseTrajectoryDataset):
             ]
             if len(points) >= 2:
                 lanes.append({
-                    "id": way.attrib.get("id"),
+                    "id": lane_id,
                     "polyline": np.asarray(points, dtype=np.float32),
+                    "predecessors": [
+                        parsed
+                        for value in tags.get("predecessor", [])
+                        if (parsed := optional_id(value)) is not None
+                    ],
+                    "successors": [
+                        parsed
+                        for value in tags.get("successor", [])
+                        if (parsed := optional_id(value)) is not None
+                    ],
+                    "left_neighbor": optional_id(
+                        next(iter(tags.get("l_neighbor_id", [])), None)
+                    ),
+                    "right_neighbor": optional_id(
+                        next(iter(tags.get("r_neighbor_id", [])), None)
+                    ),
+                    "is_intersection": boolean(
+                        next(iter(tags.get("is_intersection", [])), None)
+                    ),
+                    "has_traffic_control": boolean(
+                        next(
+                            iter(tags.get("has_traffic_control", [])),
+                            None,
+                        )
+                    ),
+                    "turn_direction": (
+                        str(
+                            next(
+                                iter(tags.get("turn_direction", [])),
+                                "NONE",
+                            )
+                        )
+                        .strip()
+                        .lower()
+                    ),
                 })
         return lanes
 

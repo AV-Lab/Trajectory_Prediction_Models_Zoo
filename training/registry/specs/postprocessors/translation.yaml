@@ -15,7 +15,7 @@ contracts:
 
 compatibility:
   models: [gp, vectornet]
-  heads: [bivariate_gaussian]
+  heads: [point, gaussian, bivariate_gaussian]
 
 metadata:
   allow_extra_params: false

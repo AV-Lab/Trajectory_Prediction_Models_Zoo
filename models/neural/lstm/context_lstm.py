@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-from abc import abstractmethod
+import math
 
 import torch
 import torch.nn as nn
@@ -41,23 +41,8 @@ def _make_mlp(input_dim, output_dim, hidden_dim=None, num_layers=2, dropout=0.0)
     return nn.Sequential(*layers)
 
 
-class _BaseContextLSTM(BaseModel):
-    """
-    Shared scene-level LSTM-with-map base for the context LSTM family.
-
-    This family-internal base owns everything the autoregressive and direct
-    context models share: scene-layout preprocessing (including simple-route map
-    features), the motion encoder, the end map fusion, postprocessing, and
-    inference. Only the decoder differs between subclasses, and (by design) the
-    decoder belongs to the model, so each subclass implements its own `forward`.
-
-    The map is a STATIC per-agent context: it is encoded once and fused into the
-    final motion state (end fusion), never broadcast across observed timesteps.
-
-    Scene layout: batch["objects"] is a list of scenes, each a list of raw object
-    dicts. Objects with ``use_as_past=False`` are excluded before trajectory and
-    map preprocessing; the remaining agents are padded to the batch maximum.
-    """
+class ContextLSTM(BaseModel):
+    """Direct multimodal LSTM using attention over reusable map tokens."""
 
     def __init__(
         self,
@@ -70,16 +55,20 @@ class _BaseContextLSTM(BaseModel):
         hidden_dim=256,
         num_layers=2,
         dropout=0.0,
+        num_modes=6,
+        decoder_hidden_dim=None,
+        decoder_num_layers=2,
         preprocessor=None,
         map_preprocessor=None,
         postprocessor=None,
     ):
-        """Initialize the shared context-LSTM base. See class docstring."""
         super().__init__(preprocessor=preprocessor, postprocessor=postprocessor)
         if prediction_head is None:
-            raise ValueError(f"{type(self).__name__} requires a prediction_head.")
+            raise ValueError("ContextLSTM requires a prediction_head.")
         if map_encoder is None:
-            raise ValueError(f"{type(self).__name__} requires a map_encoder.")
+            raise ValueError("ContextLSTM requires a map_encoder.")
+        if map_preprocessor is None:
+            raise ValueError("ContextLSTM requires a map_preprocessor.")
 
         self.input_dim = int(input_dim)
         self.embedding_dim = int(embedding_dim)
@@ -126,38 +115,44 @@ class _BaseContextLSTM(BaseModel):
             dropout=self.dropout if self.num_layers > 1 else 0.0,
         )
 
-        map_dim = int(getattr(map_encoder, "embedding_dim", self.hidden_dim))
+        self.map_dim = int(
+            getattr(map_encoder, "embedding_dim", self.hidden_dim)
+        )
+        self.map_query = nn.Linear(self.hidden_dim, self.map_dim)
+        self.map_key = nn.Linear(self.map_dim + 2, self.map_dim)
         self.map_fusion = nn.Sequential(
-            nn.Linear(self.hidden_dim + map_dim, self.hidden_dim),
+            nn.Linear(self.hidden_dim + self.map_dim, self.hidden_dim),
             nn.ReLU(),
         )
 
-    # ------------------------------------------------------------------ #
-    # Preprocess (scene layout + map features)
-    # ------------------------------------------------------------------ #
+        self.num_modes = int(num_modes)
+        if self.num_modes < 1:
+            raise ValueError("num_modes must be at least 1.")
+
+        decoder_output_dim = self.num_modes * self.pred_len * self.hidden_dim
+        self.direct_decoder = _make_mlp(
+            input_dim=self.hidden_dim,
+            output_dim=decoder_output_dim,
+            hidden_dim=decoder_hidden_dim,
+            num_layers=decoder_num_layers,
+            dropout=self.dropout,
+        )
+        self.confidence_head = _make_mlp(
+            input_dim=self.hidden_dim,
+            output_dim=self.num_modes,
+            hidden_dim=decoder_hidden_dim,
+            num_layers=decoder_num_layers,
+            dropout=self.dropout,
+        )
+
     def preprocess(self, batch):
-        """
-        Arrange past-supervised objects from a scene-layout batch into padded
-        per-agent tensors plus map features.
-
-        Args:
-            batch (dict): Scene-layout loader batch; batch["objects"] is a list of
-                scenes (each a list of raw object dicts). Raw per-scene samples,
-                if present under batch["samples"], provide map_data.
-
-        Returns:
-            dict: Model batch with "input", "output", and "metadata".
-
-        Raises:
-            TypeError: If batch is not a dict.
-            ValueError: If the batch is not scene layout or no preprocessor is set.
-        """
+        """Build trajectory tensors and component-specific map tensors."""
         if not isinstance(batch, dict):
-            raise TypeError(f"{type(self).__name__}.preprocess expects a batch dict.")
+            raise TypeError("ContextLSTM.preprocess expects a batch dict.")
         if batch.get("layout") != "scene":
-            raise ValueError(f"{type(self).__name__} expects the scene dataloader layout.")
+            raise ValueError("ContextLSTM expects the scene dataloader layout.")
         if self.preprocessor is None:
-            raise ValueError(f"{type(self).__name__} requires a trajectory preprocessor.")
+            raise ValueError("ContextLSTM requires a trajectory preprocessor.")
 
         raw_scenes = batch.get("objects", [])
         selected_indices = [
@@ -175,8 +170,6 @@ class _BaseContextLSTM(BaseModel):
         samples = batch.get("samples", [])
         batch_size = len(scenes)
         max_agents = max(max((len(objects) for objects in scenes), default=0), 1)
-        num_points = int(getattr(self.map_preprocessor, "num_points", 20))
-        num_routes = int(getattr(self.map_preprocessor, "num_routes", 1))
 
         obs_traj = torch.zeros(batch_size, max_agents, self.obs_len, self.input_dim)
         obs_disp = torch.zeros(batch_size, max_agents, self.obs_len - 1, self.input_dim)
@@ -187,13 +180,6 @@ class _BaseContextLSTM(BaseModel):
         future_mask = torch.zeros(batch_size, max_agents, self.pred_len, dtype=torch.bool)
         agent_mask = torch.zeros(batch_size, max_agents, dtype=torch.bool)
         target_agent = torch.zeros(batch_size, max_agents, dtype=torch.bool)
-
-        routes = torch.zeros(
-            batch_size, max_agents, num_routes, num_points, 4
-        )
-        route_mask = torch.zeros(
-            batch_size, max_agents, num_routes, dtype=torch.bool
-        )
 
         for scene_index, objects in enumerate(scenes):
             for agent_index, obj in enumerate(objects):
@@ -219,9 +205,11 @@ class _BaseContextLSTM(BaseModel):
                     future_traj[scene_index, agent_index] = processed["future_traj"]
                     future_mask[scene_index, agent_index] = processed["future_mask"]
 
-            self._fill_scene_map(
-                scene_index, objects, samples, routes, route_mask
-            )
+        map_features = self._batch_map_features(
+            scenes=scenes,
+            samples=samples,
+            max_agents=max_agents,
+        )
 
         model_input = {
             "obs_traj": obs_traj,
@@ -230,8 +218,7 @@ class _BaseContextLSTM(BaseModel):
             "agent_mask": agent_mask,
             "last_position": last_position,
             "target_agent": target_agent,
-            "routes": routes,
-            "route_mask": route_mask,
+            "map_features": map_features,
             "pred_len": self.pred_len,
         }
         model_output = {
@@ -265,45 +252,107 @@ class _BaseContextLSTM(BaseModel):
         }
         return model_batch
 
-    def _fill_scene_map(self, scene_index, objects, samples, routes, route_mask):
+    def _batch_map_features(self, scenes, samples, max_agents):
         """
-        Compute and place simple-route map features for one scene, if available.
+        Batch the tensor dictionary emitted by any fixed-shape map preprocessor.
 
-        Args:
-            scene_index (int): Scene index within the batch.
-            objects (list): Raw objects of the scene (order preserved).
-            samples (list): Optional raw samples providing map_data.
-            routes, route_mask (torch.Tensor): Padded map tensors to fill in place.
+        Non-tensor diagnostic fields such as layer names and track ids remain
+        outside the model contract and are intentionally not batched.
         """
-        if self.map_preprocessor is None:
-            return
+        per_scene = []
+        tensor_keys = None
 
-        sample = samples[scene_index] if scene_index < len(samples) else {}
-        if not isinstance(sample, dict) or sample.get("map_data") is None:
-            return
+        for scene_index, objects in enumerate(scenes):
+            sample = samples[scene_index] if scene_index < len(samples) else {}
+            if not isinstance(sample, dict):
+                sample = {}
+            features = self.map_preprocessor.process_sample(
+                sample,
+                objects=objects,
+            )
+            tensor_features = {
+                key: value
+                for key, value in features.items()
+                if torch.is_tensor(value)
+            }
+            if not tensor_features:
+                raise ValueError(
+                    "Map preprocessor must return at least one tensor feature."
+                )
+            keys = tuple(sorted(tensor_features))
+            if tensor_keys is None:
+                tensor_keys = keys
+            elif keys != tensor_keys:
+                raise ValueError(
+                    "Map preprocessor tensor keys must be consistent across scenes."
+                )
+            per_scene.append(tensor_features)
 
-        features = self.map_preprocessor.process_sample(sample, objects=objects)
-        num_agents = min(len(objects), int(features["routes"].shape[0]))
-        routes[scene_index, :num_agents] = features["routes"][:num_agents]
-        route_mask[scene_index, :num_agents] = features["route_mask"][:num_agents]
+        if not per_scene:
+            raise ValueError("ContextLSTM cannot preprocess an empty scene batch.")
 
-    # ------------------------------------------------------------------ #
-    # Shared encode + map fusion
-    # ------------------------------------------------------------------ #
+        batched = {}
+        for key in tensor_keys:
+            reference = per_scene[0][key]
+            if reference.dim() < 1:
+                raise ValueError(
+                    f"Map feature {key!r} must begin with an agent dimension."
+                )
+            output = torch.zeros(
+                len(per_scene),
+                max_agents,
+                *reference.shape[1:],
+                dtype=reference.dtype,
+                device=reference.device,
+            )
+            for scene_index, features in enumerate(per_scene):
+                value = features[key]
+                if value.shape[1:] != reference.shape[1:]:
+                    raise ValueError(
+                        f"Map feature {key!r} has inconsistent trailing shape."
+                    )
+                count = min(max_agents, int(value.shape[0]))
+                output[scene_index, :count] = value[:count]
+            batched[key] = output
+        return batched
+
+    def _attend_map(self, motion_hidden, map_tokens, map_mask, map_positions):
+        """Pool a variable set of map tokens using the motion state as query."""
+        if map_tokens.dim() != 4 or map_tokens.size(-1) != self.map_dim:
+            raise ValueError(
+                f"map_tokens must have shape [B, N, P, {self.map_dim}]."
+            )
+        if map_mask.shape != map_tokens.shape[:-1]:
+            raise ValueError("map_mask must have shape [B, N, P].")
+        if map_positions.shape != (*map_tokens.shape[:-1], 2):
+            raise ValueError("map_positions must have shape [B, N, P, 2].")
+        if motion_hidden.shape != (
+            map_tokens.size(0),
+            map_tokens.size(1),
+            self.hidden_dim,
+        ):
+            raise ValueError("motion_hidden must have shape [B, N, H].")
+
+        map_mask = map_mask.to(device=map_tokens.device, dtype=torch.bool)
+        positions = map_positions.to(
+            device=map_tokens.device,
+            dtype=map_tokens.dtype,
+        )
+        query = self.map_query(motion_hidden).unsqueeze(-2)
+        keys = self.map_key(torch.cat([map_tokens, positions], dim=-1))
+        scores = (query * keys).sum(dim=-1) / math.sqrt(self.map_dim)
+        scores = scores.masked_fill(
+            ~map_mask,
+            torch.finfo(scores.dtype).min,
+        )
+        weights = torch.softmax(scores, dim=-1)
+        weights = weights * map_mask.to(dtype=weights.dtype)
+        weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1.0)
+        context = (weights.unsqueeze(-1) * map_tokens).sum(dim=-2)
+        return torch.nan_to_num(context), torch.nan_to_num(weights)
+
     def _encode_and_fuse(self, inputs):
-        """
-        Encode per-agent motion with the LSTM and fuse the static map embedding
-        into the final hidden state (end fusion).
-
-        Args:
-            inputs (dict): Model input with obs_disp/obs_traj, routes and
-                route_mask.
-
-        Returns:
-            tuple: (fused_hidden, cell, batch_size, num_agents), where
-                fused_hidden is [num_layers, B*N, H] with the top layer fused with
-                the map embedding, and cell is the encoder cell state.
-        """
+        """Encode motion, attend over map tokens, and fuse static context."""
         obs_input = inputs.get("obs_disp")
         if obs_input is None:
             obs_input = inputs["obs_traj"]
@@ -312,34 +361,59 @@ class _BaseContextLSTM(BaseModel):
         flat = obs_input.reshape(batch_size * num_agents, obs_input.shape[2], self.input_dim)
 
         embedded = self.input_embedding(flat)
-        _, (hidden, cell) = self.encoder(embedded)
+        _, (hidden, _) = self.encoder(embedded)
 
-        # Map embedding once, per agent.
-        map_embedding = self.map_encoder(
-            inputs["routes"],
-            route_mask=inputs.get("route_mask"),
+        map_features = inputs.get("map_features")
+        if not isinstance(map_features, dict):
+            raise TypeError("inputs['map_features'] must be a tensor dictionary.")
+        encoded_map = self.map_encoder(**map_features)
+        if not isinstance(encoded_map, tuple) or len(encoded_map) != 3:
+            raise TypeError(
+                "Map encoder must return (map_tokens, map_mask, map_positions)."
+            )
+        map_tokens, map_mask, map_positions = encoded_map
+        agent_mask = inputs.get("agent_mask")
+        if agent_mask is not None:
+            map_mask = map_mask & agent_mask.to(
+                device=map_mask.device,
+                dtype=torch.bool,
+            ).unsqueeze(-1)
+
+        top = hidden[-1].reshape(
+            batch_size,
+            num_agents,
+            self.hidden_dim,
         )
-        map_flat = map_embedding.reshape(batch_size * num_agents, -1)
-
-        # Fuse into the top-layer hidden state; keep lower layers unchanged.
-        top = hidden[-1]
-        fused_top = self.map_fusion(torch.cat([top, map_flat], dim=-1))
+        map_context, map_attention = self._attend_map(
+            top,
+            map_tokens,
+            map_mask,
+            map_positions,
+        )
+        fused_top = self.map_fusion(
+            torch.cat([top, map_context], dim=-1)
+        ).reshape(batch_size * num_agents, self.hidden_dim)
         fused_hidden = hidden.clone()
         fused_hidden[-1] = fused_top
 
-        return fused_hidden, cell, batch_size, num_agents
+        return fused_hidden, batch_size, num_agents, map_attention
 
-    @staticmethod
-    def _flatten_obs(inputs):
-        """Return the observed input tensor (prefers displacements)."""
-        obs_input = inputs.get("obs_disp")
-        if obs_input is None:
-            obs_input = inputs["obs_traj"]
-        return obs_input
+    @classmethod
+    def _move_to_device(cls, value, device):
+        """Recursively move nested model inputs to the model device."""
+        if torch.is_tensor(value):
+            return value.to(device)
+        if isinstance(value, dict):
+            return {
+                key: cls._move_to_device(item, device)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [cls._move_to_device(item, device) for item in value]
+        if isinstance(value, tuple):
+            return tuple(cls._move_to_device(item, device) for item in value)
+        return value
 
-    # ------------------------------------------------------------------ #
-    # Postprocess + predict (shared)
-    # ------------------------------------------------------------------ #
     def postprocess(self, raw_output, model_input):
         """Convert raw output to absolute trajectories via the postprocessor."""
         if self.postprocessor is None:
@@ -364,158 +438,26 @@ class _BaseContextLSTM(BaseModel):
         }
         model_batch = self.preprocess(batch)
         device = next(self.parameters()).device
-        model_input = {
-            key: (value.to(device) if torch.is_tensor(value) else value)
-            for key, value in model_batch["input"].items()
-        }
+        model_input = self._move_to_device(model_batch["input"], device)
         raw_output = self.forward(model_input)
         output = self.postprocess(raw_output, model_input)
-        if isinstance(output, dict):
-            return {
-                "trajectories": output["pred_trajs"],
-                "probabilities": output["confidences"],
-                "covariances": None,
-            }
-        return self._format_single_mode_prediction(output)
-
-    @staticmethod
-    def _format_single_mode_prediction(output):
-        """Interpret this model family's point or Gaussian head channels."""
-        if output.size(-1) not in {2, 4, 5}:
-            raise ValueError(
-                "Context LSTM prediction output must end in 2, 4, or 5 channels."
-            )
-
-        trajectories = output[..., :2].unsqueeze(-3)
-        covariances = None
-        if output.size(-1) == 4:
-            variance = torch.exp(output[..., 2:4].clamp(min=-20.0, max=20.0))
-            covariances = torch.cumsum(
-                torch.diag_embed(variance), dim=-3
-            ).unsqueeze(-4)
-        elif output.size(-1) == 5:
-            scale_x = torch.exp(output[..., 2].clamp(min=-20.0, max=20.0))
-            scale_y = torch.exp(output[..., 3].clamp(min=-20.0, max=20.0))
-            correlation = torch.tanh(output[..., 4])
-            step_covariance = torch.stack([
-                scale_x.square(),
-                correlation * scale_x * scale_y,
-                correlation * scale_x * scale_y,
-                scale_y.square(),
-            ], dim=-1).reshape(*output.shape[:-1], 2, 2)
-            covariances = torch.cumsum(step_covariance, dim=-3).unsqueeze(-4)
-
         return {
-            "trajectories": trajectories,
-            "probabilities": torch.ones(
-                trajectories.shape[:-2],
-                device=trajectories.device,
-                dtype=trajectories.dtype,
-            ),
-            "covariances": covariances,
+            "trajectories": output["pred_trajs"],
+            "probabilities": output["confidences"],
+            "covariances": None,
         }
 
-    @abstractmethod
     def forward(self, inputs):
-        """Decode a future trajectory. Implemented by each decoder subclass."""
-        raise NotImplementedError
-
-
-class AutoregressiveContextLSTM(_BaseContextLSTM):
-    """Scene LSTM with map context and a recurrent, step-by-step decoder."""
-
-    def __init__(self, *args, **kwargs):
-        """Initialize the autoregressive context model and its decoder LSTM."""
-        super().__init__(*args, **kwargs)
-        self.decoder_input_embedding = nn.Sequential(
-            nn.Linear(self.input_dim, self.embedding_dim),
-            nn.ReLU(),
-        )
-        self.decoder = nn.LSTM(
-            input_size=self.embedding_dim,
-            hidden_size=self.hidden_dim,
-            num_layers=self.num_layers,
-            batch_first=True,
-            dropout=self.dropout if self.num_layers > 1 else 0.0,
-        )
-
-    def forward(self, inputs):
-        """
-        Decode step by step from the map-fused state.
-
-        Args:
-            inputs (dict): Model input (obs, map features, pred_len).
-
-        Returns:
-            torch.Tensor: Raw output [B, N, pred_len, output_dim].
-        """
-        pred_len = int(inputs.get("pred_len", self.pred_len))
-        hidden, cell, batch_size, num_agents = self._encode_and_fuse(inputs)
-
-        obs_input = self._flatten_obs(inputs)
-        decoder_input = obs_input[..., -1, :].reshape(batch_size * num_agents, self.input_dim)
-
-        predictions = []
-        for _ in range(pred_len):
-            embedded = self.decoder_input_embedding(decoder_input).unsqueeze(1)
-            decoder_features, (hidden, cell) = self.decoder(embedded, (hidden, cell))
-            raw_step = self.prediction_head(decoder_features.squeeze(1))
-            predictions.append(raw_step)
-            decoder_input = self.prediction_head.position(raw_step)
-
-        raw = torch.stack(predictions, dim=-2)
-        return raw.reshape(batch_size, num_agents, *raw.shape[1:])
-
-
-class DirectContextLSTM(_BaseContextLSTM):
-    """Scene LSTM with map context and a direct MLP decoder producing K modes."""
-
-    def __init__(
-        self,
-        *args,
-        num_modes=6,
-        decoder_hidden_dim=None,
-        decoder_num_layers=2,
-        **kwargs,
-    ):
-        """Initialize the direct context model and its MLP decoder."""
-        super().__init__(*args, **kwargs)
-        self.num_modes = int(num_modes)
-        if self.num_modes < 1:
-            raise ValueError("num_modes must be at least 1.")
-
-        decoder_output_dim = self.num_modes * self.pred_len * self.hidden_dim
-        self.direct_decoder = _make_mlp(
-            input_dim=self.hidden_dim,
-            output_dim=decoder_output_dim,
-            hidden_dim=decoder_hidden_dim,
-            num_layers=decoder_num_layers,
-            dropout=self.dropout,
-        )
-        self.confidence_head = _make_mlp(
-            input_dim=self.hidden_dim,
-            output_dim=self.num_modes,
-            hidden_dim=decoder_hidden_dim,
-            num_layers=decoder_num_layers,
-            dropout=self.dropout,
-        )
-
-    def forward(self, inputs):
-        """
-        Decode K future hypotheses directly from the map-fused latent.
-
-        Args:
-            inputs (dict): Model input (obs, map features, pred_len).
-
-        Returns:
-            dict: {"pred_trajs" [B, N, K, pred_len, 2], "conf_logits" [B, N, K],
-                "confidences" [B, N, K]}.
-        """
+        """Decode K future hypotheses directly from the map-fused state."""
         pred_len = int(inputs.get("pred_len", self.pred_len))
         if pred_len != self.pred_len:
-            raise ValueError("DirectContextLSTM pred_len must match its configured horizon.")
+            raise ValueError(
+                "ContextLSTM pred_len must match its configured horizon."
+            )
 
-        hidden, _, batch_size, num_agents = self._encode_and_fuse(inputs)
+        hidden, batch_size, num_agents, map_attention = (
+            self._encode_and_fuse(inputs)
+        )
         latent = hidden[-1]  # [B*N, H], already map-fused
 
         features = self.direct_decoder(latent).view(
@@ -531,4 +473,5 @@ class DirectContextLSTM(_BaseContextLSTM):
             "pred_trajs": _restore(pred_trajs),
             "conf_logits": _restore(conf_logits),
             "confidences": _restore(torch.softmax(conf_logits, dim=-1)),
+            "map_attention": map_attention,
         }

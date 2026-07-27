@@ -18,4 +18,4 @@ contracts:
 compatibility:
   preprocessors: [displacement, relative_position]
   map:
-    preprocessors: [simple_route, vectornet_style]
+    preprocessors: [simple_route, vector_map]

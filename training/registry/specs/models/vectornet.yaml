@@ -7,7 +7,6 @@ params:
   obs_len: {type: int, required: true}
   pred_len: {type: int, required: true}
   hidden_dim: {type: int, default: 128}
-  num_local_layers: {type: int, default: 3}
   num_global_layers: {type: int, default: 1}
   decoder_hidden_dim: {type: int, default: 128}
   decoder_num_layers: {type: int, default: 2}
@@ -16,18 +15,18 @@ params:
 contracts:
   training_input: "scene-layout batch with target-relative agent vectors and vectorized map data"
   inference_input: "one raw scene sample containing objects and map_data"
-  output: "trajectory [B,N,pred_len,5] plus masked node-reconstruction tensors"
+  output: "head-specific trajectory [B,N,pred_len,C] plus masked node-reconstruction tensors"
 
 compatibility:
   trainers: [gradient]
   dataloaders: [scene]
   preprocessors: [relative_position]
-  heads: [bivariate_gaussian]
-  losses: [bivariate_nll, node_reconstruction]
+  heads: [point, gaussian, bivariate_gaussian]
+  losses: [mse, nll, bivariate_nll, node_reconstruction]
   postprocessors: [translation]
   map:
-    preprocessors: [vectornet_style]
-    encoders: [vectornet_style]
+    preprocessors: [vector_map]
+    encoders: [vector_map]
   interaction:
     preprocessors: []
     encoders: []
@@ -36,6 +35,16 @@ metadata:
   allow_extra_params: false
   requires_checkpoint: true
   default_trainer: gradient
+  objectives:
+    point:
+      - {name: mse, key: trajectory, weight: 1.0}
+      - {name: node_reconstruction, key: node_reconstruction, weight: 1.0}
+    gaussian:
+      - {name: nll, key: trajectory, weight: 1.0}
+      - {name: node_reconstruction, key: node_reconstruction, weight: 1.0}
+    bivariate_gaussian:
+      - {name: bivariate_nll, key: trajectory, weight: 1.0}
+      - {name: node_reconstruction, key: node_reconstruction, weight: 1.0}
   composition:
     head:
       constructor_arg: prediction_head

@@ -1,8 +1,8 @@
 component_type: model
-name: context_lstm_autoregressive
+name: vectornet_lstm
 aliases: []
-class_path: models.neural.lstm.context_lstm.AutoregressiveContextLSTM
-description: Scene-centered autoregressive LSTM with static simple-route map context.
+class_path: models.sota.vectornet_lstm.VectorNetLSTM
+description: LSTM motion encoder with VectorNet-style map encoding and global agent interaction.
 
 params:
   obs_len: {type: int, required: true}
@@ -12,20 +12,26 @@ params:
   hidden_dim: {type: int, default: 256}
   num_layers: {type: int, default: 2}
   dropout: {type: float, default: 0.0}
+  num_modes: {type: int, default: 6}
+  num_interaction_layers: {type: int, default: 1}
+  decoder_hidden_dim: {type: any, default: null}
+  decoder_num_layers: {type: int, default: 2}
 
 contracts:
-  training_input: "scene-layout loader batch with simple-route map data"
+  training_input: "scene-layout batch with agent histories and vectorized map data"
   inference_input: "one raw scene sample containing objects and map_data"
-  output: "head-defined trajectory representation [B,N,pred_len,C]"
+  output: "pred_trajs [B,N,K,pred_len,2], confidence logits [B,N,K], and map attention [B,N,P]"
 
 compatibility:
+  trainers: [gradient]
   dataloaders: [scene]
   preprocessors: [displacement]
-  heads: [point, gaussian, bivariate_gaussian]
-  losses: [mse, nll, bivariate_nll]
+  heads: [point]
+  losses: [multimodal_min_k]
+  postprocessors: [trajectory]
   map:
-    preprocessors: [simple_route]
-    encoders: [simple_route]
+    preprocessors: [vector_map]
+    encoders: [vector_map]
   interaction:
     preprocessors: []
     encoders: []
@@ -33,6 +39,7 @@ compatibility:
 metadata:
   allow_extra_params: false
   requires_checkpoint: true
+  default_trainer: gradient
   composition:
     head:
       constructor_arg: prediction_head

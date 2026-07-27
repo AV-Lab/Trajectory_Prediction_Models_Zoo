@@ -4,7 +4,7 @@
 from .base import MapEncoder, PolylineMLPEncoder
 from .local_subgraph import LocalSubgraph, LocalSubgraphLayer
 from .simple_route_encoder import SimpleRouteEncoder
-from .vectornet_style_encoder import VectorNetStyleEncoder
+from .vector_map_encoder import VectorMapEncoder
 
 __all__ = [
     "MapEncoder",
@@ -12,5 +12,5 @@ __all__ = [
     "LocalSubgraph",
     "LocalSubgraphLayer",
     "SimpleRouteEncoder",
-    "VectorNetStyleEncoder",
+    "VectorMapEncoder",
 ]
