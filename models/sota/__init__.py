@@ -2,5 +2,6 @@
 # -*- coding: utf-8 -*-
 
 from .social_lstm import SocialLSTM
+from .vectornet import VectorNetModel
 
-__all__ = ["SocialLSTM"]
+__all__ = ["SocialLSTM", "VectorNetModel"]

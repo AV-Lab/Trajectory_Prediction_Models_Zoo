@@ -14,8 +14,8 @@ contracts:
     prediction: absolute_position_tensor_or_dict
 
 compatibility:
-  models: [gp]
-  heads: []
+  models: [gp, vectornet]
+  heads: [bivariate_gaussian]
 
 metadata:
   allow_extra_params: false

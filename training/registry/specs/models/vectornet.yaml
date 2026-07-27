@@ -1,0 +1,47 @@
+component_type: model
+name: vectornet
+class_path: models.sota.vectornet.VectorNetModel
+description: Complete VectorNet with agent/map local subgraphs, a global graph, and node reconstruction.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  hidden_dim: {type: int, default: 128}
+  num_local_layers: {type: int, default: 3}
+  num_global_layers: {type: int, default: 1}
+  decoder_hidden_dim: {type: int, default: 128}
+  decoder_num_layers: {type: int, default: 2}
+  node_mask_probability: {type: float, default: 0.1}
+
+contracts:
+  training_input: "scene-layout batch with target-relative agent vectors and vectorized map data"
+  inference_input: "one raw scene sample containing objects and map_data"
+  output: "trajectory [B,N,pred_len,5] plus masked node-reconstruction tensors"
+
+compatibility:
+  trainers: [gradient]
+  dataloaders: [scene]
+  preprocessors: [relative_position]
+  heads: [bivariate_gaussian]
+  losses: [bivariate_nll, node_reconstruction]
+  postprocessors: [translation]
+  map:
+    preprocessors: [vectornet_style]
+    encoders: [vectornet_style]
+  interaction:
+    preprocessors: []
+    encoders: []
+
+metadata:
+  allow_extra_params: false
+  requires_checkpoint: true
+  default_trainer: gradient
+  composition:
+    head:
+      constructor_arg: prediction_head
+      input_dim_from: hidden_dim
+    components:
+      preprocessor: preprocessor
+      postprocessor: postprocessor
+      map_preprocessor: map_preprocessor
+      map_encoder: map_encoder

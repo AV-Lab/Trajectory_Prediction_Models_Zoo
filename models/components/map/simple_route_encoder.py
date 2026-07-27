@@ -8,18 +8,21 @@ from .base import MapEncoder, build_mlp
 
 class SimpleRouteEncoder(MapEncoder):
     """
-    Encode K ranked target-local routes per agent into one map embedding.
+    Encode K ranked target-centered routes into independent map tokens.
 
     Each fixed-size route is flattened in point order and encoded by a shared
-    MLP. For K > 1, ranked route embeddings and their mask are fused by a second
-    MLP. Agents without a route are zeroed via route_mask.
+    MLP. Route tokens remain separate so downstream models can choose their own
+    aggregation or fusion strategy. Invalid routes produce zero tokens and
+    positions.
 
     Expected inputs:
         routes ([B, N, K, M, 4]): Ranked routes as [x, y, dx, dy].
         route_mask ([B, N, K]): True where a route was found.
 
     Returns:
-        map_embedding ([B, N, D]): One map-context embedding per agent.
+        map_tokens ([B, N, K, D]): One token per route.
+        map_mask ([B, N, K]): True for valid route tokens.
+        map_positions ([B, N, K, 2]): Mean target-centered route position.
     """
 
     #: Per-point route feature dimension (x, y, dx, dy).
@@ -66,23 +69,9 @@ class SimpleRouteEncoder(MapEncoder):
             dropout=dropout,
         )
 
-        # K=1 intentionally has no fusion module, preserving the current
-        # single-route architecture and checkpoint parameter keys.
-        self.route_fusion = (
-            build_mlp(
-                input_dim=self.num_routes * embedding_dim + self.num_routes,
-                hidden_dim=embedding_dim,
-                output_dim=embedding_dim,
-                num_layers=2,
-                dropout=dropout,
-            )
-            if self.num_routes > 1
-            else None
-        )
-
     def forward(self, routes, route_mask=None):
         """
-        Encode ranked route features into a per-agent map embedding.
+        Encode ranked route features into per-route map tokens.
 
         Args:
             routes (torch.Tensor): [B, N, K, M, 4] route features. For backward
@@ -90,7 +79,10 @@ class SimpleRouteEncoder(MapEncoder):
             route_mask (torch.Tensor or None): [B, N, K] validity mask.
 
         Returns:
-            torch.Tensor: [B, N, D] map embedding, zeroed where no route exists.
+            tuple:
+                map_tokens: [B, N, K, D], zeroed for invalid routes.
+                map_mask: [B, N, K] boolean validity mask.
+                map_positions: [B, N, K, 2], zeroed for invalid routes.
 
         Raises:
             ValueError: If routes or route_mask have the wrong shape.
@@ -118,22 +110,26 @@ class SimpleRouteEncoder(MapEncoder):
         elif route_mask.shape != routes.shape[:3]:
             raise ValueError("route_mask must have shape [B, N, K].")
 
-        ordered_routes = routes.flatten(start_dim=-2)
+        route_mask = route_mask.to(device=routes.device, dtype=torch.bool)
+        finite_routes = torch.isfinite(routes).all(dim=-1).all(dim=-1)
+        map_mask = route_mask & finite_routes
+        safe_routes = torch.where(
+            map_mask[..., None, None],
+            routes,
+            torch.zeros_like(routes),
+        )
+
+        ordered_routes = safe_routes.flatten(start_dim=-2)
         route_embeddings = self.lane_mlp(ordered_routes)
-        float_mask = route_mask.to(
+        float_mask = map_mask.to(
             device=route_embeddings.device,
             dtype=route_embeddings.dtype,
         )
-        route_embeddings = route_embeddings * float_mask.unsqueeze(-1)
-
-        if self.route_fusion is None:
-            map_embedding = route_embeddings.squeeze(-2)
-        else:
-            ranked_routes = route_embeddings.flatten(start_dim=-2)
-            fusion_input = torch.cat([ranked_routes, float_mask], dim=-1)
-            map_embedding = self.route_fusion(fusion_input)
-
-        has_route = route_mask.any(dim=-1, keepdim=True).to(
-            dtype=map_embedding.dtype
+        map_tokens = torch.nan_to_num(
+            route_embeddings * float_mask.unsqueeze(-1)
         )
-        return torch.nan_to_num(map_embedding * has_route)
+        map_positions = safe_routes[..., :2].mean(dim=-2)
+        map_positions = torch.nan_to_num(
+            map_positions * float_mask.unsqueeze(-1)
+        )
+        return map_tokens, map_mask, map_positions

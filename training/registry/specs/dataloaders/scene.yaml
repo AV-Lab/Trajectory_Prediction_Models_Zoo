@@ -16,6 +16,6 @@ contracts:
     input_shape: [batch, agents, time, xy]
 
 compatibility:
-  preprocessors: [displacement]
+  preprocessors: [displacement, relative_position]
   map:
     preprocessors: [simple_route, vectornet_style]

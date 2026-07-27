@@ -4,7 +4,7 @@
 import torch
 import torch.nn as nn
 
-from ...components.interaction import SocialPooling
+from ..components.interaction import SocialPooling
 from modules.preprocessors.interaction import HiddenStateGridPreprocessor
 from training.registry import fetch_component
 

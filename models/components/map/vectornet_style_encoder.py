@@ -4,82 +4,145 @@
 import torch
 import torch.nn as nn
 
-from .base import MapEncoder, PolylineMLPEncoder, build_mlp
+from modules.preprocessors.map.base import MAP_LAYER_KEYS
+
+from .base import MapEncoder
+from .local_subgraph import LocalSubgraph
 
 
 class VectorNetStyleEncoder(MapEncoder):
     """
-    Minimal VectorNet-style map encoder.
+    Encode map polylines with the VectorNet local subgraph.
 
-    This is not an exact VectorNet reproduction. It first encodes each local
-    polyline independently, then applies a lightweight attention layer over
-    the polyline embeddings to produce one map embedding per target agent.
-
-    Expected inputs:
-        map_polylines: [B, N, P, M, F]
-        polyline_mask: [B, N, P]
-        point_mask: optional [B, N, P, M]
-
-    Returns:
-        map_embedding: [B, N, D]
+    The encoder returns one independent token per map polyline. It intentionally
+    contains no map-level pooling, global interaction graph, attention, fusion,
+    decoder, or node-reconstruction objective.
     """
 
     def __init__(
         self,
-        input_dim=2,
-        embedding_dim=32,
-        polyline_embedding_dim=None,
-        hidden_dim=None,
-        num_layers=2,
+        input_dim=4,
+        embedding_dim=128,
+        type_embedding_dim=16,
+        num_polyline_types=len(MAP_LAYER_KEYS),
+        num_layers=3,
         dropout=0.0,
-        point_pooling="max",
     ):
         super().__init__()
-
-        if polyline_embedding_dim is None:
-            polyline_embedding_dim = embedding_dim
-        if hidden_dim is None:
-            hidden_dim = embedding_dim
-
         self.input_dim = int(input_dim)
         self.embedding_dim = int(embedding_dim)
-        self.polyline_encoder = PolylineMLPEncoder(
-            input_dim=input_dim,
-            embedding_dim=polyline_embedding_dim,
-            hidden_dim=hidden_dim,
+        self.type_embedding_dim = int(type_embedding_dim)
+        self.num_polyline_types = int(num_polyline_types)
+
+        if self.input_dim <= 0:
+            raise ValueError("input_dim must be positive.")
+        if self.type_embedding_dim <= 0:
+            raise ValueError("type_embedding_dim must be positive.")
+        if self.num_polyline_types <= 0:
+            raise ValueError("num_polyline_types must be positive.")
+
+        self.type_embedding = nn.Embedding(
+            self.num_polyline_types,
+            self.type_embedding_dim,
+        )
+        self.local_subgraph = LocalSubgraph(
+            input_dim=self.input_dim + self.type_embedding_dim,
+            output_dim=self.embedding_dim,
             num_layers=num_layers,
             dropout=dropout,
-            pooling=point_pooling,
-        )
-        self.attention_score = nn.Linear(polyline_embedding_dim, 1)
-        self.global_mlp = build_mlp(
-            input_dim=polyline_embedding_dim,
-            hidden_dim=hidden_dim,
-            output_dim=embedding_dim,
-            num_layers=num_layers,
-            dropout=dropout,
         )
 
-    def forward(self, map_polylines, polyline_mask, point_mask=None):
-        if map_polylines.dim() != 5 or map_polylines.size(-1) != self.input_dim:
-            raise ValueError(f"map_polylines must have shape [B, N, P, M, {self.input_dim}].")
-        if polyline_mask.shape != map_polylines.shape[:3]:
-            raise ValueError("polyline_mask must have shape [B, N, P].")
+    def forward(
+        self,
+        map_vectors,
+        vector_mask,
+        polyline_mask,
+        polyline_types,
+        map_positions=None,
+    ):
+        """
+        Return ``(map_tokens, map_mask, map_positions)``.
 
-        finite_polyline = torch.isfinite(map_polylines).all(dim=-1).any(dim=-1)
-        valid_polyline = polyline_mask.to(device=map_polylines.device, dtype=torch.bool) & finite_polyline
+        Expected shapes:
+            map_vectors: [B, N, M, K, F]
+            vector_mask: [B, N, M, K]
+            polyline_mask: [B, N, M]
+            polyline_types: [B, N, M]
+            map_positions: optional [B, N, M, 2]
+        """
+        if map_vectors.dim() != 5 or map_vectors.size(-1) != self.input_dim:
+            raise ValueError(
+                f"map_vectors must have shape [B, N, M, K, {self.input_dim}]."
+            )
+        if vector_mask.shape != map_vectors.shape[:-1]:
+            raise ValueError("vector_mask must have shape [B, N, M, K].")
+        if polyline_mask.shape != map_vectors.shape[:3]:
+            raise ValueError("polyline_mask must have shape [B, N, M].")
+        if polyline_types.shape != map_vectors.shape[:3]:
+            raise ValueError("polyline_types must have shape [B, N, M].")
+        if map_positions is not None and (
+            map_positions.shape != (*map_vectors.shape[:3], 2)
+        ):
+            raise ValueError("map_positions must have shape [B, N, M, 2].")
 
-        polyline_embeddings = self.polyline_encoder(map_polylines, point_mask=point_mask)
-        polyline_embeddings = polyline_embeddings * valid_polyline.unsqueeze(-1).to(
-            dtype=polyline_embeddings.dtype,
+        vector_mask = vector_mask.to(
+            device=map_vectors.device,
+            dtype=torch.bool,
+        )
+        polyline_mask = polyline_mask.to(
+            device=map_vectors.device,
+            dtype=torch.bool,
+        )
+        polyline_types = polyline_types.to(
+            device=map_vectors.device,
+            dtype=torch.long,
+        )
+        if torch.any(polyline_types < 0) or torch.any(
+            polyline_types >= self.num_polyline_types
+        ):
+            raise ValueError(
+                "polyline_types contains an id outside the configured vocabulary."
+            )
+
+        finite_vectors = torch.isfinite(map_vectors).all(dim=-1)
+        valid_vectors = vector_mask & finite_vectors
+        map_mask = polyline_mask & valid_vectors.any(dim=-1)
+        safe_vectors = torch.where(
+            valid_vectors.unsqueeze(-1),
+            map_vectors,
+            torch.zeros_like(map_vectors),
         )
 
-        scores = self.attention_score(polyline_embeddings).squeeze(-1)
-        scores = scores.masked_fill(~valid_polyline, -1.0e9)
-        weights = torch.softmax(scores, dim=-1) * valid_polyline.to(dtype=scores.dtype)
-        weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1.0)
+        type_features = self.type_embedding(polyline_types)
+        type_features = type_features.unsqueeze(-2).expand(
+            *map_vectors.shape[:-1],
+            self.type_embedding_dim,
+        )
+        node_features = torch.cat([safe_vectors, type_features], dim=-1)
+        map_tokens, valid_vectors = self.local_subgraph(
+            node_features,
+            valid_vectors,
+        )
+        map_mask = map_mask & valid_vectors.any(dim=-1)
+        map_tokens = map_tokens * map_mask.unsqueeze(-1).to(
+            dtype=map_tokens.dtype
+        )
 
-        global_context = (polyline_embeddings * weights.unsqueeze(-1)).sum(dim=-2)
-        map_embedding = self.global_mlp(global_context)
-        has_context = valid_polyline.any(dim=-1, keepdim=True).to(dtype=map_embedding.dtype)
-        return torch.nan_to_num(map_embedding * has_context)
+        if map_positions is None:
+            midpoints = 0.5 * (
+                safe_vectors[..., :2] + safe_vectors[..., 2:4]
+            )
+            weights = valid_vectors.unsqueeze(-1).to(dtype=midpoints.dtype)
+            map_positions = (midpoints * weights).sum(dim=-2)
+            map_positions = map_positions / weights.sum(dim=-2).clamp_min(1.0)
+        else:
+            map_positions = map_positions.to(
+                device=map_vectors.device,
+                dtype=map_vectors.dtype,
+            )
+        map_positions = torch.nan_to_num(map_positions)
+        map_positions = map_positions * map_mask.unsqueeze(-1).to(
+            dtype=map_positions.dtype
+        )
+
+        return torch.nan_to_num(map_tokens), map_mask, map_positions

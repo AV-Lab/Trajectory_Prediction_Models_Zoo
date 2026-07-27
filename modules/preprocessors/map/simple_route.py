@@ -11,16 +11,18 @@ from .base import BaseMapFeaturePreprocessor, as_xy_array, item_geometry
 
 class SimpleRoutePreprocessor(BaseMapFeaturePreprocessor):
     """
-    Build up to K connected target-local route hypotheses per agent.
+    Build up to K connected target-centered route hypotheses per agent.
 
     For each agent, this selects the nearest current lane, follows connected
-    predecessors and successors, expresses the route in the agent's local
-    frame, clips it by arc length, resamples it, and augments it with per-point
-    direction.
+    predecessors and successors, uses an agent-heading-aligned frame for
+    selection and cropping, then emits the route in translation-only
+    target-centered coordinates. The route is clipped by arc length, resampled,
+    and augmented with per-point direction.
 
     Returns:
         routes ([N, K, M, 4]): Per agent, ranked connected routes resampled to
-            num_points as [x, y, dx, dy] in the agent's local frame.
+            num_points as [x, y, dx, dy] centered at the agent's current
+            position while preserving the world-axis orientation.
         route_mask ([N, K]): True where a route was found for the agent.
         track_ids (list): Track id per agent, in output order.
     """
@@ -75,9 +77,9 @@ class SimpleRoutePreprocessor(BaseMapFeaturePreprocessor):
 
         lanes = self._lane_records(sample.get("map_data"))
         for agent_index, agent in enumerate(agents):
-            local_routes = self._connected_local_routes(agent, lanes)
-            for route_index, local_route in enumerate(local_routes):
-                route_points = self._build_local_route(local_route)
+            centered_routes = self._connected_local_routes(agent, lanes)
+            for route_index, centered_route in enumerate(centered_routes):
+                route_points = self._build_local_route(centered_route)
                 if route_points is None:
                     continue
                 routes[agent_index, route_index] = route_points
@@ -122,7 +124,14 @@ class SimpleRoutePreprocessor(BaseMapFeaturePreprocessor):
         return tuple(str(value) for value in values if value is not None)
 
     def _connected_local_routes(self, agent, lanes):
-        """Build ranked routes using the agent heading as the only reference."""
+        """
+        Build ranked routes centered on the agent without rotating their axes.
+
+        A heading-aligned frame is used internally for the asymmetric crop and
+        lane ranking. Before returning, routes are transformed back to
+        translation-only coordinates so they share the world-axis orientation
+        used by the trajectory preprocessors.
+        """
         agent_direction = np.asarray(
             [np.cos(agent["heading"]), np.sin(agent["heading"])],
             dtype=np.float32,
@@ -150,24 +159,42 @@ class SimpleRoutePreprocessor(BaseMapFeaturePreprocessor):
             current, by_id, used, agent_direction
         )
 
-        local_routes = []
+        centered_routes = []
         for successors in successor_routes:
             route = list(reversed(predecessors)) + [current] + successors
             world_points = self._join_polylines(
                 [lane["points"] for lane in route]
             )
-            local_points = self._to_local(
+            heading_aligned_points = self._to_local(
                 world_points,
                 agent["center"],
                 agent["heading"],
             )
-            local_routes.append(self._clip_around_origin(local_points))
-        return local_routes
+            clipped = self._clip_around_origin(heading_aligned_points)
+            centered_routes.append(
+                self._undo_heading_alignment(clipped, agent["heading"])
+            )
+        return centered_routes
 
     def _connected_local_lane(self, agent, lanes):
-        """Backward-compatible helper returning the best local route."""
+        """Backward-compatible helper returning the best centered route."""
         routes = self._connected_local_routes(agent, lanes)
         return routes[0] if routes else None
+
+    @staticmethod
+    def _undo_heading_alignment(points, heading):
+        """
+        Convert heading-aligned points to translation-only centered points.
+
+        ``BaseMapFeaturePreprocessor._to_local`` first translates by the agent
+        center and then rotates by ``-heading``. This applies only the inverse
+        rotation; the translation remains removed.
+        """
+        cos_h = np.cos(float(heading))
+        sin_h = np.sin(float(heading))
+        centered_x = points[:, 0] * cos_h - points[:, 1] * sin_h
+        centered_y = points[:, 0] * sin_h + points[:, 1] * cos_h
+        return np.stack([centered_x, centered_y], axis=-1).astype(np.float32)
 
     def _local_crop_candidates(self, agent, lanes):
         candidates = []
@@ -415,11 +442,11 @@ class SimpleRoutePreprocessor(BaseMapFeaturePreprocessor):
 
     def _build_local_route(self, local_route):
         """
-        Build ordered features from one connected agent-local route.
+        Build ordered features from one connected target-centered route.
 
         Args:
             local_route (np.ndarray): Connected route [P, 2] in the
-                agent-local frame.
+                translation-only target-centered frame.
 
         Returns:
             torch.Tensor or None: Route points [M, 4], or None if empty.

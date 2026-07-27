@@ -1,0 +1,20 @@
+component_type: loss
+name: node_reconstruction
+class_path: modules.losses.node_reconstruction_loss.NodeReconstructionLoss
+description: Masked Huber loss for reconstructing hidden graph-node features.
+
+params:
+  beta: {type: float, default: 1.0}
+  reduction: {type: str, default: mean, choices: [mean, sum, none]}
+
+contracts:
+  input:
+    prediction: "{prediction: tensor, target: tensor, mask: bool tensor}"
+  output:
+    loss: scalar_or_tensor
+
+compatibility:
+  models: [vectornet]
+
+metadata:
+  allow_extra_params: false
