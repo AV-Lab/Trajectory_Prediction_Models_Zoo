@@ -58,8 +58,6 @@ class SDDDataset(BaseTrajectoryDataset):
     )
     SPLITS = ("train", "val", "test")
     SOURCE_FPS = 30.0
-    DEFAULT_FRAME_STEP = 12
-
     def __init__(
         self,
         root,
@@ -67,10 +65,10 @@ class SDDDataset(BaseTrajectoryDataset):
         split,
         obs_len,
         pred_len,
-        frame_step=DEFAULT_FRAME_STEP,
-        scenario_ids=None,
-        max_scenarios=None,
-        load_map=False,
+        frame_step,
+        scenario_ids,
+        max_scenarios,
+        load_map,
         **kwargs,
     ):
         """

@@ -30,11 +30,11 @@ class PairwiseNeighborPreprocessor(nn.Module):
 
     def __init__(
         self,
-        max_neighbors=4,
-        include_displacements=True,
-        displacement_mode="relative",
-        normalize_displacements=False,
-        eps=1e-8,
+        max_neighbors,
+        include_displacements,
+        displacement_mode,
+        normalize_displacements,
+        eps,
     ):
         super().__init__()
 

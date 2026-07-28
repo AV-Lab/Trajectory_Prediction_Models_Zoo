@@ -25,10 +25,10 @@ class MultimodalMinKLoss(nn.Module):
 
     def __init__(
         self,
-        lambda_conf=1.0,
-        selection_metric="ade",
-        regression_metric=None,
-        reduction="mean",
+        lambda_conf,
+        selection_metric,
+        regression_metric,
+        reduction,
     ):
         super().__init__()
 

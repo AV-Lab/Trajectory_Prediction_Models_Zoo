@@ -134,9 +134,9 @@ class TrajZooDataset(BaseTrajectoryDataset):
         split,
         obs_len,
         pred_len,
-        scenario_ids=None,
-        max_scenarios=None,
-        load_map=False,
+        scenario_ids,
+        max_scenarios,
+        load_map,
         **kwargs,
     ):
         """

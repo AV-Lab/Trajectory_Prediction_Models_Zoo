@@ -5,6 +5,7 @@ class_path: modules.losses.bivariate_nll_loss.BivariateNLLLoss
 description: Bivariate Gaussian negative log likelihood loss.
 
 params:
+  eps: {type: float, default: 1.0e-6}
   reduction: {type: str, default: mean, choices: [mean, sum, none]}
 
 compatibility:

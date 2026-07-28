@@ -15,6 +15,7 @@ params:
   num_modes: {type: int, default: 6}
   decoder_hidden_dim: {type: any, default: null}
   decoder_num_layers: {type: int, default: 2}
+  rotate_to_target_heading: {type: bool, default: false}
 
 contracts:
   training_input: "scene-layout loader batch with simple-route or vectorized map data"

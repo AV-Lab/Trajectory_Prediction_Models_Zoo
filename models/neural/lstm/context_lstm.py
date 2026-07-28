@@ -50,17 +50,18 @@ class ContextLSTM(BaseModel):
         map_encoder,
         obs_len,
         pred_len,
-        input_dim=2,
-        embedding_dim=128,
-        hidden_dim=256,
-        num_layers=2,
-        dropout=0.0,
-        num_modes=6,
-        decoder_hidden_dim=None,
-        decoder_num_layers=2,
-        preprocessor=None,
-        map_preprocessor=None,
-        postprocessor=None,
+        input_dim,
+        embedding_dim,
+        hidden_dim,
+        num_layers,
+        dropout,
+        num_modes,
+        decoder_hidden_dim,
+        decoder_num_layers,
+        rotate_to_target_heading,
+        preprocessor,
+        map_preprocessor,
+        postprocessor,
     ):
         super().__init__(preprocessor=preprocessor, postprocessor=postprocessor)
         if prediction_head is None:
@@ -81,6 +82,24 @@ class ContextLSTM(BaseModel):
         self.map_encoder = map_encoder
         self.map_preprocessor = map_preprocessor
         self.output_dim = prediction_head.output_dim
+        map_rotation = getattr(
+            map_preprocessor,
+            "rotate_to_target_heading",
+            None,
+        )
+        self.rotate_to_target_heading = (
+            bool(map_rotation)
+            if rotate_to_target_heading is None
+            else bool(rotate_to_target_heading)
+        )
+        if (
+            map_rotation is not None
+            and bool(map_rotation) != self.rotate_to_target_heading
+        ):
+            raise ValueError(
+                "model.rotate_to_target_heading must match "
+                "map_preprocessor.rotate_to_target_heading."
+            )
 
         map_num_points = getattr(map_encoder, "num_points", None)
         preprocessor_num_points = getattr(map_preprocessor, "num_points", None)
@@ -205,11 +224,14 @@ class ContextLSTM(BaseModel):
                     future_traj[scene_index, agent_index] = processed["future_traj"]
                     future_mask[scene_index, agent_index] = processed["future_mask"]
 
-        map_features = self._batch_map_features(
+        map_features, target_heading = self._batch_map_features(
             scenes=scenes,
             samples=samples,
             max_agents=max_agents,
         )
+        if self.rotate_to_target_heading:
+            obs_disp = self._world_to_local(obs_disp, target_heading)
+            future_disp = self._world_to_local(future_disp, target_heading)
 
         model_input = {
             "obs_traj": obs_traj,
@@ -217,6 +239,7 @@ class ContextLSTM(BaseModel):
             "obs_mask": obs_mask,
             "agent_mask": agent_mask,
             "last_position": last_position,
+            "target_heading": target_heading,
             "target_agent": target_agent,
             "map_features": map_features,
             "pred_len": self.pred_len,
@@ -260,6 +283,7 @@ class ContextLSTM(BaseModel):
         outside the model contract and are intentionally not batched.
         """
         per_scene = []
+        per_scene_headings = []
         tensor_keys = None
 
         for scene_index, objects in enumerate(scenes):
@@ -275,6 +299,15 @@ class ContextLSTM(BaseModel):
                 for key, value in features.items()
                 if torch.is_tensor(value)
             }
+            target_headings = tensor_features.pop("target_headings", None)
+            if target_headings is None:
+                if self.rotate_to_target_heading:
+                    raise ValueError(
+                        "Heading-aligned ContextLSTM requires the map "
+                        "preprocessor to return target_headings."
+                    )
+                target_headings = torch.zeros(len(objects), dtype=torch.float32)
+            per_scene_headings.append(target_headings)
             if not tensor_features:
                 raise ValueError(
                     "Map preprocessor must return at least one tensor feature."
@@ -314,7 +347,44 @@ class ContextLSTM(BaseModel):
                 count = min(max_agents, int(value.shape[0]))
                 output[scene_index, :count] = value[:count]
             batched[key] = output
-        return batched
+
+        target_heading = torch.zeros(len(per_scene), max_agents)
+        for scene_index, headings in enumerate(per_scene_headings):
+            count = min(max_agents, int(headings.shape[0]))
+            target_heading[scene_index, :count] = headings[:count]
+        return batched, target_heading
+
+    @staticmethod
+    def _world_to_local(vectors, heading):
+        """Rotate world-axis vectors by -heading."""
+        heading = heading.to(device=vectors.device, dtype=vectors.dtype)
+        cosine = torch.cos(heading)
+        sine = torch.sin(heading)
+        while cosine.dim() < vectors.dim() - 1:
+            cosine = cosine.unsqueeze(-1)
+            sine = sine.unsqueeze(-1)
+        x = vectors[..., 0]
+        y = vectors[..., 1]
+        return torch.stack(
+            [cosine * x + sine * y, -sine * x + cosine * y],
+            dim=-1,
+        )
+
+    @staticmethod
+    def _local_to_world(vectors, heading):
+        """Rotate target-heading-frame vectors back to world axes."""
+        heading = heading.to(device=vectors.device, dtype=vectors.dtype)
+        cosine = torch.cos(heading)
+        sine = torch.sin(heading)
+        while cosine.dim() < vectors.dim() - 1:
+            cosine = cosine.unsqueeze(-1)
+            sine = sine.unsqueeze(-1)
+        x = vectors[..., 0]
+        y = vectors[..., 1]
+        return torch.stack(
+            [cosine * x - sine * y, sine * x + cosine * y],
+            dim=-1,
+        )
 
     def _attend_map(self, motion_hidden, map_tokens, map_mask, map_positions):
         """Pool a variable set of map tokens using the motion state as query."""
@@ -416,6 +486,12 @@ class ContextLSTM(BaseModel):
 
     def postprocess(self, raw_output, model_input):
         """Convert raw output to absolute trajectories via the postprocessor."""
+        if self.rotate_to_target_heading:
+            raw_output = dict(raw_output)
+            raw_output["pred_trajs"] = self._local_to_world(
+                raw_output["pred_trajs"],
+                model_input["target_heading"],
+            )
         if self.postprocessor is None:
             return raw_output
         return self.postprocessor.process(raw_output, model_input["last_position"])

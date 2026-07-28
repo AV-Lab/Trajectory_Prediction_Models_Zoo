@@ -112,7 +112,7 @@ def _print_params(spec, indent=""):
         flags = []
         flags.append("required" if param.required else "optional")
         flags.append(f"type={param.type}")
-        if param.default is not None:
+        if param.has_default:
             flags.append(f"default={param.default!r}")
         if param.choices:
             flags.append(f"choices={list(param.choices)!r}")

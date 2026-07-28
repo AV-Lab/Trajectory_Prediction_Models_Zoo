@@ -20,10 +20,10 @@ class BaseTrajectoryLoader(DataLoader):
     def __init__(
         self,
         dataset,
-        batch_size=32,
-        shuffle=False,
-        num_workers=0,
-        load_sensors=False,
+        batch_size,
+        shuffle,
+        num_workers,
+        load_sensors,
     ):
         if self.layout is None:
             raise ValueError("Subclasses must define a batching layout.")

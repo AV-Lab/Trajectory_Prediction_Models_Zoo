@@ -7,7 +7,7 @@ import torch.nn as nn
 class GaussianKLDivergenceLoss(nn.Module):
     """KL(q(z|x,y) || p(z|x)) for diagonal Gaussian distributions."""
 
-    def __init__(self, free_bits=0.0, reduction="mean"):
+    def __init__(self, free_bits, reduction):
         super().__init__()
         self.free_bits = float(free_bits)
         self.reduction = reduction

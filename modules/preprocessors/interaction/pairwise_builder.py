@@ -26,7 +26,7 @@ class PairwiseNeighborBuilder(nn.Module):
     Build top-k pairwise neighbor assignments without a spatial grid.
     """
 
-    def __init__(self, max_neighbors=4):
+    def __init__(self, max_neighbors):
         super().__init__()
 
         max_neighbors = int(max_neighbors)

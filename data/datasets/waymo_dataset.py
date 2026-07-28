@@ -13,7 +13,6 @@ from .categories import to_canonical
 
 DATASET_NAME = "waymo"
 DEFAULT_FPS = 10.0
-DEFAULT_SCENARIO_CACHE_SIZE = 8
 WAYMO_PROTO_INSTALL_COMMAND = "python -m pip install --no-deps waymo-open-dataset-tf-2-12-0"
 
 # Split -> raw layout. sequence_len is the number of scenes (timesteps) per
@@ -201,10 +200,10 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
         split,
         obs_len,
         pred_len,
-        scenario_ids=None,
-        max_scenarios=None,
-        load_map=False,
-        scenario_cache_size=DEFAULT_SCENARIO_CACHE_SIZE,
+        scenario_ids,
+        max_scenarios,
+        load_map,
+        scenario_cache_size,
         **kwargs,
     ):
         """

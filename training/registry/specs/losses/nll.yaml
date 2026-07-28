@@ -5,6 +5,7 @@ class_path: modules.losses.nll_loss.NLLLoss
 description: Gaussian negative log likelihood loss.
 
 params:
+  eps: {type: float, default: 1.0e-6}
   reduction: {type: str, default: mean, choices: [mean, sum, none]}
 
 compatibility:

@@ -38,13 +38,13 @@ class ConstantTurnRateAccelerationModel(BaseModel):
         self,
         obs_len,
         pred_len,
-        speed_estimator="last",
-        acceleration_estimator="last",
-        turn_rate_estimator="last",
-        turn_rate_epsilon=1.0e-4,
-        speed_epsilon=1.0e-6,
-        clamp_speed_nonnegative=True,
-        input_dim=2,
+        speed_estimator,
+        acceleration_estimator,
+        turn_rate_estimator,
+        turn_rate_epsilon,
+        speed_epsilon,
+        clamp_speed_nonnegative,
+        input_dim,
     ):
         super().__init__()
 

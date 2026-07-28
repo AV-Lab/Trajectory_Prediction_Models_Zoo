@@ -16,8 +16,8 @@ class ConstantVelocityModel(BaseModel):
         self,
         obs_len,
         pred_len,
-        velocity_estimator="last",
-        input_dim=2,
+        velocity_estimator,
+        input_dim,
     ):
         super().__init__()
 

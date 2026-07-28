@@ -9,7 +9,7 @@ import torch.nn.functional as F
 class NodeReconstructionLoss(nn.Module):
     """Masked Huber loss for reconstructing hidden graph-node features."""
 
-    def __init__(self, beta=1.0, reduction="mean"):
+    def __init__(self, beta, reduction):
         super().__init__()
         self.beta = float(beta)
         self.reduction = str(reduction)

@@ -53,12 +53,12 @@ class BaseTrajectoryDataset(Dataset):
         self,
         obs_len,
         pred_len,
-        sample_obs_len=None,
-        allow_partial_future=False,
-        min_future_len=1,
-        sliding_window=1,
-        sample_fraction=1.0,
-        sample_seed=42,
+        sample_obs_len,
+        allow_partial_future,
+        min_future_len,
+        sliding_window,
+        sample_fraction,
+        sample_seed,
     ):
         """
         Initialize the shared dataset configuration.

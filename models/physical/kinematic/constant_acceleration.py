@@ -16,8 +16,8 @@ class ConstantAccelerationModel(BaseModel):
         self,
         obs_len,
         pred_len,
-        acceleration_estimator="last",
-        input_dim=2,
+        acceleration_estimator,
+        input_dim,
     ):
         super().__init__()
 

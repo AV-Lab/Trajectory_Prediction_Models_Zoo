@@ -26,11 +26,11 @@ class KalmanCV(BaseModel):
         self,
         obs_len,
         pred_len,
-        process_noise_std=0.1,
-        measurement_noise_std=0.05,
-        initial_position_std=0.05,
-        initial_velocity_std=1.0,
-        input_dim=2,
+        process_noise_std,
+        measurement_noise_std,
+        initial_position_std,
+        initial_velocity_std,
+        input_dim,
     ):
         super().__init__()
 

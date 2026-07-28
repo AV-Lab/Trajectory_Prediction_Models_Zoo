@@ -14,7 +14,7 @@ from modules.losses.loss_utils import (
 class GMMNLLLoss(nn.Module):
     """Trajectory-level Gaussian-mixture negative log likelihood."""
 
-    def __init__(self, reduction="mean"):
+    def __init__(self, reduction):
         super().__init__()
         if reduction not in {"mean", "sum", "none"}:
             raise ValueError("reduction must be one of: mean, sum, none.")

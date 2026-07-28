@@ -30,12 +30,12 @@ class SimpleRouteEncoder(MapEncoder):
 
     def __init__(
         self,
-        embedding_dim=32,
-        num_points=20,
-        num_routes=1,
-        hidden_dim=None,
-        num_layers=2,
-        dropout=0.0,
+        embedding_dim,
+        num_points,
+        num_routes,
+        hidden_dim,
+        num_layers,
+        dropout,
     ):
         """
         Initialize the simple-route encoder.

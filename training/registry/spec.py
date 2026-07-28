@@ -25,7 +25,8 @@ class ParamSpec:
         type (str): One of "any", "bool", "dict", "float", "int", "list",
             "str". Used for CLI coercion and runtime type validation.
         default (Any): Default value applied when the caller does not
-            supply one. None means "no default".
+            supply one. This may explicitly be None.
+        has_default (bool): Whether the YAML entry declares a `default` key.
         required (bool): If True, the param must be present after defaults
             and user overrides are merged.
         choices (tuple): Allowed values, or empty to allow any value of the
@@ -36,6 +37,7 @@ class ParamSpec:
     name: str
     type: str
     default: Any = None
+    has_default: bool = False
     required: bool = False
     choices: tuple = field(default_factory=tuple)
     description: str = ""
@@ -60,6 +62,7 @@ class ParamSpec:
             name=name,
             type=str(data.get("type", "any")),
             default=data.get("default"),
+            has_default="default" in data,
             required=bool(data.get("required", False)),
             choices=tuple(choices),
             description=str(data.get("description", "")),
@@ -171,11 +174,10 @@ class ComponentSpec:
         Return the default values declared for this component's params.
 
         Returns:
-            dict: Mapping of param name to default value, excluding params
-                whose declared default is None.
+            dict: Mapping of every parameter with an explicit YAML default.
         """
         return {
             name: param.default
             for name, param in self.params.items()
-            if param.default is not None
+            if param.has_default
         }

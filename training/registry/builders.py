@@ -10,6 +10,7 @@ and constructs it.
 """
 
 from importlib import import_module
+from inspect import signature
 
 from .fetch import _load_registry, fetch_component
 from .validate import validate_params
@@ -195,6 +196,48 @@ def build_component(component_type, cfg, *args, registry=None, **kwargs):
 
     constructor_kwargs = dict(resolved_cfg["params"])
     constructor_kwargs.update(kwargs)
+    return target(*args, **constructor_kwargs)
+
+
+def build_from_yaml(component_type, name, *args, registry=None, **kwargs):
+    """
+    Construct a registered component while sourcing omitted values from YAML.
+
+    This is the direct-construction counterpart to ``build_component``. It
+    accepts positional constructor arguments for focused tests and interactive
+    use, binds them to the registered class signature, and resolves every
+    omitted configurable parameter from the component specification.
+    """
+    registry = registry or _load_registry()
+    spec = fetch_component(component_type, name, registry=registry)
+    target = import_from_path(spec.class_path)
+    constructor_signature = signature(target)
+    bound = constructor_signature.bind_partial(*args, **kwargs)
+    positional = constructor_signature.bind_partial(*args)
+
+    user_params = {
+        key: value
+        for key, value in kwargs.items()
+        if key in spec.params
+    }
+    user_params.update({
+        key: value
+        for key, value in bound.arguments.items()
+        if key in spec.params
+    })
+    _, resolved_cfg = _resolve_component(
+        component_type,
+        {"name": name, "params": user_params},
+        registry,
+    )
+    constructor_kwargs = dict(resolved_cfg["params"])
+    for key in positional.arguments:
+        constructor_kwargs.pop(key, None)
+    constructor_kwargs.update({
+        key: value
+        for key, value in kwargs.items()
+        if key not in spec.params
+    })
     return target(*args, **constructor_kwargs)
 
 

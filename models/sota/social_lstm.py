@@ -28,19 +28,19 @@ class SocialLSTM(nn.Module):
 
     def __init__(
         self,
-        input_dim=2,
-        embedding_dim=32,
-        hidden_dim=64,
-        num_layers=2,
-        dropout=0.0,
-        output_type="point",
-        output_dim=None,
-        interaction_embedding_dim=32,
-        interaction_hidden_dim=None,
-        grid_size=4,
-        cell_size=2.0,
-        fusion_dim=None,
-        social_aggregation="mean",
+        input_dim,
+        embedding_dim,
+        hidden_dim,
+        num_layers,
+        dropout,
+        output_type,
+        output_dim,
+        interaction_embedding_dim,
+        interaction_hidden_dim,
+        grid_size,
+        cell_size,
+        fusion_dim,
+        social_aggregation,
     ):
         super().__init__()
 

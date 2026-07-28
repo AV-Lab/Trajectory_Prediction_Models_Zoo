@@ -9,7 +9,7 @@ from modules.losses.loss_utils import apply_masked_reduction, mask_from_output, 
 
 
 class BivariateNLLLoss(nn.Module):
-    def __init__(self, eps=1e-6, reduction="mean"):
+    def __init__(self, eps, reduction):
         super().__init__()
         self.eps = eps
         self.reduction = reduction

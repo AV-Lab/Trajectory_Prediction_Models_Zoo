@@ -15,9 +15,10 @@ class VectorMapPreprocessor(BaseMapFeaturePreprocessor):
     """
     Build directed map and optional past-agent vector polylines.
 
-    Map-only output is target-centered while preserving world-axis orientation.
-    When past-agent polylines are requested, map and agent geometry instead
-    remain in the shared target-heading frame required by full VectorNet.
+    Geometry is always target-centered. Axis orientation is controlled
+    independently by ``rotate_to_target_heading``: disabled output preserves
+    world axes, while enabled output rotates map and optional agent geometry
+    into a frame where the target heading points along +x.
 
     Returns:
         map_vectors: [N, M, K, 4] as [x_start, y_start, x_end, y_end].
@@ -39,13 +40,13 @@ class VectorMapPreprocessor(BaseMapFeaturePreprocessor):
 
     def __init__(
         self,
-        max_vectors=20,
-        max_polylines=64,
-        vector_spacing_m=1.0,
-        front_radius_m=100.0,
-        side_back_radius_m=30.0,
-        layer_names=None,
-        include_agent_polylines=False,
+        max_vectors,
+        max_polylines,
+        vector_spacing_m,
+        front_radius_m,
+        side_back_radius_m,
+        include_agent_polylines,
+        rotate_to_target_heading,
     ):
         # BaseMapFeaturePreprocessor requires num_points, but VectorNet uses a
         # maximum vector count plus a spatial sampling interval instead.
@@ -67,14 +68,14 @@ class VectorMapPreprocessor(BaseMapFeaturePreprocessor):
         if self.vector_spacing_m <= 0.0:
             raise ValueError("vector_spacing_m must be positive.")
 
-        if layer_names is None:
-            layer_names = MAP_LAYER_KEYS
+        layer_names = MAP_LAYER_KEYS
         unknown_layers = set(layer_names) - set(self.POLYLINE_TYPE_NAMES)
         if unknown_layers:
             names = ", ".join(sorted(unknown_layers))
             raise ValueError(f"Unknown VectorNet map layer names: {names}.")
         self.layer_names = tuple(layer_names)
         self.include_agent_polylines = bool(include_agent_polylines)
+        self.rotate_to_target_heading = bool(rotate_to_target_heading)
         self._type_ids = {
             name: index for index, name in enumerate(self.POLYLINE_TYPE_NAMES)
         }
@@ -87,6 +88,7 @@ class VectorMapPreprocessor(BaseMapFeaturePreprocessor):
         sample,
         objects=None,
         include_agent_polylines=None,
+        rotate_to_target_heading=None,
         max_agent_vectors=None,
     ):
         objects = objects if objects is not None else sample.get("objects", [])
@@ -96,6 +98,11 @@ class VectorMapPreprocessor(BaseMapFeaturePreprocessor):
             self.include_agent_polylines
             if include_agent_polylines is None
             else bool(include_agent_polylines)
+        )
+        rotate_to_heading = (
+            self.rotate_to_target_heading
+            if rotate_to_target_heading is None
+            else bool(rotate_to_target_heading)
         )
 
         map_vectors = torch.zeros(
@@ -144,7 +151,7 @@ class VectorMapPreprocessor(BaseMapFeaturePreprocessor):
             ):
                 centered_points = (
                     candidate.points
-                    if include_agents
+                    if rotate_to_heading
                     else self._undo_heading_alignment(
                         candidate.points,
                         agent["heading"],
@@ -185,6 +192,10 @@ class VectorMapPreprocessor(BaseMapFeaturePreprocessor):
             "map_positions": map_positions,
             "polyline_layers": polyline_layers,
             "track_ids": [agent["track_id"] for agent in agents],
+            "target_headings": torch.tensor(
+                [agent["heading"] for agent in agents],
+                dtype=torch.float32,
+            ),
             "crop": {
                 "front_radius_m": self.crop.front_radius_m,
                 "side_back_radius_m": self.crop.side_back_radius_m,
@@ -196,6 +207,7 @@ class VectorMapPreprocessor(BaseMapFeaturePreprocessor):
                     objects=objects,
                     target_agents=agents,
                     max_agent_vectors=max_agent_vectors,
+                    rotate_to_target_heading=rotate_to_heading,
                 )
             )
         return output
@@ -205,8 +217,9 @@ class VectorMapPreprocessor(BaseMapFeaturePreprocessor):
         objects,
         target_agents,
         max_agent_vectors,
+        rotate_to_target_heading,
     ):
-        """Vectorize past trajectories in every target-centered world frame."""
+        """Vectorize past trajectories in each configured target frame."""
         if max_agent_vectors is None:
             max_agent_vectors = max(
                 (
@@ -295,10 +308,11 @@ class VectorMapPreprocessor(BaseMapFeaturePreprocessor):
                     continue
 
                 centered = trajectory - target["center"].reshape(1, 2)
-                centered = self._align_with_heading(
-                    centered,
-                    target["heading"],
-                )
+                if rotate_to_target_heading:
+                    centered = self._align_with_heading(
+                        centered,
+                        target["heading"],
+                    )
                 vectors = np.concatenate(
                     [centered[:-1], centered[1:]],
                     axis=-1,
@@ -353,10 +367,6 @@ class VectorMapPreprocessor(BaseMapFeaturePreprocessor):
             "agent_types": agent_types,
             "agent_vector_attributes": agent_vector_attributes,
             "agent_positions": agent_positions,
-            "target_headings": torch.tensor(
-                [target["heading"] for target in target_agents],
-                dtype=torch.float32,
-            ),
         }
 
     @staticmethod

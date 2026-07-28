@@ -16,6 +16,7 @@ params:
   num_interaction_layers: {type: int, default: 1}
   decoder_hidden_dim: {type: any, default: null}
   decoder_num_layers: {type: int, default: 2}
+  rotate_to_target_heading: {type: bool, default: true}
 
 contracts:
   training_input: "scene-layout batch with agent histories and vectorized map data"

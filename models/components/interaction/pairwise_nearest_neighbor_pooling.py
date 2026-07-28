@@ -14,11 +14,11 @@ class NearestNeighborPooling(InteractionEncoder):
 
     def __init__(
         self,
-        max_neighbors=4,
-        embedding_dim=32,
-        hidden_dim=None,
-        dropout=0.0,
-        include_displacements=True,
+        max_neighbors,
+        embedding_dim,
+        hidden_dim,
+        dropout,
+        include_displacements,
     ):
         super().__init__()
 

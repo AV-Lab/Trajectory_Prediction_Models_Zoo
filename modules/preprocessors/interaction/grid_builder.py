@@ -37,7 +37,7 @@ class TargetCenteredGridBuilder(nn.Module):
     Build target-centered grid assignments for pairwise agent interactions.
     """
 
-    def __init__(self, grid_size=4, cell_size=2.0):
+    def __init__(self, grid_size, cell_size):
         super().__init__()
 
         grid_size = int(grid_size)

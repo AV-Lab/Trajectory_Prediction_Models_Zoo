@@ -131,9 +131,9 @@ class BaseMapFeaturePreprocessor(ABC):
 
     def __init__(
         self,
-        num_points=20,
-        front_radius_m=100.0,
-        side_back_radius_m=30.0,
+        num_points,
+        front_radius_m,
+        side_back_radius_m,
     ):
         self.num_points = int(num_points)
         if self.num_points <= 0:

@@ -23,19 +23,29 @@ class VectorNetLSTM(ContextLSTM):
         map_encoder,
         obs_len,
         pred_len,
-        input_dim=2,
-        embedding_dim=128,
-        hidden_dim=256,
-        num_layers=2,
-        dropout=0.0,
-        num_modes=6,
-        num_interaction_layers=1,
-        decoder_hidden_dim=None,
-        decoder_num_layers=2,
-        preprocessor=None,
-        map_preprocessor=None,
-        postprocessor=None,
+        input_dim,
+        embedding_dim,
+        hidden_dim,
+        num_layers,
+        dropout,
+        num_modes,
+        num_interaction_layers,
+        decoder_hidden_dim,
+        decoder_num_layers,
+        rotate_to_target_heading,
+        preprocessor,
+        map_preprocessor,
+        postprocessor,
     ):
+        if not hasattr(map_preprocessor, "rotate_to_target_heading"):
+            raise ValueError(
+                "VectorNetLSTM requires a vector-map preprocessor."
+            )
+        if not rotate_to_target_heading:
+            raise ValueError(
+                "VectorNetLSTM requires heading-aligned coordinates."
+            )
+        map_preprocessor.rotate_to_target_heading = rotate_to_target_heading
         super().__init__(
             prediction_head=prediction_head,
             map_encoder=map_encoder,
@@ -49,6 +59,7 @@ class VectorNetLSTM(ContextLSTM):
             num_modes=num_modes,
             decoder_hidden_dim=decoder_hidden_dim,
             decoder_num_layers=decoder_num_layers,
+            rotate_to_target_heading=rotate_to_target_heading,
             preprocessor=preprocessor,
             map_preprocessor=map_preprocessor,
             postprocessor=postprocessor,

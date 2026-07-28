@@ -14,10 +14,10 @@ class BaseCVAE(_BaseTrajectoryLSTM):
     def __init__(
         self,
         *args,
-        latent_dim=16,
-        num_modes=6,
-        min_latent_log_variance=-10.0,
-        max_latent_log_variance=10.0,
+        latent_dim,
+        num_modes,
+        min_latent_log_variance,
+        max_latent_log_variance,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -215,8 +215,8 @@ class DirectCVAE(BaseCVAE):
     def __init__(
         self,
         *args,
-        decoder_hidden_dim=None,
-        decoder_num_layers=2,
+        decoder_hidden_dim,
+        decoder_num_layers,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)

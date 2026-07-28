@@ -12,7 +12,7 @@ class BaseTrajectoryHead(nn.Module, ABC):
 
     output_dim = None
 
-    def __init__(self, input_dim, output_dim=None):
+    def __init__(self, input_dim, output_dim):
         super().__init__()
         self.input_dim = int(input_dim)
         expected_output_dim = int(type(self).output_dim)
@@ -68,12 +68,12 @@ class GMMTrajectoryHead(nn.Module):
         self,
         input_dim,
         pred_len,
-        num_modes=6,
-        min_std=1e-3,
-        min_log_std=-5.0,
-        max_log_std=5.0,
-        rho_epsilon=1e-4,
-        covariance_epsilon=1e-6,
+        num_modes,
+        min_std,
+        min_log_std,
+        max_log_std,
+        rho_epsilon,
+        covariance_epsilon,
     ):
         super().__init__()
         self.input_dim = int(input_dim)

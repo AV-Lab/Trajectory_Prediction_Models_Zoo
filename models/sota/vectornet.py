@@ -37,13 +37,15 @@ class VectorNetModel(BaseModel):
         map_encoder,
         obs_len,
         pred_len,
-        hidden_dim=128,
-        num_global_layers=1,
-        decoder_hidden_dim=128,
-        decoder_num_layers=2,
-        node_mask_probability=0.1,
-        preprocessor=None,
-        postprocessor=None,
+        hidden_dim,
+        num_global_layers,
+        decoder_hidden_dim,
+        decoder_num_layers,
+        node_mask_probability,
+        include_agent_polylines,
+        rotate_to_target_heading,
+        preprocessor,
+        postprocessor,
     ):
         super().__init__(
             preprocessor=preprocessor,
@@ -59,11 +61,19 @@ class VectorNetModel(BaseModel):
             raise ValueError(
                 "VectorNetModel requires the relative-position preprocessor."
             )
+        if not include_agent_polylines:
+            raise ValueError("VectorNet requires agent polylines.")
+        if not rotate_to_target_heading:
+            raise ValueError(
+                "VectorNet requires heading-aligned coordinates."
+            )
 
         self.obs_len = int(obs_len)
         self.pred_len = int(pred_len)
         self.hidden_dim = int(hidden_dim)
         self.node_mask_probability = float(node_mask_probability)
+        self.include_agent_polylines = bool(include_agent_polylines)
+        self.rotate_to_target_heading = bool(rotate_to_target_heading)
         if not 0.0 <= self.node_mask_probability <= 1.0:
             raise ValueError("node_mask_probability must be in [0, 1].")
         if int(getattr(map_encoder, "embedding_dim", -1)) != self.hidden_dim:
@@ -228,7 +238,8 @@ class VectorNetModel(BaseModel):
             features = self.map_preprocessor.process_sample(
                 sample,
                 objects=valid_objects,
-                include_agent_polylines=True,
+                include_agent_polylines=self.include_agent_polylines,
+                rotate_to_target_heading=self.rotate_to_target_heading,
                 max_agent_vectors=self.obs_len - 1,
             )
 

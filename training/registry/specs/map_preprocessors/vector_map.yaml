@@ -11,6 +11,7 @@ params:
   front_radius_m: {type: float, default: 100.0}
   side_back_radius_m: {type: float, default: 30.0}
   include_agent_polylines: {type: bool, default: false}
+  rotate_to_target_heading: {type: bool, default: false}
 
 contracts:
   input:
@@ -23,4 +24,4 @@ contracts:
       polyline_mask: "[N,M]"
       polyline_types: "[N,M]"
       map_positions: "[N,M,2]"
-    coordinates: "map-only output preserves world axes; map-plus-agent output is target-heading aligned"
+    coordinates: "target-centered; world-axis or target-heading aligned according to rotate_to_target_heading"

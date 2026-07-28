@@ -14,15 +14,15 @@ class SimpleRoutePreprocessor(BaseMapFeaturePreprocessor):
     Build up to K connected target-centered route hypotheses per agent.
 
     For each agent, this selects the nearest current lane, follows connected
-    predecessors and successors, uses an agent-heading-aligned frame for
-    selection and cropping, then emits the route in translation-only
-    target-centered coordinates. The route is clipped by arc length, resampled,
-    and augmented with per-point direction.
+    predecessors and successors, and uses an agent-heading-aligned frame for
+    selection and cropping. Output coordinates are either translation-only or
+    heading-aligned according to ``rotate_to_target_heading``. The route is
+    clipped by arc length, resampled, and augmented with per-point direction.
 
     Returns:
         routes ([N, K, M, 4]): Per agent, ranked connected routes resampled to
             num_points as [x, y, dx, dy] centered at the agent's current
-            position while preserving the world-axis orientation.
+            position in the configured coordinate frame.
         route_mask ([N, K]): True where a route was found for the agent.
         track_ids (list): Track id per agent, in output order.
     """
@@ -34,10 +34,11 @@ class SimpleRoutePreprocessor(BaseMapFeaturePreprocessor):
 
     def __init__(
         self,
-        num_points=20,
-        num_routes=1,
-        front_radius_m=100.0,
-        side_back_radius_m=30.0,
+        num_points,
+        num_routes,
+        front_radius_m,
+        side_back_radius_m,
+        rotate_to_target_heading,
     ):
         super().__init__(
             num_points=num_points,
@@ -47,6 +48,7 @@ class SimpleRoutePreprocessor(BaseMapFeaturePreprocessor):
         self.num_routes = int(num_routes)
         if self.num_routes <= 0:
             raise ValueError("num_routes must be positive.")
+        self.rotate_to_target_heading = bool(rotate_to_target_heading)
 
     def process_sample(self, sample, objects=None):
         """
@@ -89,6 +91,10 @@ class SimpleRoutePreprocessor(BaseMapFeaturePreprocessor):
             "routes": routes,
             "route_mask": route_mask,
             "track_ids": [agent["track_id"] for agent in agents],
+            "target_headings": torch.tensor(
+                [agent["heading"] for agent in agents],
+                dtype=torch.float32,
+            ),
         }
 
     @staticmethod
@@ -125,12 +131,11 @@ class SimpleRoutePreprocessor(BaseMapFeaturePreprocessor):
 
     def _connected_local_routes(self, agent, lanes):
         """
-        Build ranked routes centered on the agent without rotating their axes.
+        Build ranked routes centered on the agent in the configured frame.
 
         A heading-aligned frame is used internally for the asymmetric crop and
-        lane ranking. Before returning, routes are transformed back to
-        translation-only coordinates so they share the world-axis orientation
-        used by the trajectory preprocessors.
+        lane ranking. Heading-aligned output keeps that frame; world-axis
+        output applies the inverse rotation while preserving centering.
         """
         agent_direction = np.asarray(
             [np.cos(agent["heading"]), np.sin(agent["heading"])],
@@ -172,7 +177,12 @@ class SimpleRoutePreprocessor(BaseMapFeaturePreprocessor):
             )
             clipped = self._clip_around_origin(heading_aligned_points)
             centered_routes.append(
-                self._undo_heading_alignment(clipped, agent["heading"])
+                clipped
+                if self.rotate_to_target_heading
+                else self._undo_heading_alignment(
+                    clipped,
+                    agent["heading"],
+                )
             )
         return centered_routes
 
@@ -445,8 +455,8 @@ class SimpleRoutePreprocessor(BaseMapFeaturePreprocessor):
         Build ordered features from one connected target-centered route.
 
         Args:
-            local_route (np.ndarray): Connected route [P, 2] in the
-                translation-only target-centered frame.
+            local_route (np.ndarray): Connected route [P, 2] in the configured
+                target-centered frame.
 
         Returns:
             torch.Tensor or None: Route points [M, 4], or None if empty.

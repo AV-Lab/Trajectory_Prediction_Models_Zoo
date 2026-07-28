@@ -36,13 +36,13 @@ class _BaseTrajectoryLSTM(BaseModel):
         prediction_head,
         obs_len,
         pred_len,
-        input_dim=2,
-        embedding_dim=128,
-        hidden_dim=256,
-        num_layers=2,
-        dropout=0.0,
-        preprocessor=None,
-        postprocessor=None,
+        input_dim,
+        embedding_dim,
+        hidden_dim,
+        num_layers,
+        dropout,
+        preprocessor,
+        postprocessor,
     ):
         super().__init__(preprocessor=preprocessor, postprocessor=postprocessor)
         if prediction_head is None:
@@ -397,9 +397,9 @@ class DirectLSTMModel(_BaseTrajectoryLSTM):
     def __init__(
         self,
         *args,
-        num_modes=6,
-        decoder_hidden_dim=None,
-        decoder_num_layers=2,
+        num_modes,
+        decoder_hidden_dim,
+        decoder_num_layers,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)

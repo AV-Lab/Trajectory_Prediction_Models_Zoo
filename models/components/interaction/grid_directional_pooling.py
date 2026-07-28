@@ -34,10 +34,10 @@ class DirectionalPooling(InteractionEncoder):
 
     def __init__(
         self,
-        grid_size=4,
-        embedding_dim=32,
-        hidden_dim=None,
-        dropout=0.0,
+        grid_size,
+        embedding_dim,
+        hidden_dim,
+        dropout,
     ):
         super().__init__()
 

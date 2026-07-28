@@ -11,6 +11,8 @@ params:
   decoder_hidden_dim: {type: int, default: 128}
   decoder_num_layers: {type: int, default: 2}
   node_mask_probability: {type: float, default: 0.1}
+  include_agent_polylines: {type: bool, default: true}
+  rotate_to_target_heading: {type: bool, default: true}
 
 contracts:
   training_input: "scene-layout batch with target-relative agent vectors and vectorized map data"

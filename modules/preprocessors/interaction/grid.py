@@ -23,7 +23,7 @@ class OccupancyGridPreprocessor(nn.Module):
         }
     """
 
-    def __init__(self, grid_size=4, cell_size=2.0):
+    def __init__(self, grid_size, cell_size):
         super().__init__()
         self.grid_builder = TargetCenteredGridBuilder(
             grid_size=grid_size,
@@ -70,11 +70,11 @@ class DirectionalGridPreprocessor(nn.Module):
 
     def __init__(
         self,
-        grid_size=4,
-        cell_size=2.0,
-        value_mode="relative",
-        normalize=False,
-        eps=1e-8,
+        grid_size,
+        cell_size,
+        value_mode,
+        normalize,
+        eps,
     ):
         super().__init__()
 
@@ -166,10 +166,10 @@ class HiddenStateGridPreprocessor(nn.Module):
 
     def __init__(
         self,
-        grid_size=4,
-        cell_size=2.0,
-        hidden_state_dim=64,
-        aggregation="mean",
+        grid_size,
+        cell_size,
+        hidden_state_dim,
+        aggregation,
     ):
         super().__init__()
 

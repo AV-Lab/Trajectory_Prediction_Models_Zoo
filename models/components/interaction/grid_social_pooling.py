@@ -34,11 +34,11 @@ class SocialPooling(InteractionEncoder):
 
     def __init__(
         self,
-        grid_size=4,
-        hidden_state_dim=64,
-        embedding_dim=32,
-        hidden_dim=None,
-        dropout=0.0,
+        grid_size,
+        hidden_state_dim,
+        embedding_dim,
+        hidden_dim,
+        dropout,
     ):
         super().__init__()
 

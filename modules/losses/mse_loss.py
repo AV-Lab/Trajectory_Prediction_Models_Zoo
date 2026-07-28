@@ -8,7 +8,7 @@ from modules.losses.loss_utils import apply_masked_reduction, mask_from_output, 
 
 
 class MSELoss(nn.Module):
-    def __init__(self, reduction="mean"):
+    def __init__(self, reduction):
         super().__init__()
         self.reduction = reduction
 

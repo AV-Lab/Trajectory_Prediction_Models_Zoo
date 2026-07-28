@@ -4,9 +4,6 @@
 import torch
 import torch.nn as nn
 
-from data.datasets.categories import CANONICAL_CLASSES
-from modules.preprocessors.map.base import MAP_LAYER_KEYS
-
 from .base import MapEncoder
 from .local_subgraph import LocalSubgraph
 
@@ -21,14 +18,14 @@ class VectorMapEncoder(MapEncoder):
 
     def __init__(
         self,
-        input_dim=4,
-        embedding_dim=128,
-        type_embedding_dim=16,
-        num_polyline_types=len(MAP_LAYER_KEYS),
-        num_agent_types=len(CANONICAL_CLASSES),
-        vector_attribute_dim=2,
-        num_layers=3,
-        dropout=0.0,
+        input_dim,
+        embedding_dim,
+        type_embedding_dim,
+        num_polyline_types,
+        num_agent_types,
+        vector_attribute_dim,
+        num_layers,
+        dropout,
     ):
         super().__init__()
         self.input_dim = int(input_dim)

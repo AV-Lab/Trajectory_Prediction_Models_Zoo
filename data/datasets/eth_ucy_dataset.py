@@ -54,7 +54,7 @@ class ETHUCYDataset(BaseTrajectoryDataset):
         split,
         obs_len,
         pred_len,
-        load_map=False,
+        load_map,
         **kwargs,
     ):
         """

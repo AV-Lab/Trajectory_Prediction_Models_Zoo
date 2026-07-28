@@ -8,10 +8,11 @@ params:
   num_routes: {type: int, default: 1}
   front_radius_m: {type: float, default: 100.0}
   side_back_radius_m: {type: float, default: 30.0}
+  rotate_to_target_heading: {type: bool, default: false}
 
 contracts:
   input: "process_sample(sample): reads sample['map_data'] (unified lanes/polygons/polylines) and objects' current state (query position + heading)"
-  output: "routes [N,K,M,4] (x,y,dx,dy translated to the target origin without axis rotation), route_mask [N,K], track_ids"
+  output: "routes [N,K,M,4] (x,y,dx,dy target-centered and optionally heading-aligned), route_mask [N,K], target_headings [N], track_ids"
 
 compatibility:
   requires_map_features: true

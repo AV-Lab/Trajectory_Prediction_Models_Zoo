@@ -15,6 +15,7 @@ anything.
 
 from .builders import (
     build_component,
+    build_from_yaml,
     build_head,
     build_loss,
     build_model,
@@ -36,6 +37,7 @@ __all__ = [
     "ComponentSpec",
     "ParamSpec",
     "build_component",
+    "build_from_yaml",
     "build_head",
     "build_loss",
     "build_model",

@@ -129,10 +129,10 @@ class NuScenesDataset(BaseTrajectoryDataset):
         split,
         obs_len,
         pred_len,
-        scenario_ids=None,
-        max_scenarios=None,
-        load_map=False,
-        version=None,
+        scenario_ids,
+        max_scenarios,
+        load_map,
+        version,
         **kwargs,
     ):
         """
