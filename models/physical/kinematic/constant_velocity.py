@@ -9,7 +9,6 @@ from models.base_model import BaseModel
 class ConstantVelocityModel(BaseModel):
     """Extrapolate observed 2D motion with a constant velocity."""
 
-    VALID_ESTIMATORS = {"last", "average"}
     minimum_observations = 2
 
     def __init__(
@@ -32,11 +31,6 @@ class ConstantVelocityModel(BaseModel):
             raise ValueError("ConstantVelocityModel requires pred_len >= 1.")
         if self.input_dim != 2:
             raise ValueError("ConstantVelocityModel currently supports 2D positions only.")
-        if self.velocity_estimator not in self.VALID_ESTIMATORS:
-            raise ValueError(
-                "velocity_estimator must be either 'last' or 'average'."
-            )
-
         # The model has no parameters. This non-persistent buffer gives its
         # public prediction path a device that follows model.to(device).
         self.register_buffer("_device_anchor", torch.empty(0), persistent=False)

@@ -9,9 +9,6 @@ from modules.preprocessors.interaction import HiddenStateGridPreprocessor
 from training.registry import fetch_component
 
 
-SOCIAL_LSTM_HEADS = {"point", "gaussian", "bivariate_gaussian"}
-
-
 class SocialLSTM(nn.Module):
     """
     Scene-level SocialLSTM with hidden-state grid pooling.
@@ -103,11 +100,7 @@ class SocialLSTM(nn.Module):
         self.output_head = nn.Linear(hidden_dim, output_dim)
 
     def _normalize_output_type(self, output_type):
-        output_type = fetch_component("head", output_type).name
-        if output_type not in SOCIAL_LSTM_HEADS:
-            valid = ", ".join(sorted(SOCIAL_LSTM_HEADS))
-            raise ValueError(f"SocialLSTM output_type must be one of: {valid}.")
-        return output_type
+        return fetch_component("head", output_type).name
 
     def _default_output_dim(self, output_type):
         spec = fetch_component("head", output_type)

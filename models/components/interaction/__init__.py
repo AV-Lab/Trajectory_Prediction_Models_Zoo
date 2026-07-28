@@ -2,15 +2,13 @@
 # -*- coding: utf-8 -*-
 
 from .base import InteractionEncoder
-from .grid_directional_pooling import DirectionalPooling
-from .grid_occupancy_pooling import OccupancyPooling
-from .grid_social_pooling import SocialPooling
-from .pairwise_nearest_neighbor_pooling import NearestNeighborPooling
+from .grid_encoder import GridEncoder
+from .nearest_neighbor_pooling import NearestNeighborPooling
+from .social_pooling import SocialPooling
 
 __all__ = [
-    "DirectionalPooling",
+    "GridEncoder",
     "InteractionEncoder",
     "NearestNeighborPooling",
-    "OccupancyPooling",
     "SocialPooling",
 ]

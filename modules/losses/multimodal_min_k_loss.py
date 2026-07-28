@@ -21,8 +21,6 @@ class MultimodalMinKLoss(nn.Module):
         mask: optional [..., T]
     """
 
-    VALID_METRICS = {"mse", "ade", "fde"}
-
     def __init__(
         self,
         lambda_conf,
@@ -36,15 +34,6 @@ class MultimodalMinKLoss(nn.Module):
         if regression_metric is None:
             regression_metric = selection_metric
         regression_metric = str(regression_metric).lower()
-
-        if selection_metric not in self.VALID_METRICS:
-            valid = ", ".join(sorted(self.VALID_METRICS))
-            raise ValueError(f"selection_metric must be one of: {valid}.")
-        if regression_metric not in self.VALID_METRICS:
-            valid = ", ".join(sorted(self.VALID_METRICS))
-            raise ValueError(f"regression_metric must be one of: {valid}.")
-        if reduction not in {"mean", "sum", "none"}:
-            raise ValueError("reduction must be one of: mean, sum, none.")
 
         self.lambda_conf = float(lambda_conf)
         self.selection_metric = selection_metric

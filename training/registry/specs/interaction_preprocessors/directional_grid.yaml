@@ -1,7 +1,7 @@
 component_type: interaction_preprocessor
 name: directional_grid
 aliases: [directional]
-class_path: modules.preprocessors.interaction.DirectionalGridPreprocessor
+class_path: modules.preprocessors.interaction.directional_grid.DirectionalGridPreprocessor
 description: Builds target-centered grids with per-cell displacement features.
 
 params:
@@ -12,5 +12,5 @@ params:
   eps: {type: float, default: 0.00000001}
 
 contracts:
-  input: "positions [B,N,2], agent_mask [B,N], displacements [B,N,2]"
-  output: "grid [B,N,grid_size*grid_size,2], agent_mask [B,N]"
+  input: "one scene: positions and displacements [N,D] with D>=2 (uses x,y), agent_mask [N]"
+  output: "grid [N,grid_size*grid_size,2], agent_mask [N]"

@@ -31,7 +31,6 @@ class ConstantTurnRateVelocityModel(BaseModel):
     Nearly stationary tracks remain at their final observed position.
     """
 
-    VALID_ESTIMATORS = {"last", "mean"}
     minimum_observations = 3
 
     def __init__(
@@ -61,12 +60,6 @@ class ConstantTurnRateVelocityModel(BaseModel):
         if self.input_dim != 2:
             raise ValueError(
                 "ConstantTurnRateVelocityModel currently supports 2D positions only."
-            )
-        if self.speed_estimator not in self.VALID_ESTIMATORS:
-            raise ValueError("speed_estimator must be either 'last' or 'mean'.")
-        if self.turn_rate_estimator not in self.VALID_ESTIMATORS:
-            raise ValueError(
-                "turn_rate_estimator must be either 'last' or 'mean'."
             )
         if self.turn_rate_epsilon <= 0.0:
             raise ValueError("turn_rate_epsilon must be positive.")

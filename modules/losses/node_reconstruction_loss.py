@@ -15,8 +15,6 @@ class NodeReconstructionLoss(nn.Module):
         self.reduction = str(reduction)
         if self.beta <= 0.0:
             raise ValueError("beta must be positive.")
-        if self.reduction not in {"mean", "sum", "none"}:
-            raise ValueError("reduction must be mean, sum, or none.")
 
     def forward(self, prediction, output=None):
         if not isinstance(prediction, dict):

@@ -59,8 +59,6 @@ class GaussianHMMModel(BaseModel):
             raise ValueError("HMM currently supports 2D positions only.")
         if self.num_states < 1:
             raise ValueError("num_states must be positive.")
-        if self.covariance_type != "full":
-            raise ValueError("HMM requires covariance_type='full'.")
         if self.num_initializations < 1:
             raise ValueError("num_initializations must be positive.")
         if self.max_iterations < 1:

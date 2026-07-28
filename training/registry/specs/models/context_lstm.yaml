@@ -2,7 +2,7 @@ component_type: model
 name: context_lstm
 aliases: []
 class_path: models.neural.lstm.context_lstm.ContextLSTM
-description: Direct multimodal LSTM attending over reusable map-polyline tokens.
+description: Direct multimodal LSTM with independently optional map and agent-interaction context.
 
 params:
   obs_len: {type: int, required: true}
@@ -15,24 +15,23 @@ params:
   num_modes: {type: int, default: 6}
   decoder_hidden_dim: {type: any, default: null}
   decoder_num_layers: {type: int, default: 2}
-  rotate_to_target_heading: {type: bool, default: false}
 
 contracts:
-  training_input: "scene-layout loader batch with simple-route or vectorized map data"
-  inference_input: "one raw scene sample containing objects and map_data"
-  output: "pred_trajs [B,N,K,pred_len,2], confidence logits [B,N,K], and map attention [B,N,P]"
+  training_input: "world-axis scene-layout batch with trajectories and optional map and interaction features"
+  inference_input: "one raw scene sample containing objects and optional map_data"
+  output: "point or GMM trajectories [B,N,K,pred_len,2], probabilities, optional covariances, and optional map attention [B,N,P]"
 
 compatibility:
   dataloaders: [scene]
   preprocessors: [displacement]
-  heads: [point]
-  losses: [multimodal_min_k]
+  heads: [point, gaussian, bivariate_gaussian, gmm]
+  losses: [mse, multimodal_min_k, nll, bivariate_nll, gmm_nll]
   map:
     preprocessors: [simple_route, vector_map]
     encoders: [simple_route, vector_map]
   interaction:
-    preprocessors: []
-    encoders: []
+    preprocessors: [occupancy_grid, directional_grid, pairwise_neighbors]
+    encoders: [occupancy_grid, directional_grid, nearest_neighbor_pooling]
 
 metadata:
   allow_extra_params: false
@@ -46,3 +45,5 @@ metadata:
       postprocessor: postprocessor
       map_preprocessor: map_preprocessor
       map_encoder: map_encoder
+      interaction_preprocessor: interaction_preprocessor
+      interaction_encoder: interaction_encoder

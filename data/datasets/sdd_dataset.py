@@ -56,8 +56,8 @@ class SDDDataset(BaseTrajectoryDataset):
         "nexus",
         "quad",
     )
-    SPLITS = ("train", "val", "test")
     SOURCE_FPS = 30.0
+
     def __init__(
         self,
         root,
@@ -95,8 +95,6 @@ class SDDDataset(BaseTrajectoryDataset):
         self.root = Path(root)
         self.fold = self._resolve_scene(fold)
         self.split = str(split).strip().lower()
-        if self.split not in self.SPLITS:
-            raise ValueError(f"Unknown SDD split {split!r}. Expected one of: {list(self.SPLITS)}.")
         if load_map:
             raise ValueError("SDD does not provide vector map data.")
 
@@ -124,10 +122,7 @@ class SDDDataset(BaseTrajectoryDataset):
     def _resolve_scene(cls, scene):
         """Resolve a scene case-insensitively to its canonical directory name."""
         normalized = str(scene).strip().lower()
-        matches = [name for name in cls.SCENES if name.lower() == normalized]
-        if not matches:
-            raise ValueError(f"Unknown SDD fold {scene!r}. Expected one of: {list(cls.SCENES)}.")
-        return matches[0]
+        return next(name for name in cls.SCENES if name.lower() == normalized)
 
     @staticmethod
     def _resolve_max_scenarios(max_scenarios):

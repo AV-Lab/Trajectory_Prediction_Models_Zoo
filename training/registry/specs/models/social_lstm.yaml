@@ -36,7 +36,7 @@ compatibility:
     encoders: []
   interaction:
     preprocessors: [hidden_state_grid]
-    encoders: [social_grid]
+    encoders: [social_pooling]
 
 metadata:
   allow_extra_params: false

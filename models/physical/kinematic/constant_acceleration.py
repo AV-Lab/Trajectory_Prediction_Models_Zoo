@@ -9,7 +9,6 @@ from models.base_model import BaseModel
 class ConstantAccelerationModel(BaseModel):
     """Extrapolate observed 2D motion with a constant acceleration."""
 
-    VALID_ESTIMATORS = {"last", "mean"}
     minimum_observations = 3
 
     def __init__(
@@ -34,11 +33,6 @@ class ConstantAccelerationModel(BaseModel):
             raise ValueError(
                 "ConstantAccelerationModel currently supports 2D positions only."
             )
-        if self.acceleration_estimator not in self.VALID_ESTIMATORS:
-            raise ValueError(
-                "acceleration_estimator must be either 'last' or 'mean'."
-            )
-
         self.register_buffer("_device_anchor", torch.empty(0), persistent=False)
 
     def preprocess(self, batch):

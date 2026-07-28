@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-from .grid import (
-    DirectionalGridPreprocessor,
-    HiddenStateGridPreprocessor,
-    OccupancyGridPreprocessor,
-)
+from .directional_grid import DirectionalGridPreprocessor
 from .grid_builder import GridAssignments, TargetCenteredGridBuilder
-from .pairwise import PairwiseNeighborPreprocessor
+from .hidden_state_grid import HiddenStateGridPreprocessor
+from .occupancy_grid import OccupancyGridPreprocessor
 from .pairwise_builder import PairwiseNeighbors, PairwiseNeighborBuilder
+from .pairwise_features import PairwiseFeaturePreprocessor
 
 __all__ = [
     "DirectionalGridPreprocessor",
@@ -16,7 +14,7 @@ __all__ = [
     "HiddenStateGridPreprocessor",
     "OccupancyGridPreprocessor",
     "PairwiseNeighborBuilder",
-    "PairwiseNeighborPreprocessor",
+    "PairwiseFeaturePreprocessor",
     "PairwiseNeighbors",
     "TargetCenteredGridBuilder",
 ]

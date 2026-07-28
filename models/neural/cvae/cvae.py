@@ -5,22 +5,96 @@ from abc import abstractmethod
 import torch
 import torch.nn as nn
 
-from models.neural.lstm.lstm import _BaseTrajectoryLSTM, _make_mlp
+from models.base_model import BaseModel
 
 
-class BaseCVAE(_BaseTrajectoryLSTM):
+def _make_mlp(
+    input_dim,
+    output_dim,
+    hidden_dim,
+    num_layers,
+    dropout,
+):
+    """Build a ReLU MLP for the direct CVAE decoder."""
+    hidden_dim = int(hidden_dim if hidden_dim is not None else input_dim)
+    num_layers = int(num_layers)
+    if num_layers < 1:
+        raise ValueError("decoder_num_layers must be at least 1.")
+    if num_layers == 1:
+        return nn.Linear(input_dim, output_dim)
+
+    layers = []
+    current_dim = input_dim
+    for _ in range(num_layers - 1):
+        layers.extend([nn.Linear(current_dim, hidden_dim), nn.ReLU()])
+        if dropout > 0.0:
+            layers.append(nn.Dropout(dropout))
+        current_dim = hidden_dim
+    layers.append(nn.Linear(current_dim, output_dim))
+    return nn.Sequential(*layers)
+
+
+class BaseCVAE(BaseModel):
     """Shared conditional latent-variable encoder and prediction contract."""
+
+    _OBSERVATION_FIELDS = (
+        "obs_traj",
+        "obs_disp",
+        "obs_mask",
+        "last_position",
+    )
+    _FUTURE_FIELDS = (
+        "future_traj",
+        "future_disp",
+        "future_mask",
+    )
 
     def __init__(
         self,
-        *args,
+        prediction_head,
+        obs_len,
+        pred_len,
+        input_dim,
+        embedding_dim,
+        hidden_dim,
+        num_layers,
+        dropout,
         latent_dim,
         num_modes,
         min_latent_log_variance,
         max_latent_log_variance,
-        **kwargs,
+        preprocessor,
+        postprocessor,
     ):
-        super().__init__(*args, **kwargs)
+        super().__init__(
+            preprocessor=preprocessor,
+            postprocessor=postprocessor,
+        )
+        if prediction_head is None:
+            raise ValueError(f"{type(self).__name__} requires a prediction_head.")
+
+        self.input_dim = int(input_dim)
+        self.embedding_dim = int(embedding_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.num_layers = int(num_layers)
+        self.dropout = float(dropout)
+        self.obs_len = int(obs_len)
+        self.pred_len = int(pred_len)
+        self.prediction_head = prediction_head
+        self.output_dim = prediction_head.output_dim
+
+        self.input_embedding = nn.Sequential(
+            nn.Linear(self.input_dim, self.embedding_dim),
+            nn.ReLU(),
+        )
+        self.encoder = nn.LSTM(
+            input_size=self.embedding_dim,
+            hidden_size=self.hidden_dim,
+            num_layers=self.num_layers,
+            batch_first=True,
+            dropout=self.dropout if self.num_layers > 1 else 0.0,
+        )
+
         self.latent_dim = int(latent_dim)
         self.num_modes = int(num_modes)
         self.min_latent_log_variance = float(min_latent_log_variance)
@@ -45,10 +119,157 @@ class BaseCVAE(_BaseTrajectoryLSTM):
         )
 
     def preprocess(self, batch):
-        model_batch = super().preprocess(batch)
-        model_batch["input"]["future_disp"] = model_batch["output"]["future_disp"]
-        model_batch["input"]["future_mask"] = model_batch["output"]["future_mask"]
+        """Convert a track-layout batch into CVAE inputs and targets."""
+        def stack_or_empty(values, *shape, dtype=torch.float32):
+            if values:
+                return torch.stack(values)
+            return torch.empty(0, *shape, dtype=dtype)
+
+        if self.preprocessor is None:
+            raise ValueError(
+                f"{type(self).__name__} requires a trajectory preprocessor."
+            )
+        if not isinstance(batch, dict):
+            raise TypeError(
+                f"{type(self).__name__}.preprocess expects a batch dict."
+            )
+        if batch.get("layout") != "track":
+            raise ValueError(
+                f"{type(self).__name__} expects the track dataloader layout."
+            )
+
+        objects = batch.get("objects", [])
+        records = self._collect_records(objects)
+        last_position = stack_or_empty(
+            records["columns"]["last_position"],
+            self.input_dim,
+        )
+        target_agent = torch.tensor(
+            records["target_agent"],
+            dtype=torch.bool,
+        )
+        future_disp = stack_or_empty(
+            records["columns"]["future_disp"],
+            self.pred_len,
+            self.input_dim,
+        )
+        future_mask = stack_or_empty(
+            records["columns"]["future_mask"],
+            self.pred_len,
+            dtype=torch.bool,
+        )
+
+        model_input = {
+            "obs_traj": stack_or_empty(
+                records["columns"]["obs_traj"],
+                self.obs_len,
+                self.input_dim,
+            ),
+            "obs_disp": stack_or_empty(
+                records["columns"]["obs_disp"],
+                self.obs_len - 1,
+                self.input_dim,
+            ),
+            "obs_mask": stack_or_empty(
+                records["columns"]["obs_mask"],
+                self.obs_len,
+                dtype=torch.bool,
+            ),
+            "last_position": last_position,
+            "target_agent": target_agent,
+            "use_as_context": torch.tensor(
+                records["use_as_context"],
+                dtype=torch.bool,
+            ),
+            "pred_len": self.pred_len,
+            "future_disp": future_disp,
+            "future_mask": future_mask,
+        }
+        model_output = {
+            "target": future_disp.clone(),
+            "mask": future_mask.clone(),
+            "future_traj": stack_or_empty(
+                records["columns"]["future_traj"],
+                self.pred_len,
+                self.input_dim,
+            ),
+            "future_disp": future_disp,
+            "future_mask": future_mask,
+            "last_position": last_position,
+            "target_agent": target_agent,
+        }
+
+        model_batch = dict(batch)
+        model_batch["input"] = model_input
+        model_batch["output"] = model_output
+        model_batch["metadata"] = {
+            "sample_ids": batch.get("sample_ids", []),
+            "scene_ids": batch.get("scene_ids", []),
+            "ego_states": batch.get("ego_states", []),
+            "track_ids": records["track_ids"],
+            "class_names": records["class_names"],
+            "selected_indices": records["selected_indices"],
+            "num_objects": len(objects),
+        }
         return model_batch
+
+    def _collect_records(self, objects):
+        """Preprocess usable objects into aligned CVAE record columns."""
+        fields = self._OBSERVATION_FIELDS + self._FUTURE_FIELDS
+        columns = {field: [] for field in fields}
+        target_agent, use_as_context = [], []
+        track_ids, class_names, selected_indices = [], [], []
+
+        for object_index, obj in enumerate(objects):
+            if not bool(obj.get("use_as_past", True)):
+                continue
+
+            processed = self.preprocessor.process(
+                past_traj=obj.get("past_traj", []),
+                current_state=obj.get("current_state"),
+                future_traj=obj.get("future_traj"),
+                obs_len=self.obs_len,
+                pred_len=self.pred_len,
+            )
+            if processed is None:
+                continue
+
+            for field in self._OBSERVATION_FIELDS:
+                columns[field].append(processed[field])
+            if all(field in processed for field in self._FUTURE_FIELDS):
+                for field in self._FUTURE_FIELDS:
+                    columns[field].append(processed[field])
+            else:
+                columns["future_traj"].append(
+                    torch.zeros(self.pred_len, self.input_dim)
+                )
+                columns["future_disp"].append(
+                    torch.zeros(self.pred_len, self.input_dim)
+                )
+                columns["future_mask"].append(
+                    torch.zeros(self.pred_len, dtype=torch.bool)
+                )
+
+            target_agent.append(bool(obj.get("target_agent", True)))
+            use_as_context.append(bool(obj.get("use_as_context", True)))
+            track_ids.append(obj.get("track_id"))
+            class_names.append(obj.get("agent_class"))
+            selected_indices.append(object_index)
+
+        return {
+            "columns": columns,
+            "target_agent": target_agent,
+            "use_as_context": use_as_context,
+            "track_ids": track_ids,
+            "class_names": class_names,
+            "selected_indices": selected_indices,
+        }
+
+    def _encode(self, obs_input):
+        """Encode observed displacements into LSTM hidden and cell states."""
+        embedded = self.input_embedding(obs_input)
+        _, state = self.encoder(embedded)
+        return state
 
     def _distribution(self, projection, features):
         mean, log_variance = projection(features).chunk(2, dim=-1)
@@ -85,7 +306,16 @@ class BaseCVAE(_BaseTrajectoryLSTM):
         )
 
     def forward(self, inputs):
-        obs_input, pred_len = self._read_inputs(inputs)
+        if not isinstance(inputs, dict):
+            raise TypeError("CVAE.forward expects an input dictionary.")
+        obs_input = inputs.get("obs_disp")
+        if obs_input is None:
+            obs_input = inputs["obs_traj"]
+        pred_len = inputs.get("pred_len")
+        if pred_len is None:
+            raise ValueError("Model input is missing pred_len.")
+        pred_len = int(pred_len)
+
         if pred_len != self.pred_len:
             raise ValueError("CVAE pred_len must match its configured horizon.")
         condition = self._encode_condition(obs_input)
@@ -112,7 +342,43 @@ class BaseCVAE(_BaseTrajectoryLSTM):
 
     @torch.no_grad()
     def predict(self, samples):
-        trajectories = self._normalize_prediction_samples(samples)
+        if isinstance(samples, dict):
+            raise TypeError(
+                "CVAE prediction expects trajectory coordinates, "
+                "not a dataset dict."
+            )
+
+        try:
+            dense = torch.as_tensor(samples, dtype=torch.float32)
+        except (TypeError, ValueError):
+            dense = None
+
+        if dense is not None and dense.dim() == 2:
+            trajectories = [dense]
+        elif dense is not None and dense.dim() == 3:
+            trajectories = list(dense)
+        elif isinstance(samples, (list, tuple)):
+            trajectories = [
+                torch.as_tensor(item, dtype=torch.float32)
+                for item in samples
+            ]
+        else:
+            raise TypeError(
+                "Expected one [T, 2] trajectory or a collection of them."
+            )
+
+        if not trajectories:
+            raise ValueError("Prediction received no trajectories.")
+        for index, trajectory in enumerate(trajectories):
+            if (
+                trajectory.dim() != 2
+                or trajectory.size(-1) != self.input_dim
+            ):
+                raise ValueError(
+                    f"Prediction trajectory at index {index} must have shape "
+                    f"[T, {self.input_dim}]."
+                )
+
         processed_samples = []
         for index, trajectory in enumerate(trajectories):
             processed = self.preprocessor.process(

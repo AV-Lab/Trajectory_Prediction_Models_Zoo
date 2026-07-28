@@ -95,10 +95,6 @@ class GP(BaseModel):
             raise ValueError("GP requires pred_len >= 1.")
         if self.input_dim < 1:
             raise ValueError("input_dim must be positive.")
-        if self.smooth_kernel not in {"rbf", "matern"}:
-            raise ValueError("smooth_kernel must be 'rbf' or 'matern'.")
-        if self.matern_nu not in {0.5, 1.5, 2.5}:
-            raise ValueError("matern_nu must be 0.5, 1.5, or 2.5.")
         if not 1 <= self.task_rank <= self.input_dim:
             raise ValueError("task_rank must be between 1 and input_dim.")
         if self.initial_lengthscale <= 0.0:

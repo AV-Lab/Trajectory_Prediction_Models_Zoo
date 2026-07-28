@@ -42,8 +42,6 @@ class ETHUCYDataset(BaseTrajectoryDataset):
     every supported split has future ground truth.
     """
 
-    FOLDS = ("eth", "hotel", "univ", "zara1", "zara2")
-    SPLITS = ("train", "val", "test")
     FRAME_STEP = 10
     TIME_STEP_SECONDS = 0.4
 
@@ -83,14 +81,6 @@ class ETHUCYDataset(BaseTrajectoryDataset):
         # observation-only challenge split.
         self.has_future = True
 
-        if self.fold not in self.FOLDS:
-            raise ValueError(
-                f"Unknown ETH/UCY fold {fold!r}. Expected one of: {list(self.FOLDS)}."
-            )
-        if self.split not in self.SPLITS:
-            raise ValueError(
-                f"Unknown ETH/UCY split {split!r}. Expected one of: {list(self.SPLITS)}."
-            )
         if load_map:
             raise ValueError("ETH/UCY does not provide map data.")
 

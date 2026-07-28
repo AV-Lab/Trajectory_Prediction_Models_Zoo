@@ -16,8 +16,6 @@ class GMMNLLLoss(nn.Module):
 
     def __init__(self, reduction):
         super().__init__()
-        if reduction not in {"mean", "sum", "none"}:
-            raise ValueError("reduction must be one of: mean, sum, none.")
         self.reduction = reduction
 
     def forward(self, prediction, output):

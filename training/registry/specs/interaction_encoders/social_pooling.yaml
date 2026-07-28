@@ -1,7 +1,7 @@
 component_type: interaction_encoder
-name: social_grid
-aliases: [social_pooling, hidden_state_pooling]
-class_path: models.components.interaction.grid_social_pooling.SocialPooling
+name: social_pooling
+aliases: []
+class_path: models.components.interaction.social_pooling.SocialPooling
 description: Encoder for prepared hidden-state social-grid interaction features.
 
 params:

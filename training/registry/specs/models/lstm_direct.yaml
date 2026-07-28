@@ -24,8 +24,8 @@ contracts:
 compatibility:
   dataloaders: [track]
   preprocessors: [displacement]
-  heads: [point, gmm]
-  losses: [multimodal_min_k, gmm_nll]
+  heads: [point, gaussian, bivariate_gaussian, gmm]
+  losses: [mse, multimodal_min_k, nll, bivariate_nll, gmm_nll]
   map:
     preprocessors: []
     encoders: []

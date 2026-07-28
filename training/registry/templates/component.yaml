@@ -73,7 +73,7 @@ contracts:
 #     encoders: [simple_route, vector_map]
 #   interaction:
 #     preprocessors: [occupancy_grid, directional_grid, pairwise_neighbors, hidden_state_grid]
-#     encoders: [occupancy_grid, directional_grid, nearest_neighbor, social_grid]
+#     encoders: [occupancy_grid, directional_grid, nearest_neighbor_pooling, social_pooling]
 compatibility: {}
 
 # Extra registry metadata that does not belong to the runtime constructor.

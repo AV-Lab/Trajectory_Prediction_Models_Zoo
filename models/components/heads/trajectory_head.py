@@ -11,6 +11,7 @@ class BaseTrajectoryHead(nn.Module, ABC):
     """Map model decoder features to one trajectory output representation."""
 
     output_dim = None
+    requires_single_mode = False
 
     def __init__(self, input_dim, output_dim):
         super().__init__()
@@ -50,12 +51,14 @@ class GaussianHead(_MeanPositionHead):
     """Predict 2D mean and diagonal log-variance parameters."""
 
     output_dim = 4
+    requires_single_mode = True
 
 
 class BivariateGaussianHead(_MeanPositionHead):
     """Predict 2D mean, log-scales, and raw correlation."""
 
     output_dim = 5
+    requires_single_mode = True
 
 
 class GMMTrajectoryHead(nn.Module):
