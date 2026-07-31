@@ -24,6 +24,8 @@ compatibility:
     - context_cvae
     - autoregressive_gan
     - direct_gan
+    - autoregressive_context_gan
+    - direct_context_gan
     - gcn
     - gat
 

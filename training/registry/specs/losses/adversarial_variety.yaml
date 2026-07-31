@@ -12,7 +12,11 @@ params:
 
 compatibility:
   heads: [point]
-  models: [autoregressive_gan, direct_gan]
+  models:
+    - autoregressive_gan
+    - direct_gan
+    - autoregressive_context_gan
+    - direct_context_gan
 
 metadata:
   allow_extra_params: false
