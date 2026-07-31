@@ -1,6 +1,6 @@
 component_type: map_preprocessor
 name: simple_route
-class_path: modules.preprocessors.map.simple_route.SimpleRoutePreprocessor
+class_path: modules.preprocessors.map.graph.simple_route.SimpleRoutePreprocessor
 description: Builds up to K ranked connected target-centered routes per agent.
 
 params:
@@ -13,9 +13,6 @@ params:
 contracts:
   input: "process_sample(sample): reads sample['map_data'] (unified lanes/polygons/polylines) and objects' current state (query position + heading)"
   output: "routes [N,K,M,4] (x,y,dx,dy target-centered and optionally heading-aligned), route_mask [N,K], target_headings [N], track_ids"
-
-compatibility:
-  requires_map_features: true
 
 metadata:
   allow_extra_params: false

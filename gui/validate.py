@@ -59,7 +59,15 @@ def validate_viz_mode_data(
     if dataset is None or not scene_names:
         return
 
-    seen = _scan_modalities(dataset, scene_to_indices, scene_names, max_checks=max_checks)
+    seen = _scan_modalities(
+        dataset,
+        scene_to_indices,
+        scene_names,
+        needs_image=needs_image,
+        needs_lidar=needs_lidar,
+        needs_map=needs_map,
+        max_checks=max_checks,
+    )
     missing = []
     if needs_image and not seen["image"]:
         missing.append("camera image")
@@ -77,15 +85,44 @@ def validate_viz_mode_data(
         )
 
 
-def _scan_modalities(dataset, scene_to_indices, scene_names, max_checks=50):
+def _scan_modalities(
+    dataset,
+    scene_to_indices,
+    scene_names,
+    needs_image=False,
+    needs_lidar=False,
+    needs_map=False,
+    max_checks=50,
+):
+    """Inspect samples until every requested visualization modality is found.
+
+    Args:
+        dataset: Indexed dataset used by the explorer.
+        scene_to_indices: Mapping from scenario names to sample indices.
+        scene_names: Ordered scenario names available to the explorer.
+        needs_image: Whether the selected mode requires a camera image.
+        needs_lidar: Whether the selected mode requires a lidar point cloud.
+        needs_map: Whether the selected mode requires an HD map.
+        max_checks: Maximum number of scenario samples to inspect.
+
+    Returns:
+        Dictionary of discovered modalities and the number of loaded samples.
+    """
     seen = {"image": False, "lidar": False, "map": False, "checked": 0}
     for sample_idx in _candidate_indices(scene_to_indices, scene_names, max_checks=max_checks):
         sample = dataset[sample_idx]
         seen["checked"] += 1
-        seen["image"] = seen["image"] or _has_image(sample)
-        seen["lidar"] = seen["lidar"] or _has_lidar(sample)
-        seen["map"] = seen["map"] or _has_map(sample)
-        if seen["image"] and seen["lidar"] and seen["map"]:
+        if needs_image and not seen["image"]:
+            seen["image"] = _has_image(sample)
+        if needs_lidar and not seen["lidar"]:
+            seen["lidar"] = _has_lidar(sample)
+        if needs_map and not seen["map"]:
+            seen["map"] = _has_map(sample)
+        if (
+            (not needs_image or seen["image"])
+            and (not needs_lidar or seen["lidar"])
+            and (not needs_map or seen["map"])
+        ):
             break
     return seen
 

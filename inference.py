@@ -40,6 +40,12 @@ def add_common_inference_args(parser):
     parser.add_argument("--split", type=str, default="test")
     parser.add_argument("--obs_len", type=int)
     parser.add_argument("--pred_len", type=int)
+    parser.add_argument(
+        "--num_modes",
+        type=int,
+        default=None,
+        help="Override the number of trajectory modes returned for evaluation.",
+    )
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
 
 
@@ -80,6 +86,8 @@ def build_args(argv=None):
             parser.error("--obs_len and --pred_len are required with --model.")
 
     args.component_params = component_params
+    if args.num_modes is not None and args.num_modes <= 0:
+        parser.error("--num_modes must be positive.")
     return args
 
 
@@ -95,8 +103,19 @@ def print_metrics_summary(results):
     print(f"  FDE:      {format_metric(results['fde'])}")
 
     if results["num_multimodal_tracks"]:
-        print(f"  minADE:   {format_metric(results['min_ade'])}")
-        print(f"  minFDE:   {format_metric(results['min_fde'])}")
+        min_prefix = (
+            "scene-min"
+            if results.get("multimodal_selection") == "scene_joint"
+            else "min"
+        )
+        print(
+            f"  {min_prefix}ADE:   "
+            f"{format_metric(results['min_ade'])}"
+        )
+        print(
+            f"  {min_prefix}FDE:   "
+            f"{format_metric(results['min_fde'])}"
+        )
 
     calibration = results.get("calibration")
     if calibration is not None:
@@ -134,6 +153,14 @@ def main(argv=None):
             config=evaluation_config,
             device=args.device,
         )
+
+    if args.num_modes is not None:
+        if not hasattr(predictor.model, "num_modes"):
+            raise ValueError(
+                f"{predictor.model.__class__.__name__} does not support "
+                "--num_modes."
+            )
+        predictor.model.num_modes = args.num_modes
 
     results = evaluate_metrics(
         predictor=predictor,

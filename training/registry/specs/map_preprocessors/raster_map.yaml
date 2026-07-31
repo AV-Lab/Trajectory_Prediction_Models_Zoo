@@ -1,0 +1,13 @@
+component_type: map_preprocessor
+name: raster_map
+aliases: []
+class_path: modules.preprocessors.map.raster_map.RasterMapPreprocessor
+description: Heading-aligned semantic raster patches from unified vector maps.
+
+params:
+  layer_names:
+    type: list
+    default: [driveable_areas, road_lines, lanes]
+  patch_size: {type: list, default: [50, 10, 50, 90]}
+  meters_per_pixel: {type: float, default: 0.3333333333}
+  line_width: {type: int, default: 2}

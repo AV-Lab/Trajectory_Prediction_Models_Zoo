@@ -178,11 +178,11 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
     provides official targets, they are the tracks in the scenario's
     `tracks_to_predict` list. Some training shards leave that list empty; for
     those training-only samples, all valid non-SDC agents become training
-    targets. A target is used for past supervision; every agent (target or not,
-    including unknown-class agents) is usable as context:
+    targets. Every emitted agent has verified past and is usable as context;
+    ``target_agent`` independently controls future supervision:
 
         target agent         : target_agent=True,  use_as_context=True,  use_as_past=True
-        non-target agent     : target_agent=False, use_as_context=True,  use_as_past=False
+        non-target agent     : target_agent=False, use_as_context=True,  use_as_past=True
 
     The self-driving car (SDC) track is not emitted as an object; it becomes
     `ego_state`. Ego uses the same `state` shape as objects.
@@ -232,42 +232,40 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
         super().__init__(obs_len=obs_len, pred_len=pred_len, **kwargs)
 
         self.split = split.lower()
-        if self.split not in self.SPLIT_INFO:
-            raise ValueError(f"Unknown Waymo Motion split: {split}")
-
         self.root = Path(root).expanduser()
+        self.load_map = bool(load_map)
+        self.max_scenarios = (
+            None if max_scenarios is None else int(max_scenarios)
+        )
+        self.scenario_cache_size = max(
+            0,
+            int(scenario_cache_size or 0),
+        )
+        self._validate_parameters()
+
         self.split_info = self.SPLIT_INFO[self.split]
         self.has_future = bool(self.split_info["has_future"])
-        self.load_map = bool(load_map)
-        self.max_scenarios = self._resolve_max_scenarios(max_scenarios)
 
         self.scenario_pb2 = load_scenario_pb2()
-        self.scenario_cache_size = max(0, int(scenario_cache_size or 0))
         self._scenario_cache = OrderedDict()
 
         self.tfrecord_paths = self._resolve_tfrecord_paths()
         self.samples = self._build_index(scenario_ids)
 
-    @staticmethod
-    def _resolve_max_scenarios(max_scenarios):
-        """
-        Validate the optional cap on number of indexed scenarios.
+    def _validate_parameters(self):
+        """Validate configured Waymo parameters.
 
         Args:
-            max_scenarios (int or None): Requested cap, or None for no cap.
+            None.
 
         Returns:
-            int or None: The validated positive cap, or None.
-
-        Raises:
-            ValueError: If a non-positive cap is given.
+            None.
         """
-        if max_scenarios is None:
-            return None
-        max_scenarios = int(max_scenarios)
-        if max_scenarios <= 0:
+        super()._validate_parameters()
+        if self.split not in self.SPLIT_INFO:
+            raise ValueError(f"Unknown Waymo Motion split: {self.split}")
+        if self.max_scenarios is not None and self.max_scenarios <= 0:
             raise ValueError("max_scenarios must be positive.")
-        return max_scenarios
 
     # ------------------------------------------------------------------ #
     # Shard resolution and indexing                                      #
@@ -573,7 +571,7 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
             "agent_class": to_canonical(raw_class, DATASET_NAME),
             "target_agent": target_agent,
             "use_as_context": True,        # every agent is usable as context
-            "use_as_past": target_agent,   # only a target's history is past-supervised
+            "use_as_past": True,           # every emitted track has verified past
             "past_traj": [self._state_center(track.states[i]) for i in past_idx],
             "past_heading": [float(getattr(track.states[i], "heading", 0.0)) for i in past_idx],
             "past_velocity": [object_velocity(track.states[i]) for i in past_idx],

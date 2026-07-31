@@ -1,6 +1,6 @@
 component_type: map_encoder
 name: simple_route
-class_path: models.components.map.simple_route_encoder.SimpleRouteEncoder
+class_path: models.components.map.graph.simple_route_encoder.SimpleRouteEncoder
 description: Encodes K ranked fixed-size target-centered routes into independent map tokens.
 
 params:

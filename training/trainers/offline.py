@@ -12,12 +12,28 @@ class OfflineTrainer(BaseTrainer):
     """Fit dataset-level estimators and save standard TRAJZOO checkpoints."""
 
     def __init__(self, model, train_cfg, checkpoint_cfg, device):
-        self.model = model.to(device)
+        self.model = model
         self.train_cfg = train_cfg
         self.checkpoint_cfg = checkpoint_cfg
         self.device = torch.device(device)
         self.save_dir = train_cfg["save_dir"]
+        self._validate_parameters()
+        self.model = self.model.to(self.device)
         os.makedirs(self.save_dir, exist_ok=True)
+
+    def _validate_parameters(self):
+        """Validate configured offline-trainer parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.model is None:
+            raise ValueError("OfflineTrainer requires a model.")
+        if not self.save_dir:
+            raise ValueError("save_dir must not be empty.")
 
     @classmethod
     def from_config(cls, model, config, device):

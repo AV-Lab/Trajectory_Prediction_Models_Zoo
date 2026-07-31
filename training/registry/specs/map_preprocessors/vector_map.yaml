@@ -1,7 +1,7 @@
 component_type: map_preprocessor
 name: vector_map
 aliases: []
-class_path: modules.preprocessors.map.VectorMapPreprocessor
+class_path: modules.preprocessors.map.graph.vector_map.VectorMapPreprocessor
 description: Builds directed, typed, target-centered map and optional agent polylines.
 
 params:

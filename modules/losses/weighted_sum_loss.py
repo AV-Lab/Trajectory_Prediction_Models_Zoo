@@ -9,13 +9,25 @@ class WeightedSumLoss(nn.Module):
 
     def __init__(self, terms):
         super().__init__()
-        if not terms:
-            raise ValueError("WeightedSumLoss requires at least one term.")
-        self.losses = nn.ModuleList([term["loss"] for term in terms])
-        self.keys = [str(term["key"]) for term in terms]
-        self.names = [str(term["name"]) for term in terms]
-        self.weights = [float(term["weight"]) for term in terms]
+        self.terms = list(terms)
+        self._validate_parameters()
+        self.losses = nn.ModuleList([term["loss"] for term in self.terms])
+        self.keys = [str(term["key"]) for term in self.terms]
+        self.names = [str(term["name"]) for term in self.terms]
+        self.weights = [float(term["weight"]) for term in self.terms]
         self.last_terms = {}
+
+    def _validate_parameters(self):
+        """Validate configured composite-loss parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if not self.terms:
+            raise ValueError("WeightedSumLoss requires at least one term.")
 
     def forward(self, prediction, output):
         if not isinstance(prediction, dict):

@@ -10,7 +10,19 @@ from modules.losses.loss_utils import apply_masked_reduction, mask_from_output, 
 class MSELoss(nn.Module):
     def __init__(self, reduction):
         super().__init__()
-        self.reduction = reduction
+        self.reduction = str(reduction)
+        self._validate_parameters()
+
+    def _validate_parameters(self):
+        """Validate configured MSE parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        return None
 
     def forward(self, pred, output):
         target = target_from_output(output)

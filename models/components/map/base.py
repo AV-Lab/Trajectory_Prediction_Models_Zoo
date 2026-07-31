@@ -87,16 +87,13 @@ class PolylineMLPEncoder(nn.Module):
         pooling="mean",
     ):
         super().__init__()
-
-        if pooling not in {"mean", "max"}:
-            raise ValueError("pooling must be either 'mean' or 'max'.")
-
         if hidden_dim is None:
             hidden_dim = embedding_dim
 
         self.input_dim = int(input_dim)
         self.embedding_dim = int(embedding_dim)
-        self.pooling = pooling
+        self.pooling = str(pooling)
+        self._validate_parameters()
         self.point_mlp = build_mlp(
             input_dim=self.input_dim,
             hidden_dim=hidden_dim,
@@ -104,6 +101,18 @@ class PolylineMLPEncoder(nn.Module):
             num_layers=num_layers,
             dropout=dropout,
         )
+
+    def _validate_parameters(self):
+        """Validate configured polyline-encoder parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.pooling not in {"mean", "max"}:
+            raise ValueError("pooling must be either 'mean' or 'max'.")
 
     def forward(self, points, point_mask=None):
         if points.dim() < 3 or points.size(-1) != self.input_dim:

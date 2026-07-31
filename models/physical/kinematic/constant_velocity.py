@@ -25,15 +25,26 @@ class ConstantVelocityModel(BaseModel):
         self.input_dim = int(input_dim)
         self.velocity_estimator = str(velocity_estimator).lower()
 
+        self._validate_parameters()
+        # The model has no parameters. This non-persistent buffer gives its
+        # public prediction path a device that follows model.to(device).
+        self.register_buffer("_device_anchor", torch.empty(0), persistent=False)
+
+    def _validate_parameters(self):
+        """Validate configured constant-velocity parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
         if self.obs_len < 2:
             raise ValueError("ConstantVelocityModel requires obs_len >= 2.")
         if self.pred_len < 1:
             raise ValueError("ConstantVelocityModel requires pred_len >= 1.")
         if self.input_dim != 2:
             raise ValueError("ConstantVelocityModel currently supports 2D positions only.")
-        # The model has no parameters. This non-persistent buffer gives its
-        # public prediction path a device that follows model.to(device).
-        self.register_buffer("_device_anchor", torch.empty(0), persistent=False)
 
     def preprocess(self, batch):
         """Convert a raw track-layout batch into CV inputs and metric targets."""

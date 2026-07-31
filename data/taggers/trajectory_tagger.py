@@ -48,11 +48,9 @@ class TrajectoryTagger:
 
     def __init__(self, **thresholds):
         """Store thresholds (defaults above), overridable by keyword."""
-        unknown = sorted(set(thresholds) - set(self._DEFAULT_THRESHOLDS))
-        if unknown:
-            raise TypeError(f"Unknown TrajectoryTagger threshold(s): {unknown}")
-
-        values = {**self._DEFAULT_THRESHOLDS, **thresholds}
+        self.thresholds = dict(thresholds)
+        self._validate_parameters()
+        values = {**self._DEFAULT_THRESHOLDS, **self.thresholds}
         self.stationary_min_displacement = float(values["stationary_min_displacement"])
         self.straight_max_turn_deg = float(values["straight_max_turn_deg"])
         self.mild_max_turn_deg = float(values["mild_max_turn_deg"])
@@ -60,6 +58,23 @@ class TrajectoryTagger:
         self.merge_min_lateral_offset = float(values["merge_min_lateral_offset"])
         self.min_points = int(values["min_points"])
         self.heading_epsilon_meters = float(values["heading_epsilon_meters"])
+
+    def _validate_parameters(self):
+        """Validate configured trajectory-tagging thresholds.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        unknown = sorted(
+            set(self.thresholds) - set(self._DEFAULT_THRESHOLDS)
+        )
+        if unknown:
+            raise TypeError(
+                f"Unknown TrajectoryTagger threshold(s): {unknown}"
+            )
 
     def tag_trajectory(self, future_traj) -> str:
         """

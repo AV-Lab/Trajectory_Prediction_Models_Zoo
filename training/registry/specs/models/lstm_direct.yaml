@@ -8,9 +8,7 @@ params:
   obs_len: {type: int, required: true}
   pred_len: {type: int, required: true}
   input_dim: {type: int, default: 2}
-  embedding_dim: {type: int, default: 128}
   hidden_dim: {type: int, default: 256}
-  num_layers: {type: int, default: 2}
   dropout: {type: float, default: 0.0}
   num_modes: {type: int, default: 6}
   decoder_hidden_dim: {type: any, default: null}
@@ -24,6 +22,7 @@ contracts:
 compatibility:
   dataloaders: [track]
   preprocessors: [displacement]
+  trajectory_encoders: [lstm, mlp]
   heads: [point, gaussian, bivariate_gaussian, gmm]
   losses: [mse, multimodal_min_k, nll, bivariate_nll, gmm_nll]
   map:
@@ -36,10 +35,12 @@ compatibility:
 metadata:
   allow_extra_params: false
   requires_checkpoint: true
+  default_trajectory_encoder: lstm
   composition:
     head:
       constructor_arg: prediction_head
       input_dim_from: hidden_dim
     components:
+      trajectory_encoder: trajectory_encoder
       preprocessor: preprocessor
       postprocessor: postprocessor

@@ -4,7 +4,7 @@
 import numpy as np
 import torch
 
-from .base import BaseMapFeaturePreprocessor, as_xy_array, item_geometry
+from ..base import BaseMapFeaturePreprocessor, as_xy_array, item_geometry
 
 
 # Simple route map feature preprocessor.
@@ -46,9 +46,21 @@ class SimpleRoutePreprocessor(BaseMapFeaturePreprocessor):
             side_back_radius_m=side_back_radius_m,
         )
         self.num_routes = int(num_routes)
+        self.rotate_to_target_heading = bool(rotate_to_target_heading)
+        self._validate_parameters()
+
+    def _validate_parameters(self):
+        """Validate configured route-preprocessor parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        super()._validate_parameters()
         if self.num_routes <= 0:
             raise ValueError("num_routes must be positive.")
-        self.rotate_to_target_heading = bool(rotate_to_target_heading)
 
     def process_sample(self, sample, objects=None):
         """

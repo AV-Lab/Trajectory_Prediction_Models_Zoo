@@ -4,8 +4,8 @@
 Component registry public API.
 
 Datasets, models, heads, losses, optimizers, preprocessors, postprocessors,
-schedulers, dataloaders, map_preprocessors, interaction_preprocessors, and
-interaction_encoders are all declared as YAML
+schedulers, dataloaders, trajectory_encoders, map_preprocessors,
+interaction_preprocessors, and interaction_encoders are all declared as YAML
 specs under `training/registry/specs/` and built through this package:
 `build_component(component_type, cfg, ...)` resolves and instantiates one,
 `fetch_component`/`list_component_names` inspect YAML-declared specs, and

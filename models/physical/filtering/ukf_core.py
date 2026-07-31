@@ -45,6 +45,26 @@ class UKFCore:
         self.cholesky_jitter = float(cholesky_jitter)
         self.cholesky_attempts = int(cholesky_attempts)
 
+        self._validate_parameters()
+
+        self.scaling = self.alpha ** 2 * (self.state_dim + self.kappa)
+        lambda_value = self.scaling - self.state_dim
+        self._mean_weights = [
+            lambda_value / self.scaling,
+            *([0.5 / self.scaling] * (2 * self.state_dim)),
+        ]
+        self._covariance_weights = list(self._mean_weights)
+        self._covariance_weights[0] += 1.0 - self.alpha ** 2 + self.beta
+
+    def _validate_parameters(self):
+        """Validate configured unscented-transform parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
         if self.state_dim < 1:
             raise ValueError("state_dim must be positive.")
         if not 0 <= self.angle_index < self.state_dim:
@@ -55,15 +75,6 @@ class UKFCore:
             raise ValueError("UKF scaling requires state_dim + kappa > 0.")
         if self.cholesky_jitter <= 0.0 or self.cholesky_attempts < 1:
             raise ValueError("Cholesky stabilization parameters must be positive.")
-
-        self.scaling = self.alpha ** 2 * (self.state_dim + self.kappa)
-        lambda_value = self.scaling - self.state_dim
-        self._mean_weights = [
-            lambda_value / self.scaling,
-            *([0.5 / self.scaling] * (2 * self.state_dim)),
-        ]
-        self._covariance_weights = list(self._mean_weights)
-        self._covariance_weights[0] += 1.0 - self.alpha ** 2 + self.beta
 
     def predict(self, mean, covariance, transition_fn, process_noise):
         """Apply one nonlinear UKF prediction step."""

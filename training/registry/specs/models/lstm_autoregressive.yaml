@@ -21,6 +21,7 @@ contracts:
 compatibility:
   dataloaders: [track]
   preprocessors: [displacement]
+  trajectory_encoders: [lstm, mlp]
   heads: [point, gaussian, bivariate_gaussian]
   losses: [mse, nll, bivariate_nll]
   map:
@@ -33,10 +34,12 @@ compatibility:
 metadata:
   allow_extra_params: false
   requires_checkpoint: true
+  default_trajectory_encoder: lstm
   composition:
     head:
       constructor_arg: prediction_head
       input_dim_from: hidden_dim
     components:
+      trajectory_encoder: trajectory_encoder
       preprocessor: preprocessor
       postprocessor: postprocessor

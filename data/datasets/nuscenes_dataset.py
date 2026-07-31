@@ -159,37 +159,32 @@ class NuScenesDataset(BaseTrajectoryDataset):
         self.root = Path(root).expanduser()
         self.split = split.lower()
         self.load_map = bool(load_map)
-        self.max_scenarios = self._resolve_max_scenarios(max_scenarios)
+        self.max_scenarios = (
+            None if max_scenarios is None else int(max_scenarios)
+        )
+        self.version = version or self._default_version(self.split)
+        self._validate_parameters()
         self._map_cache = {}
         self._map_errors = {}
 
-        self.version = version or self._default_version(self.split)
         self.nusc = self._load_devkit()
         self.has_future = not self.version.endswith("test")
 
         # Index: one reference per (scene, window center).
         self.samples = self._build_index(scenario_ids)
 
-    @staticmethod
-    def _resolve_max_scenarios(max_scenarios):
-        """
-        Validate the optional cap on number of indexed scenes.
+    def _validate_parameters(self):
+        """Validate configured nuScenes parameters.
 
         Args:
-            max_scenarios (int or None): Requested cap, or None for no cap.
+            None.
 
         Returns:
-            int or None: The validated positive cap, or None.
-
-        Raises:
-            ValueError: If a non-positive cap is given.
+            None.
         """
-        if max_scenarios is None:
-            return None
-        max_scenarios = int(max_scenarios)
-        if max_scenarios <= 0:
+        super()._validate_parameters()
+        if self.max_scenarios is not None and self.max_scenarios <= 0:
             raise ValueError("max_scenarios must be positive.")
-        return max_scenarios
 
     @staticmethod
     def _default_version(split):

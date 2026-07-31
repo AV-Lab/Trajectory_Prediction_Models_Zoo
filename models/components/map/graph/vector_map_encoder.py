@@ -4,7 +4,7 @@
 import torch
 import torch.nn as nn
 
-from .base import MapEncoder
+from ..base import MapEncoder
 from .local_subgraph import LocalSubgraph
 
 
@@ -35,16 +35,7 @@ class VectorMapEncoder(MapEncoder):
         self.num_agent_types = int(num_agent_types)
         self.vector_attribute_dim = int(vector_attribute_dim)
 
-        if self.input_dim <= 0:
-            raise ValueError("input_dim must be positive.")
-        if self.type_embedding_dim <= 0:
-            raise ValueError("type_embedding_dim must be positive.")
-        if self.num_polyline_types <= 0:
-            raise ValueError("num_polyline_types must be positive.")
-        if self.num_agent_types <= 0:
-            raise ValueError("num_agent_types must be positive.")
-        if self.vector_attribute_dim < 0:
-            raise ValueError("vector_attribute_dim must be non-negative.")
+        self._validate_parameters()
 
         self.map_type_embedding = nn.Embedding(
             self.num_polyline_types,
@@ -64,6 +55,26 @@ class VectorMapEncoder(MapEncoder):
             num_layers=num_layers,
             dropout=dropout,
         )
+
+    def _validate_parameters(self):
+        """Validate configured vector-map encoder parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.input_dim <= 0:
+            raise ValueError("input_dim must be positive.")
+        if self.type_embedding_dim <= 0:
+            raise ValueError("type_embedding_dim must be positive.")
+        if self.num_polyline_types <= 0:
+            raise ValueError("num_polyline_types must be positive.")
+        if self.num_agent_types <= 0:
+            raise ValueError("num_agent_types must be positive.")
+        if self.vector_attribute_dim < 0:
+            raise ValueError("vector_attribute_dim must be non-negative.")
 
     def forward(
         self,

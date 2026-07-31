@@ -20,15 +20,18 @@ params:
 compatibility:
   dataloaders: [track]
   preprocessors: [displacement]
+  trajectory_encoders: [lstm, mlp]
   postprocessors: [trajectory]
   heads: [point, gaussian, bivariate_gaussian]
-  losses: [mse, nll, bivariate_nll, kl_divergence]
+  losses: [weighted_sum]
   map: {preprocessors: [], encoders: []}
   interaction: {preprocessors: [], encoders: []}
 
 metadata:
   allow_extra_params: false
   requires_checkpoint: true
+  default_trajectory_encoder: lstm
+  default_loss: weighted_sum
   objectives:
     point:
       - {name: mse, key: reconstruction, weight: 1.0}
@@ -42,5 +45,6 @@ metadata:
   composition:
     head: {constructor_arg: prediction_head, input_dim_from: hidden_dim}
     components:
+      trajectory_encoder: trajectory_encoder
       preprocessor: preprocessor
       postprocessor: postprocessor

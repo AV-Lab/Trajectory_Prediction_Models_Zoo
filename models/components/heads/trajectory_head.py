@@ -16,14 +16,30 @@ class BaseTrajectoryHead(nn.Module, ABC):
     def __init__(self, input_dim, output_dim):
         super().__init__()
         self.input_dim = int(input_dim)
-        expected_output_dim = int(type(self).output_dim)
-        if output_dim is not None and int(output_dim) != expected_output_dim:
-            raise ValueError(
-                f"{type(self).__name__} expects output_dim={expected_output_dim}, "
-                f"got {output_dim}."
-            )
-        self.output_dim = expected_output_dim
+        self.configured_output_dim = (
+            None if output_dim is None else int(output_dim)
+        )
+        self.output_dim = int(type(self).output_dim)
+        self._validate_parameters()
         self.projection = nn.Linear(self.input_dim, self.output_dim)
+
+    def _validate_parameters(self):
+        """Validate configured head parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if (
+            self.configured_output_dim is not None
+            and self.configured_output_dim != self.output_dim
+        ):
+            raise ValueError(
+                f"{type(self).__name__} expects output_dim={self.output_dim}, "
+                f"got {self.configured_output_dim}."
+            )
 
     def forward(self, features):
         return self.projection(features)
@@ -88,6 +104,23 @@ class GMMTrajectoryHead(nn.Module):
         self.rho_epsilon = float(rho_epsilon)
         self.covariance_epsilon = float(covariance_epsilon)
 
+        self._validate_parameters()
+
+        self.parameter_projection = nn.Linear(
+            self.input_dim,
+            self.num_modes * self.pred_len * self.output_dim,
+        )
+        self.mode_projection = nn.Linear(self.input_dim, self.num_modes)
+
+    def _validate_parameters(self):
+        """Validate configured GMM-head parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
         if self.input_dim < 1:
             raise ValueError("input_dim must be positive.")
         if self.pred_len < 1:
@@ -102,12 +135,6 @@ class GMMTrajectoryHead(nn.Module):
             raise ValueError("rho_epsilon must be between zero and one.")
         if self.covariance_epsilon <= 0.0:
             raise ValueError("covariance_epsilon must be positive.")
-
-        self.parameter_projection = nn.Linear(
-            self.input_dim,
-            self.num_modes * self.pred_len * self.output_dim,
-        )
-        self.mode_projection = nn.Linear(self.input_dim, self.num_modes)
 
     def forward(self, features):
         if features.size(-1) != self.input_dim:

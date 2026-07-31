@@ -1,7 +1,7 @@
 # Component category used by the registry.
 # Examples: model, loss, dataset, dataloader, optimizer, scheduler,
-# preprocessor, map_preprocessor, interaction_preprocessor,
-# map_encoder, interaction_encoder, head.
+# preprocessor, trajectory_encoder, map_preprocessor,
+# interaction_preprocessor, map_encoder, interaction_encoder, head.
 component_type: component
 
 # Canonical registry name. This is the stable name users should put in config/CLI.

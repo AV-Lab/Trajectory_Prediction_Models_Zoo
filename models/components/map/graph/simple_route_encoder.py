@@ -3,7 +3,7 @@
 
 import torch
 
-from .base import MapEncoder, build_mlp
+from ..base import MapEncoder, build_mlp
 
 
 class SimpleRouteEncoder(MapEncoder):
@@ -52,22 +52,36 @@ class SimpleRouteEncoder(MapEncoder):
         super().__init__()
         self.embedding_dim = int(embedding_dim)
         self.num_points = int(num_points)
-        if self.num_points <= 0:
-            raise ValueError("num_points must be positive.")
         self.num_routes = int(num_routes)
-        if self.num_routes <= 0:
-            raise ValueError("num_routes must be positive.")
         if hidden_dim is None:
             hidden_dim = embedding_dim
+        self.hidden_dim = int(hidden_dim)
+        self.num_layers = int(num_layers)
+        self.dropout = float(dropout)
+        self._validate_parameters()
 
         # Flattening preserves the fixed order of all [x, y, dx, dy] points.
         self.lane_mlp = build_mlp(
             input_dim=self.num_points * self.POINT_FEATURE_DIM,
-            hidden_dim=hidden_dim,
-            output_dim=embedding_dim,
-            num_layers=num_layers,
-            dropout=dropout,
+            hidden_dim=self.hidden_dim,
+            output_dim=self.embedding_dim,
+            num_layers=self.num_layers,
+            dropout=self.dropout,
         )
+
+    def _validate_parameters(self):
+        """Validate configured route-encoder parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.num_points <= 0:
+            raise ValueError("num_points must be positive.")
+        if self.num_routes <= 0:
+            raise ValueError("num_routes must be positive.")
 
     def forward(self, routes, route_mask=None):
         """

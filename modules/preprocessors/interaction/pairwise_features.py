@@ -63,6 +63,19 @@ class PairwiseFeaturePreprocessor(nn.Module):
         self.displacement_mode = displacement_mode
         self.normalize_displacements = bool(normalize_displacements)
         self.eps = float(eps)
+        self._validate_parameters()
+
+    def _validate_parameters(self):
+        """Validate configured pairwise-feature parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.eps <= 0.0:
+            raise ValueError("eps must be positive.")
 
     @property
     def feature_dim(self):

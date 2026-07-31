@@ -10,7 +10,11 @@ module only owns *how* an epoch runs and what gets saved.
 import os
 import torch
 
-from training.registry.builders import build_component, build_loss
+from training.registry.builders import (
+    build_component,
+    build_loss,
+    fetch_component,
+)
 from training.trainers.base import BaseTrainer
 
 try:
@@ -37,6 +41,7 @@ class GradientTrainer(BaseTrainer):
         train_cfg,
         checkpoint_cfg,
         device,
+        scheduler_step_interval="epoch",
     ):
         """
         Initialize the trainer and create the checkpoint save directory.
@@ -46,45 +51,90 @@ class GradientTrainer(BaseTrainer):
             criterion (callable): Loss function, called as
                 `criterion(prediction, batch["output"])`.
             optimizer (torch.optim.Optimizer): Optimizer stepped once per batch.
-            scheduler or None: LR scheduler stepped once per epoch via
-                `.step()` (no metric argument), or None to disable.
+            scheduler or None: LR scheduler stepped at the configured
+                batch or epoch cadence, or None to disable.
             train_cfg (dict): Training config; must contain `"epochs"` and
                 `"save_dir"`.
             checkpoint_cfg (dict): Full resolved training config, saved in
                 checkpoints so inference/evaluation can rebuild the pipeline.
             device (torch.device): Device to run training on.
+            scheduler_step_interval (str): ``batch`` or ``epoch`` cadence.
 
         Returns:
             None
         """
-        self.model = model.to(device)
+        self.model = model
         self.criterion = criterion
         self.optimizer = optimizer
         self.scheduler = scheduler
         self.train_cfg = train_cfg
         self.checkpoint_cfg = checkpoint_cfg
-        self.device = device
+        self.device = torch.device(device)
+        self.scheduler_step_interval = str(scheduler_step_interval)
 
         self.epochs = train_cfg["epochs"]
         self.save_dir = train_cfg["save_dir"]
         self.best_val_loss = float("inf")
+        self._validate_parameters()
+        self.model = self.model.to(self.device)
+        if hasattr(self.criterion, "to"):
+            self.criterion = self.criterion.to(self.device)
 
         os.makedirs(self.save_dir, exist_ok=True)
+
+    def _validate_parameters(self):
+        """Validate configured gradient-trainer parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.model is None:
+            raise ValueError("GradientTrainer requires a model.")
+        if self.criterion is None:
+            raise ValueError("GradientTrainer requires a criterion.")
+        if self.optimizer is None:
+            raise ValueError("GradientTrainer requires an optimizer.")
+        if int(self.epochs) <= 0:
+            raise ValueError("epochs must be positive.")
+        if not self.save_dir:
+            raise ValueError("save_dir must not be empty.")
+        if self.scheduler_step_interval not in {"batch", "epoch"}:
+            raise ValueError(
+                "scheduler_step_interval must be 'batch' or 'epoch'."
+            )
 
     @classmethod
     def from_config(cls, model, config, device):
         """Build gradient components from the resolved training config."""
         criterion = build_loss(config["loss"])
+        parameters = model.parameters()
+        parameter_groups = getattr(model, "optimizer_parameter_groups", None)
+        if callable(parameter_groups):
+            base_lr = config["optimizer"]["params"]["lr"]
+            parameters = parameter_groups(base_lr)
         optimizer = build_component(
             "optimizer",
             config["optimizer"],
-            model.parameters(),
+            parameters,
         )
         scheduler = build_component(
             "scheduler",
             config["scheduler"],
             optimizer,
         )
+        scheduler_step_interval = "epoch"
+        if scheduler is not None:
+            scheduler_spec = fetch_component(
+                "scheduler",
+                config["scheduler"]["name"],
+            )
+            scheduler_step_interval = scheduler_spec.metadata.get(
+                "step_interval",
+                "epoch",
+            )
         return cls(
             model=model,
             criterion=criterion,
@@ -93,6 +143,7 @@ class GradientTrainer(BaseTrainer):
             train_cfg=config["training"],
             checkpoint_cfg=config,
             device=device,
+            scheduler_step_interval=scheduler_step_interval,
         )
 
     def _move_to_device(self, value):
@@ -209,6 +260,8 @@ class GradientTrainer(BaseTrainer):
                 target), so no loss could be computed.
         """
         self.model.train()
+        if hasattr(self.criterion, "train"):
+            self.criterion.train()
         running_loss = 0.0
         num_steps = 0
         skipped_batches = 0
@@ -229,7 +282,29 @@ class GradientTrainer(BaseTrainer):
             loss = self.criterion(prediction, batch["output"])
 
             loss.backward()
+            gradient_clip_value = getattr(
+                self.model,
+                "gradient_clip_value",
+                None,
+            )
+            if gradient_clip_value is not None:
+                torch.nn.utils.clip_grad_value_(
+                    self.model.parameters(),
+                    float(gradient_clip_value),
+                )
             self.optimizer.step()
+            if (
+                self.scheduler is not None
+                and self.scheduler_step_interval == "batch"
+            ):
+                self.scheduler.step()
+            step_annealers = getattr(
+                self.criterion,
+                "step_annealers",
+                None,
+            )
+            if callable(step_annealers):
+                step_annealers()
 
             running_loss += loss.item()
             num_steps += 1
@@ -262,6 +337,8 @@ class GradientTrainer(BaseTrainer):
                 target), so no loss could be computed.
         """
         self.model.eval()
+        if hasattr(self.criterion, "eval"):
+            self.criterion.eval()
         running_loss = 0.0
         num_steps = 0
         skipped_batches = 0
@@ -276,7 +353,16 @@ class GradientTrainer(BaseTrainer):
                 skipped_batches += 1
                 continue
 
-            prediction = self.model(batch["input"])
+            validation_forward = getattr(
+                self.model,
+                "validation_forward",
+                None,
+            )
+            prediction = (
+                validation_forward(batch["input"])
+                if callable(validation_forward)
+                else self.model(batch["input"])
+            )
             loss = self.criterion(prediction, batch["output"])
 
             running_loss += loss.item()
@@ -318,6 +404,11 @@ class GradientTrainer(BaseTrainer):
                 "model_state_dict": self.model.state_dict(),
                 "optimizer_state_dict": self.optimizer.state_dict(),
                 "scheduler_state_dict": self.scheduler.state_dict() if self.scheduler else None,
+                "criterion_state_dict": (
+                    self.criterion.state_dict()
+                    if hasattr(self.criterion, "state_dict")
+                    else None
+                ),
             },
             checkpoint_path,
         )
@@ -330,8 +421,8 @@ class GradientTrainer(BaseTrainer):
         `eval_every` epochs, and always on the final epoch regardless of
         `eval_every`, so `best.pth`/`best_val_loss` never go stale relative
         to the last epoch trained. Whenever validation runs and improves on
-        `self.best_val_loss`, `"best.pth"` is also saved. The scheduler (if
-        any) steps once per epoch, after the epoch's checkpointing.
+        `self.best_val_loss`, `"best.pth"` is also saved. The scheduler
+        follows the batch/epoch cadence declared by its registry metadata.
 
         Args:
             train_loader: Iterable of training batches.
@@ -388,5 +479,8 @@ class GradientTrainer(BaseTrainer):
                 else:
                     print(f"Epoch {epoch}: train_loss={train_loss:.6f}, val_loss=skipped")
 
-            if self.scheduler is not None:
+            if (
+                self.scheduler is not None
+                and self.scheduler_step_interval == "epoch"
+            ):
                 self.scheduler.step()

@@ -10,7 +10,20 @@ class GaussianKLDivergenceLoss(nn.Module):
     def __init__(self, free_bits, reduction):
         super().__init__()
         self.free_bits = float(free_bits)
-        self.reduction = reduction
+        self.reduction = str(reduction)
+        self._validate_parameters()
+
+    def _validate_parameters(self):
+        """Validate configured KL-divergence parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.free_bits < 0.0:
+            raise ValueError("free_bits must be non-negative.")
 
     def forward(self, latent, output):
         del output

@@ -25,10 +25,8 @@ class BaseTrajectoryLoader(DataLoader):
         num_workers,
         load_sensors,
     ):
-        if self.layout is None:
-            raise ValueError("Subclasses must define a batching layout.")
-
         self.load_sensors = bool(load_sensors)
+        self._validate_parameters()
 
         super().__init__(
             dataset,
@@ -37,6 +35,18 @@ class BaseTrajectoryLoader(DataLoader):
             num_workers=num_workers,
             collate_fn=self._collate_fn,
         )
+
+    def _validate_parameters(self):
+        """Validate configured loader parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.layout is None:
+            raise ValueError("Subclasses must define a batching layout.")
 
     def _collate_fn(self, samples):
         samples = list(samples)

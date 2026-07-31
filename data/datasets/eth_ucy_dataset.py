@@ -77,12 +77,11 @@ class ETHUCYDataset(BaseTrajectoryDataset):
         self.root = Path(root)
         self.fold = str(fold).strip().lower()
         self.split = str(split).strip().lower()
+        self.load_map = bool(load_map)
         # ETH/UCY test is a fully annotated held-out scene, not an
         # observation-only challenge split.
         self.has_future = True
-
-        if load_map:
-            raise ValueError("ETH/UCY does not provide map data.")
+        self._validate_parameters()
 
         self.split_path = self.root / self.fold / self.split
         if not self.split_path.is_dir():
@@ -97,6 +96,19 @@ class ETHUCYDataset(BaseTrajectoryDataset):
             scenarios.extend(self._load_scenarios(path))
         scenarios = self.select_fraction(scenarios)
         self.samples = self._build_samples(scenarios)
+
+    def _validate_parameters(self):
+        """Validate configured ETH/UCY parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        super()._validate_parameters()
+        if self.load_map:
+            raise ValueError("ETH/UCY does not provide map data.")
 
     @staticmethod
     def _integer_identifier(raw_value, field_name, path, line_number):

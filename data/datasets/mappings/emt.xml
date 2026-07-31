@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<class_mapping dataset="emt">
+  <class raw="Pedestrian" canonical="pedestrian"/>
+  <class raw="Cyclist" canonical="cyclist"/>
+  <class raw="Motorbike" canonical="motorcyclist"/>
+  <class raw="Small_motorised_vehicle" canonical="vehicle"/>
+  <class raw="Medium_vehicle" canonical="vehicle"/>
+  <class raw="Large_vehicle" canonical="vehicle"/>
+  <class raw="Car" canonical="vehicle"/>
+  <class raw="Bus" canonical="vehicle"/>
+  <class raw="Emergency_vehicle" canonical="vehicle"/>
+  <class raw="Vehicle_traffic_light" canonical="unknown"/>
+  <class raw="Other_traffic_light" canonical="unknown"/>
+</class_mapping>

@@ -1,0 +1,31 @@
+component_type: trajectory_encoder
+name: lstm
+aliases: []
+class_path: models.components.trajectory.LSTMTrajectoryEncoder
+description: Masked recurrent encoder producing one embedding per agent history.
+
+params:
+  input_dim: {type: int, default: 2}
+  input_embedding_dim: {type: int, default: 128}
+  embedding_dim: {type: int, default: 256}
+  num_layers: {type: int, default: 2}
+  dropout: {type: float, default: 0.0}
+
+contracts:
+  input: "trajectory [B,N,T,F], trajectory_mask [B,N,T]"
+  output: "agent embedding [B,N,embedding_dim]"
+
+compatibility:
+  models:
+    - lstm_autoregressive
+    - lstm_direct
+    - cvae_autoregressive
+    - cvae_direct
+    - context_cvae
+    - autoregressive_gan
+    - direct_gan
+    - gcn
+    - gat
+
+metadata:
+  allow_extra_params: false

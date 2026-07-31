@@ -13,6 +13,17 @@ class NodeReconstructionLoss(nn.Module):
         super().__init__()
         self.beta = float(beta)
         self.reduction = str(reduction)
+        self._validate_parameters()
+
+    def _validate_parameters(self):
+        """Validate configured loss parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
         if self.beta <= 0.0:
             raise ValueError("beta must be positive.")
 

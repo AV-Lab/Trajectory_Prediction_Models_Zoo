@@ -48,12 +48,37 @@ class GridEncoder(InteractionEncoder):
         self.cell_feature_dim = int(cell_feature_dim)
         self.embedding_dim = int(embedding_dim)
         self.input_dim = self.num_cells * self.cell_feature_dim
+        self.hidden_dim = (
+            None if hidden_dim is None else int(hidden_dim)
+        )
+        self.dropout = float(dropout)
+        self._validate_parameters()
         self.mlp = _make_mlp(
             input_dim=self.input_dim,
             embedding_dim=self.embedding_dim,
-            hidden_dim=hidden_dim,
-            dropout=dropout,
+            hidden_dim=self.hidden_dim,
+            dropout=self.dropout,
         )
+
+    def _validate_parameters(self):
+        """Validate configured grid-encoder parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.grid_size <= 0:
+            raise ValueError("grid_size must be positive.")
+        if self.cell_feature_dim <= 0:
+            raise ValueError("cell_feature_dim must be positive.")
+        if self.embedding_dim <= 0:
+            raise ValueError("embedding_dim must be positive.")
+        if self.hidden_dim is not None and self.hidden_dim <= 0:
+            raise ValueError("hidden_dim must be positive when provided.")
+        if not 0.0 <= self.dropout < 1.0:
+            raise ValueError("dropout must be in [0, 1).")
 
     def _validate_grid(self, grid):
         expected_tail = (

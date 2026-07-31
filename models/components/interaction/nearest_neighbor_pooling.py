@@ -34,18 +34,23 @@ class NearestNeighborPooling(InteractionEncoder):
 
         self.embedding_dim = int(embedding_dim)
         self.include_displacements = bool(include_displacements)
+        self.hidden_dim = (
+            None if hidden_dim is None else int(hidden_dim)
+        )
+        self.dropout = float(dropout)
+        self._validate_parameters()
 
         self.feature_dim = 4 if self.include_displacements else 2
         layers = []
-        if hidden_dim is not None:
+        if self.hidden_dim is not None:
             layers.extend([
-                nn.Linear(self.feature_dim, int(hidden_dim)),
+                nn.Linear(self.feature_dim, self.hidden_dim),
                 nn.ReLU(),
             ])
-            if dropout > 0.0:
-                layers.append(nn.Dropout(dropout))
+            if self.dropout > 0.0:
+                layers.append(nn.Dropout(self.dropout))
             layers.extend([
-                nn.Linear(int(hidden_dim), self.embedding_dim),
+                nn.Linear(self.hidden_dim, self.embedding_dim),
                 nn.ReLU(),
             ])
         else:
@@ -54,6 +59,22 @@ class NearestNeighborPooling(InteractionEncoder):
                 nn.ReLU(),
             ])
         self.neighbor_embedding = nn.Sequential(*layers)
+
+    def _validate_parameters(self):
+        """Validate configured neighbor-pooling parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.embedding_dim <= 0:
+            raise ValueError("embedding_dim must be positive.")
+        if self.hidden_dim is not None and self.hidden_dim <= 0:
+            raise ValueError("hidden_dim must be positive when provided.")
+        if not 0.0 <= self.dropout < 1.0:
+            raise ValueError("dropout must be in [0, 1).")
 
     def forward(self, interaction_features):
         """Embed neighbors independently and perform masked max pooling.

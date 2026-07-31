@@ -8,7 +8,7 @@ import torch
 
 from data.datasets.categories import CANONICAL_CLASSES, UNKNOWN
 
-from .base import BaseMapFeaturePreprocessor, MAP_LAYER_KEYS, as_xy_array
+from ..base import BaseMapFeaturePreprocessor, MAP_LAYER_KEYS, as_xy_array
 
 
 class VectorMapPreprocessor(BaseMapFeaturePreprocessor):
@@ -57,31 +57,41 @@ class VectorMapPreprocessor(BaseMapFeaturePreprocessor):
         )
 
         self.max_vectors = int(max_vectors)
-        if self.max_vectors <= 0:
-            raise ValueError("max_vectors must be positive.")
-
         self.max_polylines = int(max_polylines)
-        if self.max_polylines <= 0:
-            raise ValueError("max_polylines must be positive.")
-
         self.vector_spacing_m = float(vector_spacing_m)
-        if self.vector_spacing_m <= 0.0:
-            raise ValueError("vector_spacing_m must be positive.")
-
-        layer_names = MAP_LAYER_KEYS
-        unknown_layers = set(layer_names) - set(self.POLYLINE_TYPE_NAMES)
-        if unknown_layers:
-            names = ", ".join(sorted(unknown_layers))
-            raise ValueError(f"Unknown VectorNet map layer names: {names}.")
-        self.layer_names = tuple(layer_names)
+        self.layer_names = tuple(MAP_LAYER_KEYS)
         self.include_agent_polylines = bool(include_agent_polylines)
         self.rotate_to_target_heading = bool(rotate_to_target_heading)
+        self._validate_parameters()
         self._type_ids = {
             name: index for index, name in enumerate(self.POLYLINE_TYPE_NAMES)
         }
         self._agent_type_ids = {
             name: index for index, name in enumerate(CANONICAL_CLASSES)
         }
+
+    def _validate_parameters(self):
+        """Validate configured vector-map parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        super()._validate_parameters()
+        if self.max_vectors <= 0:
+            raise ValueError("max_vectors must be positive.")
+        if self.max_polylines <= 0:
+            raise ValueError("max_polylines must be positive.")
+        if self.vector_spacing_m <= 0.0:
+            raise ValueError("vector_spacing_m must be positive.")
+        unknown_layers = set(self.layer_names) - set(
+            self.POLYLINE_TYPE_NAMES
+        )
+        if unknown_layers:
+            names = ", ".join(sorted(unknown_layers))
+            raise ValueError(f"Unknown VectorNet map layer names: {names}.")
 
     def process_sample(
         self,

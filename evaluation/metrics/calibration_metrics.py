@@ -14,15 +14,37 @@ class UncertaintyMetricsAccumulator:
             confidence_levels = [index / 10.0 for index in range(1, 10)]
 
         self.confidence_levels = [float(level) for level in confidence_levels]
+        self.eps = float(eps)
+        self._validate_parameters()
         self.thresholds = [
             -2.0 * math.log(1.0 - level)
             for level in self.confidence_levels
         ]
-        self.eps = float(eps)
         self.stats = {}
         self.success_counts = [0 for _ in self.confidence_levels]
         self.calibration_count = 0
         self.mahalanobis_sum = 0.0
+
+    def _validate_parameters(self):
+        """Validate configured uncertainty-metric parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if not self.confidence_levels:
+            raise ValueError("confidence_levels must not be empty.")
+        if any(
+            not 0.0 < level < 1.0
+            for level in self.confidence_levels
+        ):
+            raise ValueError(
+                "confidence_levels must lie strictly between zero and one."
+            )
+        if self.eps <= 0.0:
+            raise ValueError("eps must be positive.")
 
     def update(self, prediction, target, mask=None):
         trajectories = prediction["trajectories"]
@@ -30,9 +52,7 @@ class UncertaintyMetricsAccumulator:
         if covariances is None:
             return
         if trajectories.size(-3) != 1:
-            raise ValueError(
-                "Gaussian-mixture calibration is not implemented yet."
-            )
+            return
 
         mean = trajectories.select(dim=-3, index=0)
         covariance = covariances.select(dim=-4, index=0)

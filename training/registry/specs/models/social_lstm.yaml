@@ -1,36 +1,28 @@
 component_type: model
 name: social_lstm
-aliases: [social_lstm_gaussian, social_lstm_bivariate, social_lstm_bivariate_gaussian]
+aliases: []
 class_path: models.sota.social_lstm.SocialLSTM
-description: SocialLSTM with hidden-state social pooling in the recurrent loop.
+description: Autoregressive SocialLSTM with summed hidden-state grids and bivariate Gaussian or deterministic point output.
 
 params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
   input_dim: {type: int, default: 2}
-  embedding_dim: {type: int, default: 128}
-  hidden_dim: {type: int, default: 256}
-  num_layers: {type: int, default: 2}
-  dropout: {type: float, default: 0.0}
-  output_dim: {type: any, default: null}
-  output_type: {type: str, default: point, choices: [point, gaussian, bivariate_gaussian]}
-  interaction_embedding_dim: {type: int, default: 32}
-  interaction_hidden_dim: {type: any, default: null}
-  grid_size: {type: int, default: 4}
-  cell_size: {type: float, default: 2.0}
-  fusion_dim: {type: any, default: null}
-  social_aggregation: {type: str, default: mean, choices: [mean, sum]}
+  embedding_dim: {type: int, default: 64}
+  hidden_dim: {type: int, default: 128}
 
 contracts:
-  input:
-    loader: scene
-    required_keys: [obs_traj, obs_disp, agent_mask, pred_len]
-  output:
-    prediction_space: displacement
+  training_input: "scene-layout batch with relative trajectories and world anchors"
+  inference_input: "one loader-selected raw scene containing objects"
+  output: "bivariate Gaussian parameters [B,N,pred_len,5] with autoregressive world-frame prediction"
 
 compatibility:
+  trainers: [gradient]
   dataloaders: [scene]
-  preprocessors: [displacement]
-  heads: [point, gaussian, bivariate_gaussian]
-  losses: [mse, nll, bivariate_nll]
+  preprocessors: [relative_position]
+  postprocessors: [translation]
+  heads: [point, bivariate_gaussian]
+  losses: [mse, bivariate_nll]
   map:
     preprocessors: []
     encoders: []
@@ -41,10 +33,13 @@ compatibility:
 metadata:
   allow_extra_params: false
   requires_checkpoint: true
-  alias_params:
-    social_lstm_gaussian:
-      output_type: gaussian
-    social_lstm_bivariate:
-      output_type: bivariate_gaussian
-    social_lstm_bivariate_gaussian:
-      output_type: bivariate_gaussian
+  default_trainer: gradient
+  composition:
+    head:
+      constructor_arg: prediction_head
+      input_dim_from: hidden_dim
+    components:
+      preprocessor: preprocessor
+      postprocessor: postprocessor
+      interaction_preprocessor: interaction_preprocessor
+      interaction_encoder: interaction_encoder

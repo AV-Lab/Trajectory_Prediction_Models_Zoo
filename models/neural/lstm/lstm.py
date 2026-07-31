@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""LSTM trajectory predictors with shared preprocessing and encoding.
+"""LSTM trajectory predictors with shared preprocessing and composition.
 
 ``_BaseTrajectoryLSTM`` owns the common track-layout preprocessing,
-single-sample inference, motion encoder, prediction formatting, and
-postprocessing pipeline. Its two concrete variants differ only in decoding:
+single-sample inference, trajectory-encoder invocation, prediction formatting,
+and postprocessing pipeline. Its two concrete variants define independent
+decoders:
 
 - ``AutoregressiveLSTMModel`` recurrently predicts one displacement at a time.
 - ``DirectLSTMModel`` predicts the complete multimodal future directly from
@@ -17,6 +18,10 @@ import torch
 import torch.nn as nn
 
 from models.base_model import BaseModel
+from models.components.trajectory import (
+    AutoregressiveLSTMDecoder,
+    DirectMLPDecoder,
+)
 
 
 def _make_mlp(input_dim, output_dim, hidden_dim=None, num_layers=2, dropout=0.0):
@@ -51,7 +56,13 @@ def _make_mlp(input_dim, output_dim, hidden_dim=None, num_layers=2, dropout=0.0)
 
 
 class _BaseTrajectoryLSTM(BaseModel):
-    """Shared encoding, preprocessing, and inference contract for LSTM models."""
+    """Shared preprocessing, trajectory encoding, and inference contract.
+
+    The base model owns no neural trajectory-encoding architecture. A
+    registered ``trajectory_encoder`` component receives masked observation
+    displacements and returns one embedding per retained track. Concrete
+    models decide how that embedding initializes or conditions their decoder.
+    """
 
     _OBSERVATION_FIELDS = (
         "obs_traj",
@@ -68,27 +79,22 @@ class _BaseTrajectoryLSTM(BaseModel):
     def __init__(
         self,
         prediction_head,
+        trajectory_encoder,
         obs_len,
         pred_len,
         input_dim,
-        embedding_dim,
-        hidden_dim,
-        num_layers,
-        dropout,
         preprocessor,
         postprocessor,
     ):
-        """Initialize the shared trajectory preprocessing and motion encoder.
+        """Initialize shared trajectory preprocessing and composition.
 
         Args:
             prediction_head: Converts decoder features into trajectory values.
+            trajectory_encoder: Encodes masked observed displacements into one
+                vector per track.
             obs_len: Number of observed trajectory states.
             pred_len: Number of future states to predict.
             input_dim: Coordinate or displacement feature dimension.
-            embedding_dim: Input-embedding dimension.
-            hidden_dim: Encoder LSTM hidden-state dimension.
-            num_layers: Number of stacked encoder LSTM layers.
-            dropout: Encoder LSTM dropout probability.
             preprocessor: Converts raw trajectories into fixed-size tensors.
             postprocessor: Converts predicted displacements to trajectories.
 
@@ -96,30 +102,56 @@ class _BaseTrajectoryLSTM(BaseModel):
             None.
         """
         super().__init__(preprocessor=preprocessor, postprocessor=postprocessor)
-        if prediction_head is None:
-            raise ValueError(f"{type(self).__name__} requires a prediction_head.")
-
         self.input_dim = int(input_dim)
-        self.embedding_dim = int(embedding_dim)
-        self.hidden_dim = int(hidden_dim)
-        self.num_layers = int(num_layers)
-        self.dropout = float(dropout)
         self.obs_len = int(obs_len)
         self.pred_len = int(pred_len)
         self.prediction_head = prediction_head
-        self.output_dim = prediction_head.output_dim
+        self.trajectory_encoder = trajectory_encoder
+        self.output_dim = (
+            None if prediction_head is None else prediction_head.output_dim
+        )
+        _BaseTrajectoryLSTM._validate_parameters(self)
 
-        self.input_embedding = nn.Sequential(
-            nn.Linear(self.input_dim, self.embedding_dim),
-            nn.ReLU(),
+    def _validate_parameters(self):
+        """Validate configured shared LSTM parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.prediction_head is None:
+            raise ValueError(
+                f"{type(self).__name__} requires a prediction_head."
+            )
+        if self.trajectory_encoder is None:
+            raise ValueError(
+                f"{type(self).__name__} requires a trajectory_encoder."
+            )
+        if self.obs_len < 2:
+            raise ValueError("obs_len must be at least 2.")
+        if self.pred_len <= 0:
+            raise ValueError("pred_len must be positive.")
+        if self.input_dim <= 0:
+            raise ValueError("input_dim must be positive.")
+        if int(self.trajectory_encoder.input_dim) != self.input_dim:
+            raise ValueError(
+                "trajectory_encoder.input_dim must match model input_dim."
+            )
+        encoder_obs_len = getattr(
+            self.trajectory_encoder,
+            "obs_len",
+            None,
         )
-        self.encoder = nn.LSTM(
-            input_size=self.embedding_dim,
-            hidden_size=self.hidden_dim,
-            num_layers=self.num_layers,
-            batch_first=True,
-            dropout=self.dropout if self.num_layers > 1 else 0.0,
-        )
+        if (
+            encoder_obs_len is not None
+            and int(encoder_obs_len) != self.obs_len - 1
+        ):
+            raise ValueError(
+                "trajectory_encoder.obs_len must equal model obs_len - 1 "
+                "when encoding observation displacements."
+            )
 
     def preprocess(self, batch):
         """Convert a raw track-layout batch into model tensors.
@@ -521,18 +553,65 @@ class _BaseTrajectoryLSTM(BaseModel):
             return processed
         return self.postprocessor.process(raw_output, model_input["last_position"])
 
-    def _encode(self, obs_input):
-        """Encode an observed motion sequence.
+    def _collect_trajectory_inputs(self, inputs):
+        """Collect observation displacements and their aligned validity mask.
 
         Args:
-            obs_input: Observation tensor shaped ``[N, T, input_dim]``.
+            inputs: Model-input dictionary containing ``obs_disp`` with shape
+                ``[N, obs_len - 1, input_dim]`` and ``obs_mask`` with shape
+                ``[N, obs_len]``.
 
         Returns:
-            The encoder LSTM's final hidden and cell state tuple.
+            A pair ``(obs_disp, obs_disp_mask)``. ``obs_disp_mask`` has shape
+            ``[N, obs_len - 1]`` and marks a displacement valid only when both
+            positions defining it are valid.
+
+        Raises:
+            KeyError: If a required observation field is absent.
+            ValueError: If the observation tensors do not follow the model
+                contract.
         """
-        embedded = self.input_embedding(obs_input)
-        _, state = self.encoder(embedded)
-        return state
+        obs_disp = inputs["obs_disp"]
+        obs_mask = inputs["obs_mask"]
+        if (
+            obs_disp.dim() != 3
+            or obs_disp.size(-1) != self.input_dim
+        ):
+            raise ValueError(
+                "obs_disp must have shape [N, obs_len - 1, input_dim]."
+            )
+        if obs_mask.dim() != 2:
+            raise ValueError("obs_mask must have shape [N, obs_len].")
+        if (
+            obs_disp.size(0) != obs_mask.size(0)
+            or obs_disp.size(1) + 1 != obs_mask.size(1)
+        ):
+            raise ValueError(
+                "obs_disp and obs_mask must describe the same histories."
+            )
+        obs_disp_mask = (
+            obs_mask[:, 1:].to(dtype=torch.bool)
+            & obs_mask[:, :-1].to(dtype=torch.bool)
+        )
+        return obs_disp, obs_disp_mask
+
+    def _encode_trajectory(self, obs_disp, obs_disp_mask):
+        """Encode track-layout histories with the composed trajectory encoder.
+
+        Args:
+            obs_disp: Observation displacements with shape
+                ``[N, obs_len - 1, input_dim]``.
+            obs_disp_mask: Boolean displacement mask with shape
+                ``[N, obs_len - 1]``.
+
+        Returns:
+            Agent embeddings with shape
+            ``[N, trajectory_encoder.embedding_dim]``.
+        """
+        return self.trajectory_encoder(
+            obs_disp.unsqueeze(0),
+            obs_disp_mask.unsqueeze(0),
+        ).squeeze(0)
 
     @abstractmethod
     def forward(self, inputs):
@@ -554,28 +633,106 @@ class AutoregressiveLSTMModel(_BaseTrajectoryLSTM):
     displacement into the next step. Decoding uses no teacher forcing.
     """
 
-    def __init__(self, *args, **kwargs):
-        """Initialize shared components and the autoregressive decoder.
+    def __init__(
+        self,
+        prediction_head,
+        trajectory_encoder,
+        obs_len,
+        pred_len,
+        input_dim,
+        embedding_dim,
+        hidden_dim,
+        num_layers,
+        dropout,
+        preprocessor,
+        postprocessor,
+    ):
+        """Initialize the composed encoder and autoregressive decoder.
 
         Args:
-            *args: Positional arguments forwarded to the shared LSTM base.
-            **kwargs: Keyword arguments forwarded to the shared LSTM base.
+            prediction_head: Converts each decoder state into one displacement
+                distribution or point.
+            trajectory_encoder: Registered history encoder component.
+            obs_len: Number of observed trajectory positions.
+            pred_len: Number of future positions to predict.
+            input_dim: Number of displacement features per timestep.
+            embedding_dim: Decoder input-projection dimension.
+            hidden_dim: Recurrent decoder hidden-state dimension.
+            num_layers: Number of stacked decoder LSTM layers.
+            dropout: Decoder recurrent dropout probability.
+            preprocessor: Track trajectory preprocessor.
+            postprocessor: Displacement-to-trajectory postprocessor.
 
         Returns:
             None.
         """
-        super().__init__(*args, **kwargs)
-        self.decoder_input_embedding = nn.Sequential(
-            nn.Linear(self.input_dim, self.embedding_dim),
-            nn.ReLU(),
+        super().__init__(
+            prediction_head=prediction_head,
+            trajectory_encoder=trajectory_encoder,
+            obs_len=obs_len,
+            pred_len=pred_len,
+            input_dim=input_dim,
+            preprocessor=preprocessor,
+            postprocessor=postprocessor,
         )
-        self.decoder = nn.LSTM(
-            input_size=self.embedding_dim,
-            hidden_size=self.hidden_dim,
+        self.embedding_dim = int(embedding_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.num_layers = int(num_layers)
+        self.dropout = float(dropout)
+        self._validate_parameters()
+
+        self.decoder = AutoregressiveLSTMDecoder(
+            input_dim=self.input_dim,
+            input_embedding_dim=self.embedding_dim,
+            hidden_dim=self.hidden_dim,
             num_layers=self.num_layers,
-            batch_first=True,
-            dropout=self.dropout if self.num_layers > 1 else 0.0,
+            dropout=self.dropout,
+            embed_input=True,
         )
+        self.state_initializer = nn.Linear(
+            int(self.trajectory_encoder.embedding_dim),
+            2 * self.num_layers * self.hidden_dim,
+        )
+
+    def _validate_parameters(self):
+        """Validate autoregressive decoder parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        super()._validate_parameters()
+        if self.embedding_dim <= 0:
+            raise ValueError("embedding_dim must be positive.")
+        if self.hidden_dim <= 0:
+            raise ValueError("hidden_dim must be positive.")
+        if self.num_layers <= 0:
+            raise ValueError("num_layers must be positive.")
+        if not 0.0 <= self.dropout < 1.0:
+            raise ValueError("dropout must be in [0, 1).")
+
+    def _initialize_decoder_state(self, trajectory_embedding):
+        """Project trajectory embeddings into decoder hidden and cell states.
+
+        Args:
+            trajectory_embedding: Encoded histories with shape
+                ``[N, trajectory_encoder.embedding_dim]``.
+
+        Returns:
+            A ``(hidden, cell)`` pair, each shaped
+            ``[num_layers, N, hidden_dim]``.
+        """
+        state = self.state_initializer(trajectory_embedding).view(
+            trajectory_embedding.size(0),
+            2,
+            self.num_layers,
+            self.hidden_dim,
+        )
+        hidden = state[:, 0].permute(1, 0, 2).contiguous()
+        cell = state[:, 1].permute(1, 0, 2).contiguous()
+        return hidden, cell
 
     def forward(self, inputs):
         """Recurrently decode all future displacements.
@@ -590,26 +747,26 @@ class AutoregressiveLSTMModel(_BaseTrajectoryLSTM):
             raise TypeError(
                 "AutoregressiveLSTMModel.forward expects an input dictionary."
             )
-        obs_input = inputs.get("obs_disp")
-        if obs_input is None:
-            obs_input = inputs["obs_traj"]
+        obs_input, obs_input_mask = self._collect_trajectory_inputs(inputs)
         pred_len = inputs.get("pred_len")
         if pred_len is None:
             raise ValueError("Model input is missing pred_len.")
         pred_len = int(pred_len)
 
-        hidden, cell = self._encode(obs_input)
-        decoder_input = obs_input[:, -1, :]
-        predictions = []
-
-        for _ in range(pred_len):
-            embedded = self.decoder_input_embedding(decoder_input).unsqueeze(1)
-            decoder_features, (hidden, cell) = self.decoder(embedded, (hidden, cell))
-            raw_step = self.prediction_head(decoder_features.squeeze(1))
-            predictions.append(raw_step)
-            decoder_input = self.prediction_head.position(raw_step)
-
-        return torch.stack(predictions, dim=-2)
+        trajectory_embedding = self._encode_trajectory(
+            obs_input,
+            obs_input_mask,
+        )
+        hidden, cell = self._initialize_decoder_state(
+            trajectory_embedding
+        )
+        return self.decoder(
+            initial_input=obs_input[:, -1, :],
+            initial_hidden=hidden,
+            initial_cell=cell,
+            pred_len=pred_len,
+            prediction_head=self.prediction_head,
+        )
 
 
 class DirectLSTMModel(_BaseTrajectoryLSTM):
@@ -622,53 +779,80 @@ class DirectLSTMModel(_BaseTrajectoryLSTM):
 
     def __init__(
         self,
-        *args,
+        prediction_head,
+        trajectory_encoder,
+        obs_len,
+        pred_len,
+        input_dim,
+        hidden_dim,
+        dropout,
         num_modes,
         decoder_hidden_dim,
         decoder_num_layers,
-        **kwargs,
+        preprocessor,
+        postprocessor,
     ):
-        """Initialize shared components and the direct decoder.
+        """Initialize the composed encoder and direct decoder.
 
         Args:
-            *args: Positional arguments forwarded to the shared LSTM base.
+            prediction_head: Converts decoder features into trajectory values.
+            trajectory_encoder: Registered history encoder component.
+            obs_len: Number of observed trajectory positions.
+            pred_len: Number of future positions to predict.
+            input_dim: Number of displacement features per timestep.
+            hidden_dim: Decoder feature dimension supplied to the head.
+            dropout: Hidden-layer decoder dropout probability.
             num_modes: Number of trajectory hypotheses for per-step heads.
             decoder_hidden_dim: Hidden dimension of the decoder MLPs.
             decoder_num_layers: Number of linear layers in the decoder MLPs.
-            **kwargs: Keyword arguments forwarded to the shared LSTM base.
+            preprocessor: Track trajectory preprocessor.
+            postprocessor: Displacement-to-trajectory postprocessor.
 
         Returns:
             None.
         """
-        super().__init__(*args, **kwargs)
+        super().__init__(
+            prediction_head=prediction_head,
+            trajectory_encoder=trajectory_encoder,
+            obs_len=obs_len,
+            pred_len=pred_len,
+            input_dim=input_dim,
+            preprocessor=preprocessor,
+            postprocessor=postprocessor,
+        )
+        self.hidden_dim = int(hidden_dim)
+        self.dropout = float(dropout)
+        self.requested_num_modes = int(num_modes)
         self.trajectory_level_head = bool(
             getattr(self.prediction_head, "trajectory_level", False)
         )
         self.single_mode_head = bool(
             getattr(self.prediction_head, "requires_single_mode", False)
         )
-        if self.single_mode_head and int(num_modes) != 1:
-            raise ValueError(
-                f"{type(self.prediction_head).__name__} requires num_modes=1."
-            )
         effective_num_modes = (
             self.prediction_head.num_modes
             if self.trajectory_level_head
-            else num_modes
+            else self.requested_num_modes
         )
         self.num_modes = int(effective_num_modes)
-        if self.num_modes < 1:
-            raise ValueError("num_modes must be at least 1.")
+        self._validate_parameters()
+        encoder_dim = int(self.trajectory_encoder.embedding_dim)
+        self.encoder_projection = (
+            nn.Identity()
+            if encoder_dim == self.hidden_dim
+            else nn.Linear(encoder_dim, self.hidden_dim)
+        )
 
         if self.trajectory_level_head:
             self.direct_decoder = None
             self.confidence_head = None
             return
 
-        decoder_output_dim = self.num_modes * self.pred_len * self.hidden_dim
-        self.direct_decoder = _make_mlp(
+        self.direct_decoder = DirectMLPDecoder(
             input_dim=self.hidden_dim,
-            output_dim=decoder_output_dim,
+            feature_dim=self.hidden_dim,
+            pred_len=self.pred_len,
+            num_modes=self.num_modes,
             hidden_dim=decoder_hidden_dim,
             num_layers=decoder_num_layers,
             dropout=self.dropout,
@@ -685,6 +869,27 @@ class DirectLSTMModel(_BaseTrajectoryLSTM):
             else None
         )
 
+    def _validate_parameters(self):
+        """Validate configured direct-decoder parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        super()._validate_parameters()
+        if self.hidden_dim <= 0:
+            raise ValueError("hidden_dim must be positive.")
+        if not 0.0 <= self.dropout < 1.0:
+            raise ValueError("dropout must be in [0, 1).")
+        if self.single_mode_head and self.requested_num_modes != 1:
+            raise ValueError(
+                f"{type(self.prediction_head).__name__} requires num_modes=1."
+            )
+        if self.num_modes < 1:
+            raise ValueError("num_modes must be at least 1.")
+
     def forward(self, inputs):
         """Decode the complete configured prediction horizon directly.
 
@@ -699,9 +904,7 @@ class DirectLSTMModel(_BaseTrajectoryLSTM):
             raise TypeError(
                 "DirectLSTMModel.forward expects an input dictionary."
             )
-        obs_input = inputs.get("obs_disp")
-        if obs_input is None:
-            obs_input = inputs["obs_traj"]
+        obs_input, obs_input_mask = self._collect_trajectory_inputs(inputs)
         pred_len = inputs.get("pred_len")
         if pred_len is None:
             raise ValueError("Model input is missing pred_len.")
@@ -710,17 +913,13 @@ class DirectLSTMModel(_BaseTrajectoryLSTM):
         if pred_len != self.pred_len:
             raise ValueError("DirectLSTMModel pred_len must match its configured horizon.")
 
-        hidden, _ = self._encode(obs_input)
-        latent = hidden[-1]
+        latent = self.encoder_projection(
+            self._encode_trajectory(obs_input, obs_input_mask)
+        )
         if self.trajectory_level_head:
             return self.prediction_head(latent)
 
-        features = self.direct_decoder(latent).view(
-            latent.size(0),
-            self.num_modes,
-            self.pred_len,
-            self.hidden_dim,
-        )
+        features = self.direct_decoder(latent)
         pred_trajs = self.prediction_head(features)
         if self.num_modes == 1:
             return pred_trajs.squeeze(-3)

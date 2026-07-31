@@ -9,6 +9,7 @@ params:
   shuffle: {type: bool, default: false}
   num_workers: {type: int, default: 4}
   load_sensors: {type: bool, default: false}
+  include_context_agents: {type: bool, default: false}
 
 contracts:
   output:
@@ -18,4 +19,4 @@ contracts:
 compatibility:
   preprocessors: [displacement, relative_position]
   map:
-    preprocessors: [simple_route, vector_map]
+    preprocessors: [simple_route, vector_map, raster_map]

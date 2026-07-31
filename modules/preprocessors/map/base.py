@@ -136,13 +136,26 @@ class BaseMapFeaturePreprocessor(ABC):
         side_back_radius_m,
     ):
         self.num_points = int(num_points)
-        if self.num_points <= 0:
-            raise ValueError("num_points must be positive.")
+        self.front_radius_m = float(front_radius_m)
+        self.side_back_radius_m = float(side_back_radius_m)
+        BaseMapFeaturePreprocessor._validate_parameters(self)
 
         self.crop = MapCropConfig(
-            front_radius_m=float(front_radius_m),
-            side_back_radius_m=float(side_back_radius_m),
+            front_radius_m=self.front_radius_m,
+            side_back_radius_m=self.side_back_radius_m,
         )
+
+    def _validate_parameters(self):
+        """Validate configured map-preprocessor parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.num_points <= 0:
+            raise ValueError("num_points must be positive.")
 
     def __call__(self, sample, objects=None):
         return self.process_sample(sample, objects=objects)

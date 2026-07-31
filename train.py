@@ -42,10 +42,11 @@ DEFAULT_COMPONENTS = {
     "preprocessor": "displacement",
     "postprocessor": "trajectory",
     "scheduler": "none",
+    "trajectory_encoder": "auto",
     "map_preprocessor": "none",
     "map_encoder": "none",
-    "interaction_preprocessor": "none",
-    "interaction_encoder": "none",
+    "interaction_preprocessor": "auto",
+    "interaction_encoder": "auto",
 }
 
 COMPONENT_TYPES = ("dataset", *DEFAULT_COMPONENTS)
@@ -126,7 +127,7 @@ def build_parser():
         "--loss_name",
         dest="loss",
         default=DEFAULT_COMPONENTS["loss"],
-        choices=["none", *list_component_names("loss")],
+        choices=["auto", "none", *list_component_names("loss")],
         help=f"Loss component name (default: {DEFAULT_COMPONENTS['loss']}).",
     )
     parser.add_argument(
@@ -156,6 +157,19 @@ def build_parser():
         help=f"Scheduler component name (default: {DEFAULT_COMPONENTS['scheduler']}).",
     )
     parser.add_argument(
+        "--trajectory_encoder",
+        default=DEFAULT_COMPONENTS["trajectory_encoder"],
+        choices=[
+            "auto",
+            "none",
+            *list_component_names("trajectory_encoder"),
+        ],
+        help=(
+            "Trajectory-history encoder component name "
+            f"(default: {DEFAULT_COMPONENTS['trajectory_encoder']})."
+        ),
+    )
+    parser.add_argument(
         "--map_preprocessor",
         default=DEFAULT_COMPONENTS["map_preprocessor"],
         choices=["none", *list_component_names("map_preprocessor")],
@@ -170,7 +184,11 @@ def build_parser():
     parser.add_argument(
         "--interaction_preprocessor",
         default=DEFAULT_COMPONENTS["interaction_preprocessor"],
-        choices=["none", *list_component_names("interaction_preprocessor")],
+        choices=[
+            "auto",
+            "none",
+            *list_component_names("interaction_preprocessor"),
+        ],
         help=(
             "Interaction preprocessor component name "
             f"(default: {DEFAULT_COMPONENTS['interaction_preprocessor']})."
@@ -179,7 +197,11 @@ def build_parser():
     parser.add_argument(
         "--interaction_encoder",
         default=DEFAULT_COMPONENTS["interaction_encoder"],
-        choices=["none", *list_component_names("interaction_encoder")],
+        choices=[
+            "auto",
+            "none",
+            *list_component_names("interaction_encoder"),
+        ],
         help=(
             "Interaction encoder component name "
             f"(default: {DEFAULT_COMPONENTS['interaction_encoder']})."

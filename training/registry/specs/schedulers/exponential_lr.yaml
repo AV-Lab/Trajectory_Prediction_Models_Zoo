@@ -1,0 +1,11 @@
+component_type: scheduler
+name: exponential_lr
+aliases: [exponential]
+class_path: torch.optim.lr_scheduler.ExponentialLR
+description: Exponential learning-rate decay after every optimizer update.
+
+params:
+  gamma: {type: float, default: 0.9999}
+
+metadata:
+  step_interval: batch

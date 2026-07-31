@@ -163,23 +163,34 @@ class TrajZooDataset(BaseTrajectoryDataset):
         self.root = Path(root)
         self.split = split
         self.scenario_ids = {str(s) for s in scenario_ids} if scenario_ids is not None else None
-        self.max_scenarios = self._resolve_max_scenarios(max_scenarios)
+        self.max_scenarios = (
+            None if max_scenarios is None else int(max_scenarios)
+        )
         self.load_map = bool(load_map)
-        self.class_mapping_path = self.root / "mapping.xml"
-        self.class_mapping = self._load_class_mapping()
+        self._validate_parameters()
 
         self.data = self._load_file()
         self.dataset_name = self.data["dataset"]
+        self.class_mapping_path = (
+            Path(__file__).with_name("mappings")
+            / f"{str(self.dataset_name).strip().lower()}.xml"
+        )
+        self.class_mapping = self._load_class_mapping()
+        self._validate_class_mapping_coverage(self.data)
         self.samples = self._build_samples()
 
-    @staticmethod
-    def _resolve_max_scenarios(max_scenarios):
-        if max_scenarios is None:
-            return None
-        value = int(max_scenarios)
-        if value <= 0:
+    def _validate_parameters(self):
+        """Validate configured TrajZoo dataset parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        super()._validate_parameters()
+        if self.max_scenarios is not None and self.max_scenarios <= 0:
             raise ValueError("max_scenarios must be positive when provided.")
-        return value
 
     # ------------------------------------------------------------------ #
     # Loading and validation                                             #
@@ -203,19 +214,18 @@ class TrajZooDataset(BaseTrajectoryDataset):
         with open(path, "rb") as f:
             data = pickle.load(f)
         self._validate(data, path)
-        self._validate_class_mapping_coverage(data)
         return data
 
     def _load_class_mapping(self):
         """
-        Load optional raw-class to canonical-class mapping from root/mapping.xml.
+        Load an optional dataset mapping from ``data/datasets/mappings``.
 
         Returns:
             dict[str, str] or None: Mapping when the XML exists, else None.
 
         Raises:
-            ValueError: If mapping.xml is malformed or maps to an unsupported
-                canonical class.
+            ValueError: If the dataset XML is malformed or maps to an
+                unsupported canonical class.
         """
         path = self.class_mapping_path
         if not path.is_file():
@@ -257,7 +267,7 @@ class TrajZooDataset(BaseTrajectoryDataset):
 
     def _validate_class_mapping_coverage(self, data):
         """
-        Ensure mapping.xml covers every raw class present in converted data.
+        Ensure the dataset XML covers every raw class in converted data.
 
         Args:
             data (dict): Validated raw data dictionary.
@@ -266,7 +276,7 @@ class TrajZooDataset(BaseTrajectoryDataset):
             None
 
         Raises:
-            ValueError: If mapping.xml exists but omits a raw class.
+            ValueError: If the dataset XML exists but omits a raw class.
         """
         if self.class_mapping is None:
             return

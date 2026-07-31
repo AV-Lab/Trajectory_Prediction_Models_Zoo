@@ -43,8 +43,9 @@ def build_config(args, raw_component_params, default_components):
         dict: Structured config with keys `datasets` (train/val dataset
             configs), `dataloader`, `model`, `loss`, `optimizer`,
             `preprocessor`, `postprocessor`, `scheduler`,
-            `map_preprocessor` (each a resolved `{"name", "params"}` config
-            or None), `training` (epochs/save_dir/device/eval_every), and
+            `trajectory_encoder`, `map_preprocessor` (each a resolved
+            `{"name", "params"}` config or None), `training`
+            (epochs/save_dir/device/eval_every), and
             `data` (echoed data-related CLI args for logging/checkpoints).
 
     Raises:
@@ -62,11 +63,32 @@ def build_config(args, raw_component_params, default_components):
     }
 
     model_spec = fetch_component("model", selected["model"])
+    if selected.get("trajectory_encoder") == "auto":
+        selected["trajectory_encoder"] = model_spec.metadata.get(
+            "default_trajectory_encoder",
+            "none",
+        )
+    for component_type in (
+        "interaction_preprocessor",
+        "interaction_encoder",
+    ):
+        if selected.get(component_type) == "auto":
+            selected[component_type] = model_spec.metadata.get(
+                f"default_{component_type}",
+                "none",
+            )
     if selected.get("trainer") == "auto":
         selected["trainer"] = model_spec.metadata.get(
             "default_trainer",
             model_spec.metadata.get("training_strategy", "gradient"),
         )
+    if selected.get("loss") == "auto":
+        default_loss = model_spec.metadata.get("default_loss")
+        if default_loss is None:
+            raise ValueError(
+                f"model/{model_spec.name} does not declare metadata.default_loss."
+            )
+        selected["loss"] = default_loss
 
     component_params = _coerce_all_component_params(
         selected,
@@ -79,12 +101,21 @@ def build_config(args, raw_component_params, default_components):
         if is_none_component(selected["head"])
         else fetch_component("head", selected["head"])
     )
+    trajectory_encoder_spec = (
+        None
+        if is_none_component(selected["trajectory_encoder"])
+        else fetch_component(
+            "trajectory_encoder",
+            selected["trajectory_encoder"],
+        )
+    )
     _inject_shared_sequence_lengths(
         component_params,
         args.obs_len,
         args.pred_len,
         model_spec,
         head_spec,
+        trajectory_encoder_spec,
     )
     _inject_dataset_root(component_params["dataset"], args.data_path)
     _inject_map_data_flags(selected, component_params)
@@ -172,6 +203,13 @@ def build_config(args, raw_component_params, default_components):
         "scheduler": resolve_component_config(
             "scheduler",
             {"name": selected["scheduler"], "params": component_params["scheduler"]},
+        ),
+        "trajectory_encoder": resolve_component_config(
+            "trajectory_encoder",
+            {
+                "name": selected["trajectory_encoder"],
+                "params": component_params["trajectory_encoder"],
+            },
         ),
         "map_preprocessor": resolve_component_config(
             "map_preprocessor",
@@ -339,6 +377,7 @@ def validate_compatibility(cfg):
         "map_encoder": _component_name(cfg["map_encoder"]),
         "interaction_preprocessor": _component_name(cfg["interaction_preprocessor"]),
         "interaction_encoder": _component_name(cfg["interaction_encoder"]),
+        "trajectory_encoder": _component_name(cfg["trajectory_encoder"]),
     }
 
     model_spec = fetch_component("model", names["model"])
@@ -356,6 +395,31 @@ def validate_compatibility(cfg):
     validate_compatible(model_spec, "dataloaders", names["dataloader"], "dataloader")
     validate_compatible(model_spec, "preprocessors", names["preprocessor"], "preprocessor")
     validate_compatible(model_spec, "heads", names["head"], "head")
+    declared_trajectory_encoders = model_spec.compatibility.get(
+        "trajectory_encoders"
+    )
+    if declared_trajectory_encoders is not None:
+        if is_none_component(names["trajectory_encoder"]):
+            raise ValueError(
+                f"model/{model_spec.name} requires a trajectory_encoder."
+            )
+        validate_compatible(
+            model_spec,
+            "trajectory_encoders",
+            names["trajectory_encoder"],
+            "trajectory_encoder",
+        )
+    if not is_none_component(names["trajectory_encoder"]):
+        trajectory_encoder_spec = fetch_component(
+            "trajectory_encoder",
+            names["trajectory_encoder"],
+        )
+        validate_compatible(
+            trajectory_encoder_spec,
+            "models",
+            names["model"],
+            "model",
+        )
     loss_spec = (
         None
         if is_none_component(names["loss"])
@@ -365,6 +429,7 @@ def validate_compatibility(cfg):
         loss_spec is not None and loss_spec.metadata.get("composite", False)
     )
     if composite_loss:
+        validate_compatible(model_spec, "losses", names["loss"], "loss")
         _validate_composite_loss(
             cfg["loss"], model_spec, names["head"], names["model"]
         )
@@ -402,13 +467,29 @@ def validate_compatibility(cfg):
 
 def _validate_composite_loss(loss_cfg, model_spec, head_name, model_name):
     """Validate every atomic term while keeping the composite model-agnostic."""
+    objectives = model_spec.metadata.get("objectives", {})
+    declared_terms = objectives.get(head_name)
+    if declared_terms is None:
+        raise ValueError(
+            f"model/{model_spec.name} has no composite objective for "
+            f"head/{head_name}."
+        )
+    allowed_losses = {
+        term["name"]
+        for term in declared_terms
+        if isinstance(term, dict) and "name" in term
+    }
     for term in loss_cfg["params"]["terms"]:
         if not isinstance(term, dict) or "name" not in term:
             raise ValueError("Every composite loss term must declare a name.")
         atomic_spec = fetch_component("loss", term["name"])
         if atomic_spec.metadata.get("composite", False):
             raise ValueError("Nested composite losses are not supported.")
-        validate_compatible(model_spec, "losses", atomic_spec.name, "loss")
+        if atomic_spec.name not in allowed_losses:
+            raise ValueError(
+                f"loss/{atomic_spec.name} is not declared in the "
+                f"model/{model_spec.name} objective for head/{head_name}."
+            )
         validate_compatible(atomic_spec, "heads", head_name, "head")
         validate_compatible(atomic_spec, "models", model_name, "model")
 
@@ -531,6 +612,7 @@ def _inject_shared_sequence_lengths(
     pred_len,
     model_spec,
     head_spec=None,
+    trajectory_encoder_spec=None,
 ):
     """
     Push the top-level `--obs_len`/`--pred_len` into every component whose
@@ -544,6 +626,9 @@ def _inject_shared_sequence_lengths(
         obs_len (int): Observation length from `--obs_len`.
         pred_len (int): Prediction horizon from `--pred_len`.
         model_spec (ComponentSpec): Selected model spec.
+        head_spec (ComponentSpec or None): Selected prediction-head spec.
+        trajectory_encoder_spec (ComponentSpec or None): Selected
+            trajectory-history encoder spec.
 
     Returns:
         None
@@ -556,6 +641,27 @@ def _inject_shared_sequence_lengths(
         _set_shared_param(component_params["model"], "pred_len", pred_len, "model")
     if head_spec is not None and "pred_len" in head_spec.params:
         _set_shared_param(component_params["head"], "pred_len", pred_len, "head")
+    if (
+        trajectory_encoder_spec is not None
+        and "obs_len" in trajectory_encoder_spec.params
+    ):
+        offset = int(
+            trajectory_encoder_spec.metadata.get(
+                "sequence_length_offset",
+                0,
+            )
+        )
+        encoder_obs_len = int(obs_len) + offset
+        if encoder_obs_len <= 0:
+            raise ValueError(
+                "trajectory_encoder observation length must be positive."
+            )
+        _set_shared_param(
+            component_params["trajectory_encoder"],
+            "obs_len",
+            encoder_obs_len,
+            "trajectory_encoder",
+        )
 
 
 def _inject_dataset_root(dataset_params, data_path):

@@ -38,15 +38,23 @@ class PairwiseNeighborBuilder(nn.Module):
         """
         super().__init__()
 
-        max_neighbors = int(max_neighbors)
-        radius = float(radius)
-        if max_neighbors <= 0:
-            raise ValueError("max_neighbors must be positive.")
-        if radius <= 0.0:
-            raise ValueError("radius must be positive.")
+        self.max_neighbors = int(max_neighbors)
+        self.radius = float(radius)
+        self._validate_parameters()
 
-        self.max_neighbors = max_neighbors
-        self.radius = radius
+    def _validate_parameters(self):
+        """Validate configured neighbor-selection parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.max_neighbors <= 0:
+            raise ValueError("max_neighbors must be positive.")
+        if self.radius <= 0.0:
+            raise ValueError("radius must be positive.")
 
     def _validate_inputs(self, positions, agent_mask, displacements):
         """Validate one scene's position, mask, and displacement tensors.

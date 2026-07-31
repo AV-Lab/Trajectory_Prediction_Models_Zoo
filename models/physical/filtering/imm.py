@@ -79,6 +79,9 @@ class IMM(BaseModel):
         self.speed_epsilon = float(speed_epsilon)
         self.probability_floor = float(probability_floor)
         self.measurement_position_std = float(measurement_position_std)
+        self.alpha = float(alpha)
+        self.beta = float(beta)
+        self.kappa = float(kappa)
         self.initial_stds = (
             float(initial_position_std),
             float(initial_speed_std),
@@ -110,6 +113,57 @@ class IMM(BaseModel):
             ),
         )
 
+        if transition_matrix is None:
+            transition_matrix = [
+                [0.95, 0.025, 0.025],
+                [0.025, 0.95, 0.025],
+                [0.025, 0.025, 0.95],
+            ]
+        self.transition_matrix = torch.as_tensor(
+            transition_matrix,
+            dtype=torch.float32,
+        )
+
+        if initial_mode_probabilities is None:
+            initial_mode_probabilities = [
+                1.0 / self.num_modes
+            ] * self.num_modes
+        self.initial_mode_probabilities = torch.as_tensor(
+            initial_mode_probabilities,
+            dtype=torch.float32,
+        )
+        self._validate_parameters()
+        probabilities = (
+            self.initial_mode_probabilities
+            / self.initial_mode_probabilities.sum()
+        )
+
+        self._ukf = UKFCore(
+            state_dim=self.state_dim,
+            angle_index=3,
+            alpha=self.alpha,
+            beta=self.beta,
+            kappa=self.kappa,
+        )
+        self.register_buffer(
+            "_transition_matrix",
+            self.transition_matrix,
+            persistent=False,
+        )
+        self.register_buffer(
+            "_initial_mode_probabilities", probabilities, persistent=False
+        )
+        self.register_buffer("_device_anchor", torch.empty(0), persistent=False)
+
+    def _validate_parameters(self):
+        """Validate configured IMM parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
         if self.obs_len < self.minimum_observations:
             raise ValueError("IMM requires obs_len >= 3.")
         if self.pred_len < 1:
@@ -119,55 +173,50 @@ class IMM(BaseModel):
         if self.measurement_position_std <= 0.0:
             raise ValueError("measurement_position_std must be positive.")
         if min(self.initial_stds) < 0.0:
-            raise ValueError("Initial-state standard deviations must be nonnegative.")
-        if min(value for mode in self.process_stds for value in mode) < 0.0:
-            raise ValueError("Process standard deviations must be nonnegative.")
-        if min(self.turn_rate_epsilon, self.speed_epsilon, self.probability_floor) <= 0.0:
-            raise ValueError("Motion thresholds and probability_floor must be positive.")
-
-        if transition_matrix is None:
-            transition_matrix = [
-                [0.95, 0.025, 0.025],
-                [0.025, 0.95, 0.025],
-                [0.025, 0.025, 0.95],
-            ]
-        transition = torch.as_tensor(transition_matrix, dtype=torch.float32)
-        if transition.shape != (self.num_modes, self.num_modes):
+            raise ValueError(
+                "Initial-state standard deviations must be nonnegative."
+            )
+        if min(
+            value for mode in self.process_stds for value in mode
+        ) < 0.0:
+            raise ValueError(
+                "Process standard deviations must be nonnegative."
+            )
+        if min(
+            self.turn_rate_epsilon,
+            self.speed_epsilon,
+            self.probability_floor,
+        ) <= 0.0:
+            raise ValueError(
+                "Motion thresholds and probability_floor must be positive."
+            )
+        if self.transition_matrix.shape != (
+            self.num_modes,
+            self.num_modes,
+        ):
             raise ValueError("transition_matrix must have shape [3, 3].")
-        if (transition < 0.0).any() or not torch.isfinite(transition).all():
+        if (
+            (self.transition_matrix < 0.0).any()
+            or not torch.isfinite(self.transition_matrix).all()
+        ):
             raise ValueError("transition_matrix must be finite and nonnegative.")
         if not torch.allclose(
-            transition.sum(dim=-1), torch.ones(self.num_modes), atol=1e-6
+            self.transition_matrix.sum(dim=-1),
+            torch.ones(self.num_modes),
+            atol=1e-6,
         ):
             raise ValueError("Each transition_matrix row must sum to one.")
-
-        if initial_mode_probabilities is None:
-            initial_mode_probabilities = [1.0 / self.num_modes] * self.num_modes
-        probabilities = torch.as_tensor(
-            initial_mode_probabilities, dtype=torch.float32
-        )
-        if probabilities.shape != (self.num_modes,):
+        if self.initial_mode_probabilities.shape != (self.num_modes,):
             raise ValueError("initial_mode_probabilities must have shape [3].")
-        if (probabilities < 0.0).any() or not torch.isfinite(probabilities).all():
+        if (
+            (self.initial_mode_probabilities < 0.0).any()
+            or not torch.isfinite(self.initial_mode_probabilities).all()
+        ):
             raise ValueError(
                 "initial_mode_probabilities must be finite and nonnegative."
             )
-        if probabilities.sum() <= 0.0:
+        if self.initial_mode_probabilities.sum() <= 0.0:
             raise ValueError("initial_mode_probabilities must contain positive mass.")
-        probabilities = probabilities / probabilities.sum()
-
-        self._ukf = UKFCore(
-            state_dim=self.state_dim,
-            angle_index=3,
-            alpha=alpha,
-            beta=beta,
-            kappa=kappa,
-        )
-        self.register_buffer("_transition_matrix", transition, persistent=False)
-        self.register_buffer(
-            "_initial_mode_probabilities", probabilities, persistent=False
-        )
-        self.register_buffer("_device_anchor", torch.empty(0), persistent=False)
 
     def preprocess(self, batch):
         """Convert a raw track-layout batch into filter inputs and targets."""

@@ -14,7 +14,7 @@ contracts:
     prediction: absolute_position_tensor_or_dict
 
 compatibility:
-  models: [gp, vectornet]
+  models: [gp, social_lstm, trajectron_plus_plus, vectornet]
   heads: [point, gaussian, bivariate_gaussian]
 
 metadata:

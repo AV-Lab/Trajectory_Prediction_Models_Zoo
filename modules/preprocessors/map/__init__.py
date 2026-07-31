@@ -2,12 +2,13 @@
 # -*- coding: utf-8 -*-
 
 from .base import BaseMapFeaturePreprocessor, MapCropConfig
-from .simple_route import SimpleRoutePreprocessor
-from .vector_map import VectorMapPreprocessor
+from .graph import SimpleRoutePreprocessor, VectorMapPreprocessor
+from .raster_map import RasterMapPreprocessor
 
 __all__ = [
     "BaseMapFeaturePreprocessor",
     "MapCropConfig",
+    "RasterMapPreprocessor",
     "SimpleRoutePreprocessor",
     "VectorMapPreprocessor",
 ]

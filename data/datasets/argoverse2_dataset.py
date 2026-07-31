@@ -45,8 +45,8 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
     A target agent is any FOCAL or SCORED track (Argoverse 2 scores multiple
     agents per scenario, unlike Argoverse 1 which has a single target). Its
     fine-grained category (focal vs scored) is preserved in the object's
-    metadata for later retrieval. Every non-static track is usable as context;
-    only a target agent's own history is used for past supervision:
+    metadata for later retrieval. Every non-static track is eligible as
+    context; only target-agent history is trusted as model past:
 
         target agent  : target_agent=True,  use_as_context=True,  use_as_past=True
         context agent : target_agent=False, use_as_context=True,  use_as_past=False
@@ -132,15 +132,16 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
         super().__init__(obs_len=obs_len, pred_len=pred_len, **kwargs)
 
         self.split = split.lower()
-        if self.split not in self.SPLIT_INFO:
-            raise ValueError(f"Unknown Argoverse 2 split: {split}")
-
         self.root = Path(root)
+        self.load_map = bool(load_map)
+        self.max_scenarios = (
+            None if max_scenarios is None else int(max_scenarios)
+        )
+        self._validate_parameters()
+
         self.split_info = self.SPLIT_INFO[self.split]
         self.sequence_len = self.split_info["sequence_len"]
         self.has_future = self.split_info["has_future"]
-        self.load_map = bool(load_map)
-        self.max_scenarios = self._resolve_max_scenarios(max_scenarios)
         self._map_cache = {}
 
         self._ensure_parquet_reader_available()
@@ -150,26 +151,20 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
         self.window_centers = self._scenario_window_centers()
         self.samples = self._build_index(scenario_ids)
 
-    @staticmethod
-    def _resolve_max_scenarios(max_scenarios):
-        """
-        Validate the optional cap on number of indexed scenarios.
+    def _validate_parameters(self):
+        """Validate configured Argoverse 2 parameters.
 
         Args:
-            max_scenarios (int or None): Requested cap, or None for no cap.
+            None.
 
         Returns:
-            int or None: The validated positive cap, or None.
-
-        Raises:
-            ValueError: If a non-positive cap is given.
+            None.
         """
-        if max_scenarios is None:
-            return None
-        max_scenarios = int(max_scenarios)
-        if max_scenarios <= 0:
+        super()._validate_parameters()
+        if self.split not in self.SPLIT_INFO:
+            raise ValueError(f"Unknown Argoverse 2 split: {self.split}")
+        if self.max_scenarios is not None and self.max_scenarios <= 0:
             raise ValueError("max_scenarios must be positive.")
-        return max_scenarios
 
     @staticmethod
     def _ensure_parquet_reader_available():
@@ -569,7 +564,7 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
             "agent_class": to_canonical(raw_class, "argoverse2"),
             "target_agent": target_agent,
             "use_as_context": True,        # static already dropped; every emitted agent is context
-            "use_as_past": target_agent,   # only a target's history is past-supervised
+            "use_as_past": target_agent,   # only target history is trusted as model past
             "past_traj": [positions[t] for t in past_times],
             "past_heading": [states[t]["heading"] for t in past_times],
             "past_velocity": [states[t]["velocity"] for t in past_times],

@@ -42,18 +42,7 @@ class KalmanCV(BaseModel):
         self.initial_position_std = float(initial_position_std)
         self.initial_velocity_std = float(initial_velocity_std)
 
-        if self.obs_len < 2:
-            raise ValueError("KalmanCV requires obs_len >= 2.")
-        if self.pred_len < 1:
-            raise ValueError("KalmanCV requires pred_len >= 1.")
-        if self.input_dim != 2:
-            raise ValueError("KalmanCV currently supports 2D positions only.")
-        if self.process_noise_std < 0.0:
-            raise ValueError("process_noise_std must be nonnegative.")
-        if self.measurement_noise_std <= 0.0:
-            raise ValueError("measurement_noise_std must be positive.")
-        if self.initial_position_std < 0.0 or self.initial_velocity_std < 0.0:
-            raise ValueError("Initial-state standard deviations must be nonnegative.")
+        self._validate_parameters()
 
         self.register_buffer("_device_anchor", torch.empty(0), persistent=False)
         self.register_buffer(
@@ -84,6 +73,28 @@ class KalmanCV(BaseModel):
             ]),
             persistent=False,
         )
+
+    def _validate_parameters(self):
+        """Validate configured Kalman-CV parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.obs_len < 2:
+            raise ValueError("KalmanCV requires obs_len >= 2.")
+        if self.pred_len < 1:
+            raise ValueError("KalmanCV requires pred_len >= 1.")
+        if self.input_dim != 2:
+            raise ValueError("KalmanCV currently supports 2D positions only.")
+        if self.process_noise_std < 0.0:
+            raise ValueError("process_noise_std must be nonnegative.")
+        if self.measurement_noise_std <= 0.0:
+            raise ValueError("measurement_noise_std must be positive.")
+        if self.initial_position_std < 0.0 or self.initial_velocity_std < 0.0:
+            raise ValueError("Initial-state standard deviations must be nonnegative.")
 
     def preprocess(self, batch):
         """Convert a raw track-layout batch into filter inputs and targets."""

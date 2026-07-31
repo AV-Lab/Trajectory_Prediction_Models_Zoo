@@ -1,0 +1,22 @@
+component_type: loss
+name: trajectron_plus_plus
+aliases: [trajectron]
+class_path: modules.losses.trajectron_plus_plus_loss.TrajectronPlusPlusLoss
+description: Trajectron++ likelihood, categorical KL, and mutual information.
+
+params:
+  kl_min: {type: float, default: 0.07}
+  kl_weight_start: {type: float, default: 0.0}
+  kl_weight: {type: float, default: 100.0}
+  kl_crossover: {type: float, default: 400.0}
+  kl_sigmoid_divisor: {type: float, default: 4.0}
+  mutual_information_weight: {type: float, default: 1.0}
+  max_step_log_likelihood: {type: float, default: 6.0}
+  use_logit_clipping: {type: bool, default: true}
+  logit_clip_start: {type: float, default: 0.05}
+  logit_clip_final: {type: float, default: 5.0}
+  logit_clip_crossover: {type: float, default: 300.0}
+  logit_clip_divisor: {type: float, default: 5.0}
+
+compatibility:
+  models: [trajectron_plus_plus]

@@ -26,7 +26,6 @@ import argparse
 import json
 import pickle
 import re
-import xml.etree.ElementTree as ET
 from collections import defaultdict
 from pathlib import Path
 
@@ -36,20 +35,6 @@ DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent / "converted"
 FORMAT = "trajzoo_v1"
 DATASET_NAME = "emt"
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png")
-MAPPING_FILENAME = "mapping.xml"
-CLASS_MAPPING = {
-    "Pedestrian": "pedestrian",
-    "Cyclist": "cyclist",
-    "Motorbike": "motorcyclist",
-    "Small_motorised_vehicle": "vehicle",
-    "Medium_vehicle": "vehicle",
-    "Large_vehicle": "vehicle",
-    "Car": "vehicle",
-    "Bus": "vehicle",
-    "Emergency_vehicle": "vehicle",
-    "Vehicle_traffic_light": "unknown",
-    "Other_traffic_light": "unknown",
-}
 
 
 def parse_split_metadata(path):
@@ -315,24 +300,8 @@ def convert_split(dataset_root, output_dir, split, fps=DEFAULT_FPS):
     with open(output_path, "wb") as f:
         pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
 
-    mapping_path = write_class_mapping(output_dir)
     print(f"[saved] {output_path} ({len(scenarios)} scenarios)")
-    print(f"[saved] {mapping_path}")
     return output_path
-
-
-def write_class_mapping(output_dir):
-    """Write EMT raw-class to TrajZoo canonical-class mapping XML."""
-    output_dir = Path(output_dir).expanduser().resolve()
-    root = ET.Element("class_mapping", dataset=DATASET_NAME)
-    for raw_class, canonical_class in CLASS_MAPPING.items():
-        ET.SubElement(root, "class", raw=raw_class, canonical=canonical_class)
-
-    tree = ET.ElementTree(root)
-    ET.indent(tree, space="  ")
-    mapping_path = output_dir / MAPPING_FILENAME
-    tree.write(mapping_path, encoding="utf-8", xml_declaration=True)
-    return mapping_path
 
 
 def build_args():

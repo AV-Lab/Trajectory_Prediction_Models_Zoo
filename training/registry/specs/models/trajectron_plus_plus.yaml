@@ -1,0 +1,69 @@
+component_type: model
+name: trajectron_plus_plus
+aliases: [trajectron++]
+class_path: models.sota.trajectron_plus_plus.TrajectronPlusPlus
+description: ECCV 2020 Trajectron++ without ego-future conditioning.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  state_dim: {type: int, default: 6}
+  history_hidden_dim: {type: int, default: 32}
+  future_hidden_dim: {type: int, default: 32}
+  decoder_hidden_dim: {type: int, default: 128}
+  prior_hidden_dim: {type: int, default: 32}
+  num_latent_categories: {type: int, default: 25}
+  num_modes: {type: int, default: 6}
+  dt: {type: float, default: 0.5}
+  pedestrian_labels:
+    type: list
+    default: [pedestrian, person, human]
+  pedestrian_state_std: {type: list, default: [1.0, 1.0, 2.0, 2.0, 1.0, 1.0]}
+  vehicle_state_std: {type: list, default: [80.0, 80.0, 15.0, 15.0, 4.0, 4.0]}
+  angular_epsilon: {type: float, default: 0.01}
+  min_log_std: {type: float, default: -10.0}
+  max_log_std: {type: float, default: 10.0}
+  covariance_epsilon: {type: float, default: 0.000001}
+  recurrent_dropout: {type: float, default: 0.0}
+  prior_dropout: {type: float, default: 0.0}
+  map_learning_rate: {type: float, default: 0.0008}
+  gradient_clip_value: {type: float, default: 1.0}
+  mixture_mode_resolution: {type: float, default: 0.01}
+  mixture_mode_chunk_size: {type: int, default: 65536}
+
+contracts:
+  training_input: "scene trajectories with a typed directed graph and optional semantic raster map"
+  inference_input: "one raw scene with objects and optional map_data"
+  output: "official full-mixture deterministic mode plus ranked latent trajectory distributions"
+
+compatibility:
+  trainers: [gradient]
+  dataloaders: [scene]
+  preprocessors: [displacement]
+  postprocessors: [translation]
+  heads: [bivariate_gaussian]
+  losses: [trajectron_plus_plus]
+  map:
+    preprocessors: [raster_map]
+    encoders: [raster_map]
+  interaction:
+    preprocessors: [typed_graph]
+    encoders: [typed_graph]
+
+metadata:
+  allow_extra_params: false
+  requires_checkpoint: true
+  default_trainer: gradient
+  default_loss: trajectron_plus_plus
+  objectives:
+    bivariate_gaussian:
+      - {name: trajectron_plus_plus}
+  composition:
+    head: {constructor_arg: prediction_head, input_dim_from: decoder_hidden_dim}
+    components:
+      preprocessor: preprocessor
+      postprocessor: postprocessor
+      map_preprocessor: map_preprocessor
+      map_encoder: map_encoder
+      interaction_preprocessor: interaction_preprocessor
+      interaction_encoder: interaction_encoder

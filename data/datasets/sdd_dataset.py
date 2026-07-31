@@ -95,20 +95,19 @@ class SDDDataset(BaseTrajectoryDataset):
         self.root = Path(root)
         self.fold = self._resolve_scene(fold)
         self.split = str(split).strip().lower()
-        if load_map:
-            raise ValueError("SDD does not provide vector map data.")
-
+        self.load_map = bool(load_map)
         self.frame_step = int(frame_step)
-        if self.frame_step <= 0:
-            raise ValueError("frame_step must be positive.")
         self.time_step_seconds = self.frame_step / self.SOURCE_FPS
-        self.max_scenarios = self._resolve_max_scenarios(max_scenarios)
+        self.max_scenarios = (
+            None if max_scenarios is None else int(max_scenarios)
+        )
         self.scenario_ids = (
             {str(value) for value in scenario_ids}
             if scenario_ids is not None
             else None
         )
         self.has_future = True
+        self._validate_parameters()
 
         video_specs = self._resolve_video_specs()
         video_specs = self.select_fraction(video_specs)
@@ -118,21 +117,28 @@ class SDDDataset(BaseTrajectoryDataset):
         self.scenarios = [self._load_scenario(spec) for spec in video_specs]
         self.samples = self._build_index()
 
+    def _validate_parameters(self):
+        """Validate configured SDD parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        super()._validate_parameters()
+        if self.load_map:
+            raise ValueError("SDD does not provide vector map data.")
+        if self.frame_step <= 0:
+            raise ValueError("frame_step must be positive.")
+        if self.max_scenarios is not None and self.max_scenarios <= 0:
+            raise ValueError("max_scenarios must be positive.")
+
     @classmethod
     def _resolve_scene(cls, scene):
         """Resolve a scene case-insensitively to its canonical directory name."""
         normalized = str(scene).strip().lower()
         return next(name for name in cls.SCENES if name.lower() == normalized)
-
-    @staticmethod
-    def _resolve_max_scenarios(max_scenarios):
-        """Validate an optional positive cap on selected videos."""
-        if max_scenarios is None:
-            return None
-        value = int(max_scenarios)
-        if value <= 0:
-            raise ValueError("max_scenarios must be positive.")
-        return value
 
     @property
     def validation_scene(self):

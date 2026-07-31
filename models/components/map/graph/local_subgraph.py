@@ -25,20 +25,32 @@ class LocalSubgraphLayer(nn.Module):
 
     def __init__(self, input_dim, output_dim, dropout=0.0):
         super().__init__()
-        output_dim = int(output_dim)
-        if output_dim <= 0 or output_dim % 2 != 0:
-            raise ValueError("output_dim must be a positive even number.")
+        self.input_dim = int(input_dim)
+        self.output_dim = int(output_dim)
+        self.dropout = float(dropout)
+        self._validate_parameters()
 
-        encoded_dim = output_dim // 2
+        encoded_dim = self.output_dim // 2
         layers = [
-            nn.Linear(int(input_dim), encoded_dim),
+            nn.Linear(self.input_dim, encoded_dim),
             nn.LayerNorm(encoded_dim),
             nn.ReLU(),
         ]
-        if dropout > 0.0:
-            layers.append(nn.Dropout(float(dropout)))
+        if self.dropout > 0.0:
+            layers.append(nn.Dropout(self.dropout))
         self.node_mlp = nn.Sequential(*layers)
-        self.output_dim = output_dim
+
+    def _validate_parameters(self):
+        """Validate configured local-layer parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.output_dim <= 0 or self.output_dim % 2 != 0:
+            raise ValueError("output_dim must be a positive even number.")
 
     def forward(self, node_features, vector_mask):
         encoded = self.node_mlp(node_features)
@@ -64,24 +76,36 @@ class LocalSubgraph(nn.Module):
         dropout=0.0,
     ):
         super().__init__()
-        num_layers = int(num_layers)
-        if num_layers <= 0:
-            raise ValueError("num_layers must be positive.")
+        self.input_dim = int(input_dim)
+        self.output_dim = int(output_dim)
+        self.num_layers = int(num_layers)
+        self.dropout = float(dropout)
+        self._validate_parameters()
 
         layers = []
-        current_dim = int(input_dim)
-        for _ in range(num_layers):
+        current_dim = self.input_dim
+        for _ in range(self.num_layers):
             layers.append(
                 LocalSubgraphLayer(
                     input_dim=current_dim,
-                    output_dim=output_dim,
-                    dropout=dropout,
+                    output_dim=self.output_dim,
+                    dropout=self.dropout,
                 )
             )
-            current_dim = int(output_dim)
+            current_dim = self.output_dim
         self.layers = nn.ModuleList(layers)
-        self.input_dim = int(input_dim)
-        self.output_dim = int(output_dim)
+
+    def _validate_parameters(self):
+        """Validate configured local-subgraph parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.num_layers <= 0:
+            raise ValueError("num_layers must be positive.")
 
     def forward(self, node_features, vector_mask):
         if node_features.dim() < 3 or node_features.size(-1) != self.input_dim:

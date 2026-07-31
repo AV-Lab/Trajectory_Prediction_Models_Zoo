@@ -1,912 +1,662 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-Created on Mon Feb 17 
-@author: Murdism
-"""
-import torch 
-from torch import Tensor
+
+"""Direct trajectory Transformer without future-coordinate conditioning."""
+
+import torch
 import torch.nn as nn
-import math
-import torch.optim as optim
-import numpy as np
-from torch.autograd import Variable # storing data while learning
-import matplotlib.pyplot as plt
-from torch.utils.data import DataLoader
 
-from typing import Tuple, Dict, Optional, List, Any
-from dataclasses import dataclass, asdict
-from evaluation.distance_metrics import calculate_ade,calculate_fde
-from prediction.utils_predictions import plot_metrics
-from evaluation.metric_tracker import MetricTracker
-from utils import set_seeds
-from tqdm import tqdm
-import os
-import logging
-import sys
-from pathlib import Path
-
-logger = logging.getLogger('transformer')
+from models.base_model import BaseModel
 
 
-@dataclass
-class ModelConfig:
-    """Configuration for the AttentionEMT model."""
-    # Model architecture parameters
-    past_trajectory: int = 10
-    future_trajectory: int = 10
-    device: Optional[torch.device] = None
-    normalize: bool = True
-    saving_checkpoint_path: Optional[str] = None  # Allow user-defined checkpoint
-    win_size: int = 1
-    mean: torch.tensor = torch.tensor([0.0, 0.0, 0.0, 0.0])
-    std: torch.tensor = torch.tensor([1.0, 1.0, 1.0, 1.0])
-    in_features: int = 2
-    out_features: int = 2
-    num_heads: int = 4
-    num_encoder_layers: int = 3
-    num_decoder_layers: int = 3
-    embedding_size: int = 128
-    dropout: float = 0.2
-    batch_first: bool = True
-    actn: str = "gelu"
+class TransformerModel(BaseModel):
+    """Encode observed motion and decode complete future trajectories directly.
 
-    # Optimizer parameters
-    lr_mul: float = 0.2
-    n_warmup_steps: int = 3500 #2000 #3000 #3500
-    optimizer_betas: Tuple[float, float] = (0.9, 0.98)
-    optimizer_eps: float = 1e-9
+    The model is deliberately trajectory-only. Observed displacements are
+    projected into tokens and processed by a temporal Transformer encoder.
+    The decoder receives learned mode and future-timestep queries and
+    cross-attends only to the encoded observation tokens. Ground-truth future
+    positions, future displacements, and future masks are never inputs to
+    :meth:`forward`, which prevents teacher-forcing or future leakage.
 
-    #loss
-    criterion = nn.MSELoss()
+    Each trajectory mode is decoded as an independent batch item. Decoder
+    self-attention therefore connects future queries within one mode but never
+    mixes information between modes. The configured prediction head converts
+    decoder features into point, diagonal-Gaussian, or bivariate-Gaussian
+    displacement parameters.
 
-    # Early stopping parameters
-    early_stopping_patience: int = 15
-    early_stopping_delta: float = 0.01
+    Input:
+        Track-layout batches containing independently selected agent tracks.
 
-    # logging:
-    log_save_path = 'results/metrics/training_metrics'
+    Returns:
+        A raw tensor ``[N,T,C]`` for one mode, or a dictionary containing
+        ``pred_trajs [N,K,T,2]`` and mode confidences for multimodal point
+        prediction.
+    """
 
-    def __post_init__(self):
-        """Post-init processing."""
-        # if self.checkpoint_file is None:
-        #     self.checkpoint_file = f'GMM_transformer_P_{self.past_trajectory}_F_{self.future_trajectory}_W_x.pth'
-        if self.lr_mul <= 0:
-            raise ValueError("Learning rate multiplier must be positive")
-        if self.n_warmup_steps < 0:
-            raise ValueError("Warmup steps must be non-negative")
+    _OBSERVATION_FIELDS = (
+        "obs_traj",
+        "obs_disp",
+        "obs_mask",
+        "last_position",
+    )
+    _FUTURE_FIELDS = (
+        "future_traj",
+        "future_disp",
+        "future_mask",
+    )
 
-    def get_device(self) -> torch.device:
-        """Return the device for computation."""
-        return self.device if self.device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    
-    def display_config(self, verbose: bool = True) -> None:
-        """
-        Pretty print the model configuration using logging.
-        
+    def __init__(
+        self,
+        prediction_head,
+        obs_len,
+        pred_len,
+        input_dim,
+        model_dim,
+        num_heads,
+        num_encoder_layers,
+        num_decoder_layers,
+        feedforward_dim,
+        dropout,
+        activation,
+        norm_first,
+        num_modes,
+        preprocessor,
+        postprocessor,
+    ):
+        """Initialize temporal tokenization, attention, and output modules.
+
         Args:
-            verbose (bool): If True, logs additional information and formatting
+            prediction_head: Projection from decoder features to displacement
+                output parameters.
+            obs_len: Number of observed positions supplied per track.
+            pred_len: Number of future positions to predict.
+            input_dim: Number of displacement features per observation step.
+            model_dim: Transformer token and decoder feature dimension.
+            num_heads: Number of attention heads in every Transformer layer.
+            num_encoder_layers: Number of temporal observation encoder layers.
+            num_decoder_layers: Number of learned-query decoder layers.
+            feedforward_dim: Hidden dimension of Transformer feed-forward
+                sublayers.
+            dropout: Dropout probability used by Transformer layers.
+            activation: Transformer feed-forward activation name.
+            norm_first: Whether layers apply normalization before attention
+                and feed-forward operations.
+            num_modes: Number of directly decoded trajectory hypotheses.
+            preprocessor: Converts absolute tracks to masked displacements.
+            postprocessor: Converts predicted displacements to positions.
+
+        Returns:
+            None.
         """
-        
-        if verbose:
-            logger.info("\n" + "="*50)
-            logger.info("AttentionEMT Model Configuration")
-            logger.info("="*50)
+        super().__init__(
+            preprocessor=preprocessor,
+            postprocessor=postprocessor,
+        )
+        self.prediction_head = prediction_head
+        self.obs_len = int(obs_len)
+        self.pred_len = int(pred_len)
+        self.input_dim = int(input_dim)
+        self.model_dim = int(model_dim)
+        self.num_heads = int(num_heads)
+        self.num_encoder_layers = int(num_encoder_layers)
+        self.num_decoder_layers = int(num_decoder_layers)
+        self.feedforward_dim = int(feedforward_dim)
+        self.dropout = float(dropout)
+        self.activation = str(activation)
+        self.norm_first = bool(norm_first)
+        self.num_modes = int(num_modes)
+        self._validate_parameters()
 
-            logger.info(f"Dataset info:")
-            logger.info("-"*20)
-            logger.info(f"sliding window: {self.win_size}")
-            logger.info(f"past trajectory:   {self.past_trajectory}")
-            logger.info(f"future trajectory: {self.future_trajectory}")
+        self.input_projection = nn.Linear(self.input_dim, self.model_dim)
+        self.observation_embeddings = nn.Parameter(
+            torch.empty(self.obs_len - 1, self.model_dim)
+        )
+        self.future_embeddings = nn.Parameter(
+            torch.empty(self.pred_len, self.model_dim)
+        )
+        self.mode_embeddings = nn.Parameter(
+            torch.empty(self.num_modes, self.model_dim)
+        )
 
-            logger.info("\nModel Architecture:")
-            logger.info("-"*20)
-            logger.info(f"Input Features:      {self.in_features}")
-            logger.info(f"Output Features:     {self.out_features}")
-            logger.info(f"Number of Heads:     {self.num_heads}")
-            logger.info(f"Encoder Layers:      {self.num_encoder_layers}")
-            logger.info(f"Decoder Layers:      {self.num_decoder_layers}")
-            logger.info(f"Embedding Size:      {self.embedding_size}")
-            logger.info(f"Dropout Rate:        {self.dropout}")
-            logger.info(f"Batch First:         {self.batch_first}")
-            logger.info(f"Activation Function: {self.actn}")
-            
-            
-            logger.info("\nOptimizer Settings:")
-            logger.info("-"*20)
-            logger.info(f"Learning Rate Multiplier: {self.lr_mul}")
-            logger.info(f"Warmup Steps:            {self.n_warmup_steps}")
-            logger.info(f"Optimizer Betas:         {self.optimizer_betas}")
-            logger.info(f"Optimizer Epsilon:       {self.optimizer_eps}")
-            
-            logger.info("\nEarly Stopping Settings:")
-            logger.info("-"*20)
-            logger.info(f"Patience:               {self.early_stopping_patience}")
-            logger.info(f"Delta:                  {self.early_stopping_delta}")
-            
-            logger.info("\nDevice Configuration:")
-            logger.info("-"*20)
-            logger.info(f"Device: {self.get_device()}")
-            logger.info("\n" + "="*50)
-        else:
-            # Simple log of key parameters
-            logger.info(
-                f"AttentionEMT Config: in_features={self.in_features}, "
-                f"out_features={self.out_features}, num_heads={self.num_heads}, "
-                f"embedding_size={self.embedding_size}, dropout={self.dropout}, "
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=self.model_dim,
+            nhead=self.num_heads,
+            dim_feedforward=self.feedforward_dim,
+            dropout=self.dropout,
+            activation=self.activation,
+            batch_first=True,
+            norm_first=self.norm_first,
+        )
+        decoder_layer = nn.TransformerDecoderLayer(
+            d_model=self.model_dim,
+            nhead=self.num_heads,
+            dim_feedforward=self.feedforward_dim,
+            dropout=self.dropout,
+            activation=self.activation,
+            batch_first=True,
+            norm_first=self.norm_first,
+        )
+        self.encoder = nn.TransformerEncoder(
+            encoder_layer,
+            num_layers=self.num_encoder_layers,
+            norm=nn.LayerNorm(self.model_dim),
+            enable_nested_tensor=False,
+        )
+        self.decoder = nn.TransformerDecoder(
+            decoder_layer,
+            num_layers=self.num_decoder_layers,
+            norm=nn.LayerNorm(self.model_dim),
+        )
+        self.confidence_head = (
+            nn.Linear(self.model_dim, self.num_modes)
+            if self.num_modes > 1
+            else None
+        )
+        self._reset_parameters()
+
+    def _validate_parameters(self):
+        """Validate model dimensions and composed-component contracts.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.prediction_head is None:
+            raise ValueError("TransformerModel requires a prediction_head.")
+        if self.preprocessor is None or self.postprocessor is None:
+            raise ValueError(
+                "TransformerModel requires trajectory pre- and postprocessors."
             )
-    
-    def to_dict(self) -> Dict[str, Any]:
-        """Convert config to dictionary."""
-        return asdict(self)   
+        if self.obs_len < 2:
+            raise ValueError("obs_len must be at least two.")
+        if self.pred_len <= 0:
+            raise ValueError("pred_len must be positive.")
+        if self.input_dim <= 0 or self.model_dim <= 0:
+            raise ValueError("input_dim and model_dim must be positive.")
+        if self.num_heads <= 0:
+            raise ValueError("num_heads must be positive.")
+        if self.model_dim % self.num_heads != 0:
+            raise ValueError("model_dim must be divisible by num_heads.")
+        if self.num_encoder_layers <= 0 or self.num_decoder_layers <= 0:
+            raise ValueError("Transformer layer counts must be positive.")
+        if self.feedforward_dim <= 0:
+            raise ValueError("feedforward_dim must be positive.")
+        if not 0.0 <= self.dropout < 1.0:
+            raise ValueError("dropout must be in [0,1).")
+        if self.num_modes <= 0:
+            raise ValueError("num_modes must be positive.")
+        if getattr(self.prediction_head, "trajectory_level", False):
+            raise ValueError("TransformerModel does not support trajectory-level heads.")
+        if (
+            getattr(self.prediction_head, "requires_single_mode", False)
+            and self.num_modes != 1
+        ):
+            raise ValueError(
+                f"{type(self.prediction_head).__name__} requires num_modes=1."
+            )
+        if self.num_modes > 1 and int(self.prediction_head.output_dim) != 2:
+            raise ValueError(
+                "Multimodal Transformer output requires the point head."
+            )
 
-class ScheduledOptim():
-    '''A simple wrapper class for learning rate scheduling'''
+    def _reset_parameters(self):
+        """Initialize learned observation, future, and mode embeddings.
 
-    def __init__(self, optimizer, lr_mul, d_model, n_warmup_steps):
-        self._optimizer = optimizer
-        self.lr_mul = lr_mul
-        self.d_model = d_model
-        self.n_warmup_steps = n_warmup_steps
-        self.n_steps = 0
-
-
-    def step_and_update_lr(self):
-        "Step with the inner optimizer"
-        self._update_learning_rate()
-        self._optimizer.step()
-
-
-    def zero_grad(self):
-        "Zero out the gradients with the inner optimizer"
-        self._optimizer.zero_grad()
-
-
-    def _get_lr_scale(self):
-        d_model = self.d_model
-        #print(self.n_warmup_steps)
-        n_steps, n_warmup_steps = self.n_steps, self.n_warmup_steps
-        return (d_model ** -0.5) * min(n_steps ** (-0.5), n_steps * n_warmup_steps ** (-1.5))
-
-
-    def _update_learning_rate(self):
-        ''' Learning rate scheduling per step '''
-
-        self.n_steps += 1
-        lr = self.lr_mul * self._get_lr_scale()
-
-        for param_group in self._optimizer.param_groups:
-            param_group['lr'] = lr
-            
-class Linear_Embeddings(nn.Module):
-    def __init__(self, input_features,d_model):
-        super(Linear_Embeddings, self).__init__()
-        # lut => lookup table
-        self.lut = nn.Linear(input_features, d_model)
-        self.d_model = d_model
-
-    def forward(self, x):
-        return self.lut(x) * math.sqrt(self.d_model)
-
-
-class PositionalEncoding(nn.Module):
-
-    def __init__(self, d_model: int, dropout: float = 0.0, max_len: int = 5000, batch_first: bool=True):
-        super().__init__()
-        self.dropout = nn.Dropout(p=dropout)
-        self.batch_first = batch_first
-
-        position = torch.arange(max_len).unsqueeze(1)
-        div_term = torch.exp(torch.arange(0, d_model, 2) * (-math.log(10000.0) / d_model))
-        if batch_first: 
-            pe = torch.zeros(1,max_len, d_model)
-            pe[0,:, 0::2] = torch.sin(position * div_term)
-            pe[0,:, 1::2] = torch.cos(position * div_term)
-        else: 
-            pe = torch.zeros(max_len, 1, d_model)
-            pe[:, 0, 0::2] = torch.sin(position * div_term)
-            pe[:, 0, 1::2] = torch.cos(position * div_term)
-        self.register_buffer('pe', pe)
-
-    def forward(self, x: Tensor) -> Tensor:
-        """
         Args:
-            x: Tensor, shape [seq_len, batch_size, embedding_dim] 
-            x: Tensor, shape [batch_size, seq_len, embedding_dim]batch first
+            None.
+
+        Returns:
+            None.
         """
-        #print("pe[:,:x.size(1),:] shape: ",self.pe.shape)
-        x = x + self.pe[:,:x.size(1),:] if self.batch_first else x + self.pe[:x.size(0)]
+        nn.init.normal_(self.observation_embeddings, mean=0.0, std=0.02)
+        nn.init.normal_(self.future_embeddings, mean=0.0, std=0.02)
+        nn.init.normal_(self.mode_embeddings, mean=0.0, std=0.02)
 
-        return self.dropout(x)            
-            
-            
-class Transformer(nn.Module):
-    """
-    Attention-based Encoder-Decoder Transformer Model for time series forecasting.
-    
-    Args:
-        in_features (int): Number of input features
-        out_features (int): Number of output features
-        num_heads (int): Number of attention heads
-        num_encoder_layers (int): Number of transformer encoder layers
-        num_decoder_layers (int): Number of transformer decoder layers
-        embedding_size (int): Size of the embedding dimension
-        dropout (float): Dropout rate for encoder and decoder
-        max_length (int): Maximum sequence length
-        batch_first (bool): If True, batch dimension is first
-        actn (str): Activation function to use
-        device (torch.device): Device to use for computation
-    """
-    def __init__(self, config: Optional[ModelConfig] = None, checkpoint_file=None, **kwargs):
-        super().__init__()
+    @staticmethod
+    def _stack_or_empty(values, *shape, dtype=torch.float32):
+        """Stack tensors or construct a typed empty tensor.
 
-        # Create config object first
-        self.config = config or ModelConfig(**kwargs)
-        
-        self._validate_config()
-        self._init_device()
-        self._init_model_params()
-        self._init_layers()
-        self._init_optimizer_params()
-        
-        if checkpoint_file is not None:
-            self.load_model(checkpoint_file)
-        
-        self.tracker = MetricTracker("transformer")
-    
-    def _init_weights(self):
-        """Initialize the model weights using Xavier uniform initialization."""
-        for p in self.parameters():
-            if p.dim() > 1:
-                nn.init.xavier_uniform_(p)
+        Args:
+            values: Sequence of tensors with identical shapes.
+            *shape: Trailing dimensions for the empty result.
+            dtype: Data type for the empty result.
 
-    def _validate_config(self):
-        """Validate configuration parameters."""
-        if self.config.embedding_size % self.config.num_heads != 0:
-            raise ValueError("Embedding size must be divisible by number of heads")
-        if self.config.num_heads < 1:
-            raise ValueError("Number of heads must be positive")
-        if not 0 <= self.config.dropout <= 1:
-            raise ValueError("Dropout rate must be between 0 and 1")
-        if self.config.past_trajectory < 1 or self.config.future_trajectory < 1:
-            raise ValueError("Trajectory lengths must be positive")
-            
-    def _init_device(self):
-        """Initialize device configuration."""
-        self.device = self.config.get_device()
-        self.mean = self.config.mean.to(self.device)
-        self.std = self.config.std.to(self.device)
-        self.criterion = self.config.criterion
-        
-        
-    def _init_model_params(self):
-        """Initialize model parameters."""
-        self.num_heads = self.config.num_heads
-        self.max_len = max(self.config.past_trajectory, self.config.future_trajectory)
-        self.past_trajectory = self.config.past_trajectory
-        self.future_trajectory = self.config.future_trajectory
-        
-        self.normalized = self.config.normalize
-        self.d_model = self.config.embedding_size
-        self.input_features = self.config.in_features
-        self.output_features = self.config.out_features
-        self.dim_feedforward = 4 * self.d_model #Set feedforward dimensions (4x larger than d_model as per original paper)
+        Returns:
+            Stacked tensor or an empty tensor shaped ``[0,*shape]``.
+        """
+        if values:
+            return torch.stack(values)
+        return torch.empty(0, *shape, dtype=dtype)
 
+    def _collect_records(self, objects):
+        """Preprocess usable raw objects while preserving source alignment.
 
-        # Define dropout rates
-        self.dropout_encoder = self.config.dropout
-        self.dropout_decoder = self.config.dropout
+        Args:
+            objects: Object dictionaries from a track-layout batch.
 
-        # Logging path
-        self.log_save_path = self.config.log_save_path
-        self.checkpoint_file = self.config.saving_checkpoint_path
-    
-    def _init_optimizer_params(self):
-        # Store optimizer parameters
-        self.lr_mul = self.config.lr_mul 
-        self.n_warmup_steps = self.config.n_warmup_steps
-        self.optimizer_betas = self.config.optimizer_betas
-        self.optimizer_eps = self.config.optimizer_eps
+        Returns:
+            Dictionary of aligned trajectory columns, flags, identifiers, and
+            retained source indices.
+        """
+        fields = self._OBSERVATION_FIELDS + self._FUTURE_FIELDS
+        columns = {field: [] for field in fields}
+        target_agent = []
+        use_as_context = []
+        track_ids = []
+        class_names = []
+        selected_indices = []
 
-        #Initialize early stopping parameters
-        self.early_stop_counter = 0
-        self.early_stopping_patience = self.config.early_stopping_patience
-        self.early_stopping_delta = self.config.early_stopping_delta
-        self.best_metrics = {
-            'ade': float('inf'),
-            'fde': float('inf')
+        for object_index, obj in enumerate(objects):
+            if not bool(obj.get("use_as_past", True)):
+                continue
+            processed = self.preprocessor.process(
+                past_traj=obj.get("past_traj", []),
+                current_state=obj.get("current_state"),
+                future_traj=obj.get("future_traj"),
+                obs_len=self.obs_len,
+                pred_len=self.pred_len,
+            )
+            if processed is None:
+                continue
+            for field in self._OBSERVATION_FIELDS:
+                columns[field].append(processed[field])
+            if all(field in processed for field in self._FUTURE_FIELDS):
+                for field in self._FUTURE_FIELDS:
+                    columns[field].append(processed[field])
+            else:
+                columns["future_traj"].append(
+                    torch.zeros(self.pred_len, self.input_dim)
+                )
+                columns["future_disp"].append(
+                    torch.zeros(self.pred_len, self.input_dim)
+                )
+                columns["future_mask"].append(
+                    torch.zeros(self.pred_len, dtype=torch.bool)
+                )
+            target_agent.append(bool(obj.get("target_agent", True)))
+            use_as_context.append(bool(obj.get("use_as_context", True)))
+            track_ids.append(obj.get("track_id"))
+            class_names.append(obj.get("agent_class"))
+            selected_indices.append(object_index)
+
+        return {
+            "columns": columns,
+            "target_agent": target_agent,
+            "use_as_context": use_as_context,
+            "track_ids": track_ids,
+            "class_names": class_names,
+            "selected_indices": selected_indices,
         }
 
-    def _init_layers(self):
-        """Initialize model layers."""
-        # Embeddings
-        self.encoder_input_layer = Linear_Embeddings(self.config.in_features, self.d_model)
-        self.decoder_input_layer = Linear_Embeddings(self.config.out_features, self.d_model)
-        
-        # Positional encoding
-        self.positional_encoding = PositionalEncoding(
-            d_model=self.d_model,
-            max_len=self.max_len,
-            batch_first=self.config.batch_first
+    def preprocess(self, batch):
+        """Convert a track-layout batch into observed inputs and future targets.
+
+        Future tensors are placed only in ``output``. The ``input`` dictionary
+        contains observed tensors, the absolute anchor, flags, and the fixed
+        prediction horizon.
+
+        Args:
+            batch: Track-layout dictionary containing an ``objects`` list.
+
+        Returns:
+            Copy of ``batch`` with ``input``, ``output``, and ``metadata``.
+        """
+        if not isinstance(batch, dict):
+            raise TypeError("TransformerModel.preprocess expects a batch dict.")
+        if batch.get("layout") != "track":
+            raise ValueError("TransformerModel expects the track dataloader layout.")
+
+        objects = batch.get("objects", [])
+        records = self._collect_records(objects)
+        columns = records["columns"]
+        last_position = self._stack_or_empty(
+            columns["last_position"], self.input_dim
         )
-        
-        self.encoder = self._build_encoder()
-        self.decoder = self._build_decoder()
-        self.output_layer = Linear_Embeddings(self.d_model, self.output_features)
-    
-    def _build_encoder(self):
-        """Build encoder layers."""
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=self.d_model,
-            nhead=self.num_heads,
-            dim_feedforward=self.dim_feedforward,
-            dropout=self.dropout_encoder,
-            batch_first=self.config.batch_first,
-            activation=self.config.actn
+        future_disp = self._stack_or_empty(
+            columns["future_disp"], self.pred_len, self.input_dim
         )
-        return nn.TransformerEncoder(
-            encoder_layer=encoder_layer,
-            num_layers=self.config.num_encoder_layers
+        future_mask = self._stack_or_empty(
+            columns["future_mask"], self.pred_len, dtype=torch.bool
         )
-    
-    def _build_decoder(self):
-        decoder_layer = nn.TransformerDecoderLayer(
-            d_model = self.d_model,
-            nhead = self.num_heads,
-            dim_feedforward = self.dim_feedforward,
-            dropout = self.dropout_decoder,
-            batch_first = self.config.batch_first,
-            activation = self.config.actn 
+        target_agent = torch.tensor(records["target_agent"], dtype=torch.bool)
+
+        model_batch = dict(batch)
+        model_batch["input"] = {
+            "obs_traj": self._stack_or_empty(
+                columns["obs_traj"], self.obs_len, self.input_dim
+            ),
+            "obs_disp": self._stack_or_empty(
+                columns["obs_disp"], self.obs_len - 1, self.input_dim
+            ),
+            "obs_mask": self._stack_or_empty(
+                columns["obs_mask"], self.obs_len, dtype=torch.bool
+            ),
+            "last_position": last_position,
+            "target_agent": target_agent,
+            "use_as_context": torch.tensor(
+                records["use_as_context"], dtype=torch.bool
+            ),
+            "pred_len": self.pred_len,
+        }
+        model_batch["output"] = {
+            "target": future_disp.clone(),
+            "mask": future_mask.clone(),
+            "future_traj": self._stack_or_empty(
+                columns["future_traj"], self.pred_len, self.input_dim
+            ),
+            "future_disp": future_disp,
+            "future_mask": future_mask,
+            "last_position": last_position,
+            "target_agent": target_agent,
+        }
+        model_batch["metadata"] = {
+            "sample_ids": batch.get("sample_ids", []),
+            "scene_ids": batch.get("scene_ids", []),
+            "ego_states": batch.get("ego_states", []),
+            "track_ids": records["track_ids"],
+            "class_names": records["class_names"],
+            "selected_indices": records["selected_indices"],
+            "num_objects": len(objects),
+        }
+        return model_batch
+
+    def _collect_observations(self, inputs):
+        """Read and validate observed displacement tokens and masks.
+
+        Args:
+            inputs: Model-input dictionary containing ``obs_disp`` and
+                position-level ``obs_mask`` tensors.
+
+        Returns:
+            Tuple ``(obs_disp, displacement_mask)`` with shapes
+            ``[N,obs_len-1,input_dim]`` and ``[N,obs_len-1]``.
+        """
+        if not isinstance(inputs, dict):
+            raise TypeError("TransformerModel.forward expects an input dictionary.")
+        if "obs_disp" not in inputs or "obs_mask" not in inputs:
+            raise KeyError("TransformerModel input requires obs_disp and obs_mask.")
+        obs_disp = inputs["obs_disp"]
+        obs_mask = inputs["obs_mask"]
+        if obs_disp.shape[1:] != (self.obs_len - 1, self.input_dim):
+            raise ValueError(
+                "obs_disp must have shape [N, obs_len - 1, input_dim]."
             )
-        return nn.TransformerDecoder(
-            decoder_layer = decoder_layer,
-            num_layers = self.config.num_decoder_layers
+        if obs_mask.shape != (obs_disp.size(0), self.obs_len):
+            raise ValueError("obs_mask must have shape [N, obs_len].")
+        displacement_mask = (
+            obs_mask[:, 1:].to(dtype=torch.bool)
+            & obs_mask[:, :-1].to(dtype=torch.bool)
+        )
+        if obs_disp.size(0) > 0 and not displacement_mask.any(dim=-1).all():
+            raise ValueError("Every retained track needs a valid displacement.")
+        return obs_disp, displacement_mask
+
+    def _encode_observations(self, obs_disp, displacement_mask):
+        """Encode only valid observed displacement tokens.
+
+        Args:
+            obs_disp: Observed displacements ``[N,obs_len-1,input_dim]``.
+            displacement_mask: Valid token mask ``[N,obs_len-1]``.
+
+        Returns:
+            Encoded observation memory ``[N,obs_len-1,model_dim]``.
+        """
+        clean_displacements = torch.where(
+            displacement_mask.unsqueeze(-1),
+            obs_disp,
+            torch.zeros_like(obs_disp),
+        )
+        tokens = self.input_projection(clean_displacements)
+        tokens = tokens + self.observation_embeddings.unsqueeze(0)
+        return self.encoder(
+            tokens,
+            src_key_padding_mask=~displacement_mask,
         )
 
-    
-    def load_model(self, ckpt_path: str):
-        """
-        Load a complete model with all necessary state.
-        
+    def _last_observed_features(self, memory, displacement_mask):
+        """Select each track's final valid encoded observation token.
+
         Args:
-            ckpt_path (str): Path to checkpoint file
+            memory: Encoded observation tokens ``[N,L,model_dim]``.
+            displacement_mask: Valid observation token mask ``[N,L]``.
+
+        Returns:
+            Final valid feature per track ``[N,model_dim]``.
         """
+        indices = torch.arange(
+            displacement_mask.size(1), device=memory.device
+        ).unsqueeze(0)
+        last_index = torch.where(
+            displacement_mask,
+            indices,
+            torch.zeros_like(indices),
+        ).max(dim=-1).values
+        gather_index = last_index.view(-1, 1, 1).expand(
+            -1, 1, self.model_dim
+        )
+        return memory.gather(dim=1, index=gather_index).squeeze(1)
+
+    def _decode_future(self, memory, displacement_mask):
+        """Decode learned future queries against observed memory only.
+
+        Args:
+            memory: Encoded observation tokens ``[N,L,model_dim]``.
+            displacement_mask: Valid observation token mask ``[N,L]``.
+
+        Returns:
+            Decoder features ``[N,num_modes,pred_len,model_dim]``.
+        """
+        num_tracks = memory.size(0)
+        memory_length = memory.size(1)
+        queries = (
+            self.mode_embeddings.unsqueeze(1)
+            + self.future_embeddings.unsqueeze(0)
+        )
+        queries = queries.unsqueeze(0).expand(
+            num_tracks, -1, -1, -1
+        ).reshape(
+            num_tracks * self.num_modes,
+            self.pred_len,
+            self.model_dim,
+        )
+        expanded_memory = memory.unsqueeze(1).expand(
+            -1, self.num_modes, -1, -1
+        ).reshape(
+            num_tracks * self.num_modes,
+            memory_length,
+            self.model_dim,
+        )
+        expanded_padding = (~displacement_mask).unsqueeze(1).expand(
+            -1, self.num_modes, -1
+        ).reshape(num_tracks * self.num_modes, memory_length)
+        decoded = self.decoder(
+            tgt=queries,
+            memory=expanded_memory,
+            memory_key_padding_mask=expanded_padding,
+        )
+        return decoded.reshape(
+            num_tracks,
+            self.num_modes,
+            self.pred_len,
+            self.model_dim,
+        )
+
+    def forward(self, inputs):
+        """Predict the complete horizon from observed history only.
+
+        Args:
+            inputs: Preprocessed input dictionary containing observations,
+                masks, anchors, and ``pred_len``. Future targets are neither
+                accepted nor read.
+
+        Returns:
+            Single-mode raw head tensor, or multimodal point-prediction
+            dictionary with confidence logits and probabilities.
+        """
+        pred_len = int(inputs.get("pred_len", self.pred_len))
+        if pred_len != self.pred_len:
+            raise ValueError(
+                "TransformerModel pred_len must match its configured horizon."
+            )
+        obs_disp, displacement_mask = self._collect_observations(inputs)
+        memory = self._encode_observations(obs_disp, displacement_mask)
+        features = self._decode_future(memory, displacement_mask)
+        raw = self.prediction_head(features)
+        if self.num_modes == 1:
+            return raw.squeeze(-3)
+        context = self._last_observed_features(memory, displacement_mask)
+        confidence_logits = self.confidence_head(context)
+        return {
+            "pred_trajs": raw,
+            "conf_logits": confidence_logits,
+            "confidences": torch.softmax(confidence_logits, dim=-1),
+        }
+
+    def postprocess(self, raw_output, model_input):
+        """Convert displacement outputs to absolute future positions.
+
+        Args:
+            raw_output: Tensor or multimodal dictionary from :meth:`forward`.
+            model_input: Input dictionary containing ``last_position``.
+
+        Returns:
+            Output with mean displacement channels converted to positions.
+        """
+        return self.postprocessor.process(
+            raw_output,
+            model_input["last_position"],
+        )
+
+    @staticmethod
+    def _position_covariances(raw):
+        """Convert per-step displacement uncertainty to position covariance.
+
+        Args:
+            raw: Raw single-mode head output ``[N,T,C]``.
+
+        Returns:
+            Cumulative covariance ``[N,1,T,2,2]``, or ``None`` for points.
+        """
+        if raw.size(-1) == 2:
+            return None
+        if raw.size(-1) == 4:
+            variance = torch.exp(raw[..., 2:4].clamp(-20.0, 20.0))
+            return torch.cumsum(
+                torch.diag_embed(variance), dim=-3
+            ).unsqueeze(-4)
+        scale_x = torch.exp(raw[..., 2].clamp(-20.0, 20.0))
+        scale_y = torch.exp(raw[..., 3].clamp(-20.0, 20.0))
+        correlation = torch.tanh(raw[..., 4])
+        covariance = torch.stack(
+            [
+                scale_x.square(),
+                correlation * scale_x * scale_y,
+                correlation * scale_x * scale_y,
+                scale_y.square(),
+            ],
+            dim=-1,
+        ).reshape(*raw.shape[:-1], 2, 2)
+        return torch.cumsum(covariance, dim=-3).unsqueeze(-4)
+
+    def _format_prediction(self, raw_output, model_input):
+        """Create the common public trajectory-prediction contract.
+
+        Args:
+            raw_output: Raw tensor or multimodal dictionary from ``forward``.
+            model_input: Input dictionary containing absolute anchors.
+
+        Returns:
+            Dictionary with trajectories, mode probabilities, and optional
+            cumulative position covariances.
+        """
+        absolute = self.postprocess(raw_output, model_input)
+        if isinstance(absolute, dict):
+            return {
+                "trajectories": absolute["pred_trajs"],
+                "probabilities": absolute["confidences"],
+                "covariances": None,
+            }
+        trajectories = absolute[..., :2].unsqueeze(-3)
+        probabilities = torch.ones(
+            trajectories.shape[:-2],
+            device=trajectories.device,
+            dtype=trajectories.dtype,
+        )
+        return {
+            "trajectories": trajectories,
+            "probabilities": probabilities,
+            "covariances": self._position_covariances(raw_output),
+        }
+
+    @torch.no_grad()
+    def predict(self, samples):
+        """Predict from one observed track or a collection of tracks.
+
+        Args:
+            samples: One dense ``[T,input_dim]`` trajectory, a dense
+                ``[N,T,input_dim]`` batch, or a variable-length collection.
+
+        Returns:
+            Public prediction dictionary containing absolute trajectories,
+            probabilities, and optional covariance matrices.
+        """
+        if isinstance(samples, dict):
+            raise TypeError(
+                "Transformer prediction expects trajectory coordinates, not a dict."
+            )
         try:
-            checkpoint = torch.load(ckpt_path, map_location=self.device)
-            self.load_state_dict(state_dict=checkpoint['model_state_dict'])
-            self.to(self.device)  # Move the entire model to device
-            
-            # Load and move tensors to device
-            self.mean = checkpoint['train_mean'].to(self.device)
-            self.std = checkpoint['train_std'].to(self.device)
-            
-            if 'model_config' in checkpoint:
-                # Update any config parameters if needed
-                for key, value in checkpoint['model_config'].items():
-                    setattr(self.config, key, value)
-            
-            return self
-                
-        except KeyError as e:
-            raise KeyError(f"Checkpoint missing required key: {e}")
-        except Exception as e:
-            raise Exception(f"Error loading checkpoint: {e}")
-
-    def configure_optimizer(
-        self,
-        lr_mul: Optional[float] = None,
-        n_warmup_steps: Optional[int] = None,
-        optimizer_betas: Optional[Tuple[float, float]] = None,
-        optimizer_eps: Optional[float] = None
-    ) -> ScheduledOptim:
-        """
-        Configure the scheduled optimizer with optional parameter overrides.
-        
-        Args:
-            lr_mul (float, optional): Learning rate multiplier
-            n_warmup_steps (int, optional): Number of warmup steps
-            optimizer_betas (tuple, optional): Beta parameters for Adam
-            optimizer_eps (float, optional): Epsilon parameter for Adam
-            
-        Returns:
-            ScheduledOptim: Configured optimizer with scheduling
-        """
-        # Use provided values or fall back to initialization values
-        lr_mul = lr_mul if lr_mul is not None else self.lr_mul
-        n_warmup_steps = n_warmup_steps if n_warmup_steps is not None else self.n_warmup_steps
-        optimizer_betas = optimizer_betas if optimizer_betas is not None else self.optimizer_betas
-        optimizer_eps = optimizer_eps if optimizer_eps is not None else self.optimizer_eps
-
-        # Create base optimizer
-        optimizer = torch.optim.Adam(
-            self.parameters(),
-            betas=optimizer_betas,
-            eps=optimizer_eps
-        )
-
-        # Wrap with scheduler
-        return ScheduledOptim(
-            optimizer=optimizer,
-            lr_mul=lr_mul,
-            d_model=self.d_model,
-            n_warmup_steps=n_warmup_steps
-        )
-    
-    def check_early_stopping(self, current_metrics: dict, verbose: bool = True, metric='ade') -> Tuple[bool, dict]:
-        """
-        Check if training should stop based on the specified metric.
-        
-        Args:
-            current_metrics (dict): Dictionary containing current metric values
-            verbose (bool): Whether to print early stopping information
-            metric (str): The specific metric to monitor for early stopping
-            
-        Returns:
-            Tuple[bool, dict]: (should_stop, best_metrics)
-        """
-        should_stop = True
-        
-        # Only check the specified metric
-        if metric in current_metrics and metric in self.best_metrics:
-            current_value = current_metrics[metric]
-            
-            # Check if the current value is better than the best value
-            if current_value < (self.best_metrics[metric] + self.config.early_stopping_delta):
-                self.best_metrics[metric] = current_value
-                should_stop = False
-        
-        # Update counter based on improvement
-        if should_stop:
-            self._early_stop_counter += 1
-            if verbose and self._early_stop_counter > 0:
-                logger.info(f"\nNo improvement in {metric} for {self._early_stop_counter} epochs.")
+            dense = torch.as_tensor(samples, dtype=torch.float32)
+        except (TypeError, ValueError):
+            dense = None
+        if dense is not None and dense.dim() == 2:
+            trajectories = [dense]
+        elif dense is not None and dense.dim() == 3:
+            trajectories = list(dense)
+        elif isinstance(samples, (list, tuple)):
+            trajectories = [
+                torch.as_tensor(item, dtype=torch.float32) for item in samples
+            ]
         else:
-            self._early_stop_counter = 0
-        
-        # Check if we should stop training
-        should_stop = self._early_stop_counter >= self.config.early_stopping_patience
-        
-        # Log early stopping information if triggered
-        if should_stop and verbose:
-            logger.info(f"\nEarly stopping triggered after {self._early_stop_counter} epochs without improvement in {metric}")
-            logger.info(f"Best {metric.upper()}: {self.best_metrics[metric]:.4f}")
-        
-        return should_stop, self.best_metrics.copy()
-    
-    def _save_checkpoint(self,optimizer, epoch=10,save_model=True,save_frequency=10,save_path="/results"):
-        # Set up directory structure
-        models_dir = os.path.join(save_path, 'pretrained_models')
-        os.makedirs(models_dir, exist_ok=True)
-        
-        if save_model and (epoch + 1) % save_frequency == 0:
-            model_state = {
-                'model_state_dict': self.state_dict(),  # Save directly
-                'optimizer_state_dict': optimizer._optimizer.state_dict(),
-                'training_history': self.tracker.history,
-                'best_metrics': self.tracker.best_metrics,
-                'train_mean': self.mean,
-                'train_std': self.std,
-                'model_config': {
-                    # Only save what you actually use for loading
-                    'in_features': self.input_features,
-                    'out_features': self.output_features,
-                    'num_heads': self.num_heads,
-                    'num_encoder_layers': self.config.num_encoder_layers,
-                    'num_decoder_layers': self.config.num_decoder_layers,
-                    'embedding_size': self.d_model,
-                    'dropout': self.dropout_encoder
-                }
-            }
-            # Save the model
-            checkpoint_name = f'Transformer_P_{self.past_trajectory}_F_{self.future_trajectory}_Warm_{self.n_warmup_steps}_W_{self.config.win_size}_lr_mul_{self.lr_mul}_epoch_{epoch}.pth'
-            os.makedirs(save_path, exist_ok=True)
-            torch.save(model_state, os.path.join(models_dir, f"{checkpoint_name}"))
-            logger.info(f"Saved checkpoint to: {save_path}")
-            
-    def _generate_square_mask(
-        self,
-        dim_trg: int,
-        dim_src: int,
-        mask_type: str = "tgt"
-    ) -> torch.Tensor:
-        """
-        Generate a square mask for transformer attention mechanisms.
-        
-        Args:
-            dim_trg (int): Target sequence length.
-            dim_src (int): Source sequence length.
-            mask_type (str): Type of mask to generate. Can be "src", "tgt", or "memory".
-        
-        Returns:
-            torch.Tensor: A mask tensor with `-inf` values to block specific positions.
-        """
-        # Initialize a square matrix filled with -inf (default to a fully masked state)
-        mask = torch.ones(dim_trg, dim_trg) * float('-inf')
-
-        if mask_type == "src":
-            # Source mask (self-attention in the encoder)
-            # Creates an upper triangular matrix with -inf above the diagonal
-            mask = torch.triu(mask, diagonal=1)
-
-        elif mask_type == "tgt":
-            # Target mask (self-attention in the decoder)
-            # Prevents the decoder from attending to future tokens
-            mask = torch.triu(mask, diagonal=1)
-
-        elif mask_type == "memory":
-            # Memory mask (cross-attention between encoder and decoder)
-            # Controls which encoder outputs the decoder can attend to
-            mask = torch.ones(dim_trg, dim_src) * float('-inf')
-            mask = torch.triu(mask, diagonal=1)  # Prevents attending to future positions
-
-        return mask
-    
-    def forward(self, src: torch.Tensor, tgt: torch.Tensor,
-                src_mask: torch.Tensor = None, tgt_mask: torch.Tensor = None) -> torch.Tensor:
-        """
-        Forward pass of the model.
-        
-        Args:
-            src (torch.Tensor): Source sequence
-            tgt (torch.Tensor): Target sequence
-            src_mask (torch.Tensor, optional): Mask for source sequence
-            tgt_mask (torch.Tensor, optional): Mask for target sequence
-            
-        Returns:
-            torch.Tensor: Output predictions
-        """
-        # Add input validation
-        if src.dim() != 3 or tgt.dim() != 3:
-            raise ValueError("Expected 3D tensors for src and tgt")
-        
-        # Move inputs to device
-        src = src.to(self.device)
-        tgt = tgt.to(self.device)
-        if src_mask is not None:
-            src_mask = src_mask.to(self.device)
-        if tgt_mask is not None:
-            tgt_mask = tgt_mask.to(self.device)
-        
-        # Encoder forward pass
-        encoder_embed = self.encoder_input_layer(src)
-        encoder_embed = self.positional_encoding(encoder_embed)
-        encoder_output = self.encoder(src=encoder_embed)
-        
-        # Decoder forward pass
-        decoder_embed = self.decoder_input_layer(tgt)
-        decoder_embed = self.positional_encoding(decoder_embed)
-        decoder_output = self.decoder(
-            tgt=decoder_embed,
-            memory=encoder_output,
-            tgt_mask=tgt_mask
-        )
-        
-        # Output projection
-        output = self.output_layer(decoder_output) 
-        return output
-    
-    def train(
-        self,
-        train_dl: DataLoader,
-        test_dl: DataLoader = None,
-        epochs: int = 2,
-        verbose: bool = True,
-        save_path: str = 'results',
-        save_model: bool = True,
-        save_frequency: int = 80,
-    ) -> Tuple[nn.Module, Dict]:
-        """
-        Train the model with metrics tracking and visualization.
-        """
-
-        self.to(self.device)
-        self._init_weights()
-        
-        #  if verbose print config:
-        self.config.display_config(verbose)
-
-        # Setup optimizer with model's configuration
-        optimizer = self.configure_optimizer(
-            lr_mul=self.lr_mul,
-            n_warmup_steps=self.n_warmup_steps,
-            optimizer_betas=self.optimizer_betas,
-            optimizer_eps=self.optimizer_eps
-        )
-
-        # set metrics tracker:
-        self.tracker.train_available = True
-        
-        metrics_dir = os.path.join(save_path, 'metrics')
-        os.makedirs(metrics_dir, exist_ok=True)
-
-        # get mean and standard deviation from training dataset
-        self.mean= train_dl.dataset.mean.to(self.device)
-        self.std = train_dl.dataset.std.to(self.device)
-        for epoch in range(epochs):
-            super().train()  # Set train mode again for safety
-
-            # Training loop with progress bar
-            load_train = tqdm(train_dl, desc=f"Epoch: {epoch+1}/{epochs}") if verbose else train_dl
-
-            for id_b, batch in enumerate(load_train):
-                # Prepare input data
-                obs_tensor, target_tensor = batch
-                batch_size, enc_seq_len, feat_dim = obs_tensor.shape
-                dec_seq_len = target_tensor.shape[1]
-                
-                # Move to device and normalize
-                obs_tensor = obs_tensor.to(self.device)
-                target_tensor = target_tensor.to(self.device)
-
-                if self.normalized:
-                    input_train = (obs_tensor[:,1:,2:4] - self.mean[2:])/self.std[2:]
-                    target = ((target_tensor[:, :, 2:4] - self.mean[2:]) / self.std[2:]).clone()
-                else:
-                    input_train = obs_tensor[:,1:,2:4]
-                    target = (target_tensor[:, :, 2:4]).clone()
-                updated_enq_length = input_train.shape[1]
-               
-
-                # Prepare target input (teacher forcing)
-                tgt = torch.zeros_like(target).to(self.device)
-                tgt[:, 1:, :] = target[:, :-1, :].detach() # Detach for memory efficiency
-
-                # Generate masks
-                tgt_mask = self._generate_square_mask(
-                    dim_trg=dec_seq_len,
-                    dim_src=updated_enq_length,
-                    mask_type="tgt"
-                ).to(self.device)
-                
-
-                # Forward pass
-                optimizer.zero_grad()
-                pred = self(input_train, tgt, tgt_mask=tgt_mask)
-                
-                # Calculate loss
-                train_loss = self.criterion(pred, target)
-                
-                # Backward pass
-                train_loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.parameters(), max_norm=5.0)
-                optimizer.step_and_update_lr()
-
-                # Calculate metrics
-                with torch.no_grad():
-                    obs_last_pos = obs_tensor[:, -1:, 0:2]
-                    mad, fad = self.calculate_metrics(
-                        pred.detach(), target.detach(), obs_last_pos)
-                    # Update metrics using tracker
-                    batch_metrics = {
-                        'loss': train_loss.item(),
-                        'ade': mad,
-                        'fde': fad
-                    }
-                    
-                    self.tracker.update(batch_metrics, obs_tensor.shape[0], phase='train')
-                    #Update progress bar
-                    if verbose:
-                        train_avgs = self.tracker.get_averages('train')
-                        load_train.set_postfix({
-                            'Loss': f"{train_avgs['loss']:.4f}",
-                            'lr': f"{optimizer._optimizer.param_groups[0]['lr']:.6f}",
-                            'ADE': f"{train_avgs['ade']:.4f}",
-                            'FDE': f"{train_avgs['fde']:.4f}"
-                        })
-            
-            # At end of epoch
-            self.tracker.compute_epoch_metrics(phase='train')
-            
-            # Test evaluation
-            if test_dl is not None:
-                self.evaluate(test_dl,from_train=True)
-
-            # Print epoch metrics
-            self.tracker.print_epoch_metrics(epoch, epochs, verbose)
-
-            # Check early stopping conditions
-            phase = 'test' if test_dl else 'train'
-            current_metrics = {
-                'loss': self.tracker.get_averages(phase)['loss'],
-                'ade': self.tracker.get_averages(phase)['ade'],
-                'fde': self.tracker.get_averages(phase)['fde']
-            }
-            
-            should_stop, best_metrics = self.check_early_stopping(current_metrics, verbose,metric='ade')
-
-            # Save model if save_frequency reached 
-            self._save_checkpoint(optimizer, epoch,save_model,save_frequency,save_path)
-            
-            # Break if early stopping triggered
-            if should_stop:
-                logger.info("Early stopping triggered. Ending training.")
-                break
-
-            # Reset metrics for next epoch
-            self.tracker.reset('train')
-            self.tracker.reset('test')
-
-        # Plot training history if verbose
-        if verbose:
-            plot_metrics(
-                self.tracker.history['train_loss'],
-                self.tracker.history['test_loss'],
-                self.tracker.history['train_ade'],
-                self.tracker.history['test_ade'],
-                self.tracker.history['train_fde'],
-                self.tracker.history['test_fde'],
-                enc_seq_len,
-                dec_seq_len,
-                self.log_save_path,
-                self.config.win_size,
-                self.lr_mul
+            raise TypeError(
+                "Expected one [T,input_dim] trajectory or a collection."
             )
-            logger.info(f"Training plots saved to {metrics_dir}")
-        
-        return self, self.tracker.history
-    
+        if not trajectories:
+            raise ValueError("Prediction received no trajectories.")
 
-            
-    def evaluate(self, test_loader):
-        """
-        Evaluate the model on test data
-        Args:
-            test_loader: DataLoader for test data
-            ckpt_path: Path to checkpoint file
-            from_train: Boolean indicating if called during training
-        """
-    
-        self.tracker.test_available = True
-            
-        with torch.no_grad():
-            for batch in test_loader:
-                obs_tensor_eval, target_tensor_eval = batch
-                
-                # dimension check
-                assert obs_tensor_eval.shape[-1] == 4, "Expected input with 4 features (pos_x, pos_y, vel_x, vel_y)"
-                
-                obs_tensor_eval = obs_tensor_eval.to(self.device)
-                target_tensor_eval = target_tensor_eval.to(self.device)
-                dec_seq_len = target_tensor_eval.shape[1]
+        processed_samples = []
+        for index, trajectory in enumerate(trajectories):
+            if trajectory.dim() != 2 or trajectory.size(-1) != self.input_dim:
+                raise ValueError(
+                    f"Prediction trajectory at index {index} must have shape "
+                    f"[T,{self.input_dim}]."
+                )
+            processed = self.preprocessor.process(
+                past_traj=trajectory,
+                current_state=None,
+                future_traj=None,
+                obs_len=self.obs_len,
+                pred_len=self.pred_len,
+            )
+            if processed is None:
+                raise ValueError(
+                    f"Prediction trajectory at index {index} needs at least "
+                    "two observed points."
+                )
+            processed_samples.append(processed)
 
-                if self.normalized:
-                    input_eval = (obs_tensor_eval[:,1:,2:4] - self.mean[2:])/self.std[2:]
-                    target_eval = ((target_tensor_eval[:, :, 2:4] - self.mean[2:]) / self.std[2:]).clone()
-                else:
-                    input_eval = obs_tensor_eval[:,1:,2:4] 
-                    target_eval = (target_tensor_eval[:, :, 2:4]).clone()
-                updated_enq_length = input_eval.shape[1]
-
-
-                # Initialize first decoder input as zeros
-                tgt_eval = torch.zeros_like(target_eval).to(self.device)
-        
-                # Autoregressive generation
-                for t in range(target_eval.shape[1]-1):
-                    tgt_mask = self._generate_square_mask(dim_trg=dec_seq_len, 
-                                                dim_src=updated_enq_length, 
-                                                mask_type="tgt").to(self.device)
-                    
-                    eval_pred = self(input_eval, tgt_eval, tgt_mask=tgt_mask)
-                    # Use the current prediction as input for next timestep
-                    tgt_eval[:, t+1, :] = eval_pred[:, t, :]
-
-                # Calculate metrics
-                eval_loss = self.criterion(eval_pred, target_eval)
-                obs_last_pos = obs_tensor_eval[:, -1:, 0:2]
-               
-                eval_mad, eval_fad = self.calculate_metrics(eval_pred, target_eval, obs_last_pos)
-                
-                eval_batch_metrics = {
-                            'loss': eval_loss.item(),
-                            'ade': eval_mad,
-                            'fde': eval_fad
-                        }
-                self.tracker.update(eval_batch_metrics, obs_tensor_eval.shape[0], phase='test')
-                
-        self.tracker.compute_epoch_metrics(phase='test')
-            
-            
-    def predict(self, obs_tensors):
-        """
-        Predict future absolute positions given a list of observed trajectories.
-        
-        Each observation in obs_tensors is a list (or array) of absolute positions [x, y]
-        for one agent. The process is:
-          1. For each trajectory, compute velocity differences (traj[1:] - traj[:-1]).
-          2. Pad the velocity sequence at the beginning (if shorter than past_trajectory - 1).
-          3. Stack the processed velocities into a batch tensor of shape 
-             (B, past_trajectory - 1, 2).
-          4. If normalization is enabled, normalize the velocities.
-          5. Use these as the source (src) input to the Transformer.
-          6. Autoregressively generate the target (tgt) sequence:
-             - Initialize the decoder input with zeros (shape: (B, 1, 2)).
-             - For each future time step, create a target mask and run the model to obtain 
-               the next predicted velocity.
-             - Append the new token to the decoder input.
-          7. Denormalize the predicted velocities (if needed) and convert them to absolute positions
-             by cumulatively summing starting from the last observed absolute position.
-          8. Return the predictions as a list (one per agent) of NumPy arrays with shape 
-             (future_trajectory, 2).
-        """
-
-        B = len(obs_tensors)
-        desired_vel_len = self.past_trajectory - 1      
-        processed_velocities = []
-        last_positions = []
-        for traj in obs_tensors:
-            traj_tensor = torch.tensor(traj, dtype=torch.float32, device=self.device)
-            last_positions.append(traj_tensor[-1, 0:2])
-            if traj_tensor.shape[0] < 2:
-                processed_velocities.append(torch.zeros((desired_vel_len, 2), device=self.device))
-                continue
-            
-            obs_vel = traj_tensor[1:] - traj_tensor[:-1]  
-            if obs_vel.shape[0] < desired_vel_len:
-                pad_size = desired_vel_len - obs_vel.shape[0]
-                pad = torch.zeros((pad_size, 2), dtype=torch.float32, device=self.device)
-                obs_vel = torch.cat([pad, obs_vel], dim=0)
-            elif obs_vel.shape[0] > desired_vel_len:
-                obs_vel = obs_vel[-desired_vel_len:]
-                
-            processed_velocities.append(obs_vel)
-        
-        src = torch.stack(processed_velocities, dim=0)
-        if self.normalized:
-            src = (src - self.mean[2:]) / self.std[2:]
-        
-        future_len = self.future_trajectory
-        decoder_input = torch.zeros(B, 1, self.output_features, device=self.device)
-        pred_tokens = []
-        
-        with torch.no_grad():
-            for t in range(future_len):
-                current_tgt_len = decoder_input.size(1)
-                tgt_mask = self._generate_square_mask(current_tgt_len, current_tgt_len, mask_type="tgt").to(self.device)
-                out = self(src, decoder_input, tgt_mask=tgt_mask)
-                next_token = out[:, -1, :] 
-                pred_tokens.append(next_token)
-                decoder_input = torch.cat([decoder_input, next_token.unsqueeze(1)], dim=1)
-        
-        pred_vel = torch.stack(pred_tokens, dim=1)
-        
-        if self.normalized:
-            pred_vel = pred_vel * self.std[2:] + self.mean[2:]
-        
-        pred_positions_batch = []
-        for i in range(B):
-            last_pos = last_positions[i]  
-            pred_vel_i = pred_vel[i]       
-            pred_positions = torch.zeros(future_len, 2, device=self.device)
-            pred_positions[0] = last_pos + pred_vel_i[0]
-            for t in range(1, future_len):
-                pred_positions[t] = pred_positions[t-1] + pred_vel_i[t]
-            pred_positions_batch.append(pred_positions.cpu().numpy())
-        
-        return pred_positions_batch
-    
-    def calculate_metrics(self,pred: torch.Tensor, target: torch.Tensor, obs_last_pos: torch.Tensor) -> Tuple[float, float]:
-        """
-        Calculate ADE and FDE for predictions
-        Args:
-            pred: predicted velocities [batch, seq_len, 2]
-            target: target velocities [batch, seq_len, 2]
-            obs_last_pos: last observed position [batch, 1, 2]
-            mean: mean values for denormalization
-            std: standard deviation values for denormalization
-            device: computation device
-        """
-        if self.normalized:
-            # Denormalize
-            pred = pred * self.std[2:] + self.mean[2:]
-            target = target * self.std[2:] + self.mean[2:]
-        
-        # Convert velocities to absolute positions through cumsum
-        pred_pos = pred.cpu().numpy().cumsum(1) + obs_last_pos.cpu().numpy()
-        target_pos = target.cpu().numpy().cumsum(1) + obs_last_pos.cpu().numpy()
-        
-        # Calculate metrics
-        ade = calculate_ade(pred_pos, target_pos.tolist())
-        fde = calculate_fde(pred_pos, target_pos.tolist())
-        
-        return ade, fde
+        device = next(self.parameters()).device
+        model_input = {
+            key: torch.stack([item[key] for item in processed_samples]).to(device)
+            for key in ("obs_disp", "obs_mask", "last_position")
+        }
+        model_input["pred_len"] = self.pred_len
+        was_training = self.training
+        self.eval()
+        try:
+            raw_output = self.forward(model_input)
+            return self._format_prediction(raw_output, model_input)
+        finally:
+            self.train(was_training)

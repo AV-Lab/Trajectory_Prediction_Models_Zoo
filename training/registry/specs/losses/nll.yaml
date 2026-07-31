@@ -2,11 +2,16 @@ component_type: loss
 name: nll
 aliases: []
 class_path: modules.losses.nll_loss.NLLLoss
-description: Gaussian negative log likelihood loss.
+description: TrajNet-style robust diagonal Gaussian negative log likelihood.
 
 params:
-  eps: {type: float, default: 1.0e-6}
+  eps: {type: float, default: 1.0e-8}
   reduction: {type: str, default: mean, choices: [mean, sum, none]}
+  background_weight: {type: float, default: 0.2}
+  background_std: {type: float, default: 3.0}
+  density_floor: {type: float, default: 0.01}
+  min_log_var: {type: float, default: -40.0}
+  max_log_var: {type: float, default: 40.0}
 
 compatibility:
   heads: [gaussian]

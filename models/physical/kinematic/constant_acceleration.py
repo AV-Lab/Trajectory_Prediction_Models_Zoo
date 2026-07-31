@@ -25,6 +25,18 @@ class ConstantAccelerationModel(BaseModel):
         self.input_dim = int(input_dim)
         self.acceleration_estimator = str(acceleration_estimator).lower()
 
+        self._validate_parameters()
+        self.register_buffer("_device_anchor", torch.empty(0), persistent=False)
+
+    def _validate_parameters(self):
+        """Validate configured constant-acceleration parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
         if self.obs_len < self.minimum_observations:
             raise ValueError("ConstantAccelerationModel requires obs_len >= 3.")
         if self.pred_len < 1:
@@ -33,7 +45,6 @@ class ConstantAccelerationModel(BaseModel):
             raise ValueError(
                 "ConstantAccelerationModel currently supports 2D positions only."
             )
-        self.register_buffer("_device_anchor", torch.empty(0), persistent=False)
 
     def preprocess(self, batch):
         """Convert a raw track-layout batch into CA inputs and metric targets."""

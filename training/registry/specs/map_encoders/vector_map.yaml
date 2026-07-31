@@ -1,7 +1,7 @@
 component_type: map_encoder
 name: vector_map
 aliases: []
-class_path: models.components.map.vector_map_encoder.VectorMapEncoder
+class_path: models.components.map.graph.vector_map_encoder.VectorMapEncoder
 description: Shared VectorNet local subgraph returning map and optional agent-polyline tokens.
 
 params:

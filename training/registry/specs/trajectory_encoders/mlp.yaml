@@ -1,0 +1,33 @@
+component_type: trajectory_encoder
+name: mlp
+aliases: []
+class_path: models.components.trajectory.MLPTrajectoryEncoder
+description: Masked fixed-history MLP producing one embedding per agent history.
+
+params:
+  obs_len: {type: int, required: true}
+  input_dim: {type: int, default: 2}
+  hidden_dim: {type: int, default: 256}
+  embedding_dim: {type: int, default: 256}
+  num_layers: {type: int, default: 2}
+  dropout: {type: float, default: 0.0}
+
+contracts:
+  input: "trajectory [B,N,obs_len,F], trajectory_mask [B,N,obs_len]"
+  output: "agent embedding [B,N,embedding_dim]"
+
+compatibility:
+  models:
+    - lstm_autoregressive
+    - lstm_direct
+    - cvae_autoregressive
+    - cvae_direct
+    - context_cvae
+    - autoregressive_gan
+    - direct_gan
+    - gcn
+    - gat
+
+metadata:
+  allow_extra_params: false
+  sequence_length_offset: -1

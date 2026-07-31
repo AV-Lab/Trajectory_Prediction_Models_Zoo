@@ -35,16 +35,23 @@ class TargetCenteredGridBuilder(nn.Module):
     def __init__(self, grid_size, cell_size):
         super().__init__()
 
-        grid_size = int(grid_size)
-        cell_size = float(cell_size)
+        self.grid_size = int(grid_size)
+        self.cell_size = float(cell_size)
+        self._validate_parameters()
 
-        if grid_size <= 0:
+    def _validate_parameters(self):
+        """Validate configured grid parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.grid_size <= 0:
             raise ValueError("grid_size must be positive.")
-        if cell_size <= 0.0:
+        if self.cell_size <= 0.0:
             raise ValueError("cell_size must be positive.")
-
-        self.grid_size = grid_size
-        self.cell_size = cell_size
 
     @property
     def num_cells(self):

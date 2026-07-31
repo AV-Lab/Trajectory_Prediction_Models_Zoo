@@ -1,0 +1,50 @@
+component_type: model
+name: gcn
+aliases: []
+class_path: models.neural.gnn.GCNModel
+description: Direct scene trajectory predictor with geometric GCN interaction encoding.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  input_dim: {type: int, default: 2}
+  hidden_dim: {type: int, default: 256}
+  num_modes: {type: int, default: 1}
+  decoder_hidden_dim: {type: any, default: null}
+  decoder_num_layers: {type: int, default: 2}
+  decoder_dropout: {type: float, default: 0.0}
+
+contracts:
+  training_input: "scene-layout batch with selected agent histories"
+  inference_input: "one raw scene dictionary containing objects"
+  output: "single trajectory tensor or K point trajectories with confidences"
+
+compatibility:
+  trainers: [gradient]
+  dataloaders: [scene]
+  preprocessors: [displacement]
+  trajectory_encoders: [lstm, mlp]
+  heads: [point, gaussian, bivariate_gaussian]
+  losses: [mse, multimodal_min_k, nll, bivariate_nll]
+  postprocessors: [trajectory]
+  map: {preprocessors: [], encoders: []}
+  interaction:
+    preprocessors: [topological_graph]
+    encoders: [gcn]
+
+metadata:
+  allow_extra_params: false
+  requires_checkpoint: true
+  default_trainer: gradient
+  default_loss: mse
+  default_trajectory_encoder: lstm
+  default_interaction_preprocessor: topological_graph
+  default_interaction_encoder: gcn
+  composition:
+    head: {constructor_arg: prediction_head, input_dim_from: hidden_dim}
+    components:
+      trajectory_encoder: trajectory_encoder
+      preprocessor: preprocessor
+      postprocessor: postprocessor
+      interaction_preprocessor: interaction_preprocessor
+      interaction_encoder: interaction_encoder

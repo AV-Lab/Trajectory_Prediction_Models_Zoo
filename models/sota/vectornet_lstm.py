@@ -8,7 +8,8 @@ import torch
 import torch.nn as nn
 
 from models.base_model import BaseModel
-from models.components.graph import GlobalAttentionGraph
+from models.components.interaction.graph import GlobalPolylineAttention
+from models.components.trajectory import DirectMLPDecoder
 
 
 def _make_mlp(
@@ -113,15 +114,6 @@ class VectorNetLSTM(BaseModel):
             preprocessor=preprocessor,
             postprocessor=postprocessor,
         )
-        if not hasattr(map_preprocessor, "rotate_to_target_heading"):
-            raise ValueError(
-                "VectorNetLSTM requires a vector-map preprocessor."
-            )
-        if not rotate_to_target_heading:
-            raise ValueError(
-                "VectorNetLSTM requires heading-aligned coordinates."
-            )
-
         self.input_dim = int(input_dim)
         self.embedding_dim = int(embedding_dim)
         self.hidden_dim = int(hidden_dim)
@@ -133,9 +125,12 @@ class VectorNetLSTM(BaseModel):
         self.prediction_head = prediction_head
         self.map_encoder = map_encoder
         self.map_preprocessor = map_preprocessor
+        self.rotate_to_target_heading = bool(rotate_to_target_heading)
+        self.output_dim = (
+            None if prediction_head is None else prediction_head.output_dim
+        )
+        self._validate_parameters()
         self.map_preprocessor.rotate_to_target_heading = True
-        self.rotate_to_target_heading = True
-        self.output_dim = prediction_head.output_dim
 
         self.input_embedding = nn.Sequential(
             nn.Linear(self.input_dim, self.embedding_dim),
@@ -154,7 +149,7 @@ class VectorNetLSTM(BaseModel):
         )
         self.map_query = nn.Linear(self.hidden_dim, self.map_dim)
         self.map_key = nn.Linear(self.map_dim + 2, self.map_dim)
-        self.interaction_graph = GlobalAttentionGraph(
+        self.interaction_graph = GlobalPolylineAttention(
             hidden_dim=self.hidden_dim,
             num_layers=num_interaction_layers,
         )
@@ -166,12 +161,11 @@ class VectorNetLSTM(BaseModel):
             nn.ReLU(),
         )
 
-        decoder_output_dim = (
-            self.num_modes * self.pred_len * self.hidden_dim
-        )
-        self.direct_decoder = _make_mlp(
+        self.direct_decoder = DirectMLPDecoder(
             input_dim=self.hidden_dim,
-            output_dim=decoder_output_dim,
+            feature_dim=self.hidden_dim,
+            pred_len=self.pred_len,
+            num_modes=self.num_modes,
             hidden_dim=decoder_hidden_dim,
             num_layers=decoder_num_layers,
             dropout=self.dropout,
@@ -183,6 +177,27 @@ class VectorNetLSTM(BaseModel):
             num_layers=decoder_num_layers,
             dropout=self.dropout,
         )
+
+    def _validate_parameters(self):
+        """Validate configured VectorNet-LSTM parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if not hasattr(
+            self.map_preprocessor,
+            "rotate_to_target_heading",
+        ):
+            raise ValueError(
+                "VectorNetLSTM requires a vector-map preprocessor."
+            )
+        if not self.rotate_to_target_heading:
+            raise ValueError(
+                "VectorNetLSTM requires heading-aligned coordinates."
+            )
 
     @staticmethod
     def _world_to_local(vectors, heading):
@@ -295,28 +310,31 @@ class VectorNetLSTM(BaseModel):
 
     @staticmethod
     def _collect_scene_objects(batch):
-        """Select objects enabled for trajectory-history processing.
+        """Read the objects already selected by the scene loader.
 
         Args:
             batch: Scene-layout batch dictionary.
 
         Returns:
-            ``(raw_scenes, selected_indices, scenes)`` where ``scenes`` contains
-            only objects whose ``use_as_past`` flag is true.
+            ``(raw_scenes, selected_indices, scenes)`` preserving the loader's
+            mapping from selected objects to their original scene positions.
         """
-        raw_scenes = batch.get("objects", [])
-        selected_indices = [
-            [
-                object_index
-                for object_index, obj in enumerate(objects)
-                if bool(obj.get("use_as_past", True))
+        scenes = batch.get("objects", [])
+        samples = batch.get("samples", [])
+        raw_scenes = [
+            sample.get("objects", [])
+            if isinstance(sample, dict)
+            else []
+            for sample in samples
+        ]
+        if len(raw_scenes) != len(scenes):
+            raw_scenes = scenes
+        selected_indices = batch.get("selected_indices")
+        if selected_indices is None:
+            selected_indices = [
+                list(range(len(objects)))
+                for objects in scenes
             ]
-            for objects in raw_scenes
-        ]
-        scenes = [
-            [objects[index] for index in indices]
-            for objects, indices in zip(raw_scenes, selected_indices)
-        ]
         return raw_scenes, selected_indices, scenes
 
     def _collect_agent_tensors(self, scenes, max_agents):
@@ -397,7 +415,7 @@ class VectorNetLSTM(BaseModel):
         }
         model_output = {
             "target": future_disp,
-            "mask": future_mask,
+            "mask": future_mask & target_agent.unsqueeze(-1),
             "future_traj": future_traj,
             "future_disp": future_disp,
             "future_mask": future_mask,
@@ -414,7 +432,7 @@ class VectorNetLSTM(BaseModel):
         Args:
             batch: Original scene-layout batch.
             raw_scenes: Unfiltered object lists.
-            scenes: Object lists after ``use_as_past`` filtering.
+            scenes: Object lists selected by the scene loader.
             selected_indices: Original indices retained in each scene.
 
         Returns:
@@ -771,12 +789,7 @@ class VectorNetLSTM(BaseModel):
             self.hidden_dim,
         )
         latent = hidden[-1]
-        features = self.direct_decoder(latent).view(
-            latent.size(0),
-            self.num_modes,
-            self.pred_len,
-            self.hidden_dim,
-        )
+        features = self.direct_decoder(latent)
         pred_trajs = self.prediction_head(features).reshape(
             batch_size,
             num_agents,

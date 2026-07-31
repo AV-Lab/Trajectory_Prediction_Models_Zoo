@@ -1,0 +1,23 @@
+component_type: interaction_encoder
+name: gcn
+aliases: []
+class_path: models.components.interaction.graph.GCNEncoder
+description: Residual normalized sparse graph convolution over agent nodes.
+
+params:
+  input_dim: {type: int, default: 256}
+  embedding_dim: {type: int, default: 256}
+  num_layers: {type: int, default: 2}
+  dropout: {type: float, default: 0.0}
+  layer_norm: {type: bool, default: true}
+
+contracts:
+  input: "node embeddings [B,N,input_dim], per-scene sparse graphs, agent_mask [B,N]"
+  output: "contextual node embeddings [B,N,embedding_dim]"
+
+compatibility:
+  interaction:
+    preprocessors: [topological_graph]
+
+metadata:
+  allow_extra_params: false

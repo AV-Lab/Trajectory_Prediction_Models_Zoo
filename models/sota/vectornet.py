@@ -7,7 +7,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from models.base_model import BaseModel
-from models.components.graph import GlobalAttentionGraph
+from models.components.interaction.graph import GlobalPolylineAttention
+from models.components.trajectory import DirectMLPDecoder
 
 
 def _build_mlp(input_dim, hidden_dim, output_dim, num_layers):
@@ -66,6 +67,7 @@ class VectorNetModel(BaseModel):
         num_global_layers,
         decoder_hidden_dim,
         decoder_num_layers,
+        decoder_dropout,
         node_mask_probability,
         include_agent_polylines,
         rotate_to_target_heading,
@@ -84,6 +86,7 @@ class VectorNetModel(BaseModel):
             num_global_layers: Number of global attention layers.
             decoder_hidden_dim: Hidden width of the trajectory decoder.
             decoder_num_layers: Number of trajectory-decoder linear layers.
+            decoder_dropout: Dropout after hidden decoder activations.
             node_mask_probability: Training probability of masking a scene node.
             include_agent_polylines: Required VectorNet agent-context invariant.
             rotate_to_target_heading: Required heading-aligned frame invariant.
@@ -97,52 +100,32 @@ class VectorNetModel(BaseModel):
             preprocessor=preprocessor,
             postprocessor=postprocessor,
         )
-        if prediction_head is None:
-            raise ValueError("VectorNetModel requires a prediction_head.")
-        if map_preprocessor is None or map_encoder is None:
-            raise ValueError(
-                "VectorNetModel requires a map_preprocessor and map_encoder."
-            )
-        if preprocessor is None:
-            raise ValueError(
-                "VectorNetModel requires the relative-position preprocessor."
-            )
-        if not include_agent_polylines:
-            raise ValueError("VectorNet requires agent polylines.")
-        if not rotate_to_target_heading:
-            raise ValueError(
-                "VectorNet requires heading-aligned coordinates."
-            )
-
         self.obs_len = int(obs_len)
         self.pred_len = int(pred_len)
         self.hidden_dim = int(hidden_dim)
         self.node_mask_probability = float(node_mask_probability)
         self.include_agent_polylines = bool(include_agent_polylines)
         self.rotate_to_target_heading = bool(rotate_to_target_heading)
-        if not 0.0 <= self.node_mask_probability <= 1.0:
-            raise ValueError("node_mask_probability must be in [0, 1].")
-        if int(getattr(map_encoder, "embedding_dim", -1)) != self.hidden_dim:
-            raise ValueError(
-                "map_encoder.embedding_dim must match VectorNet hidden_dim."
-            )
-
         self.prediction_head = prediction_head
         self.map_preprocessor = map_preprocessor
         self.map_encoder = map_encoder
+        self._validate_parameters()
         self.global_input_projection = nn.Linear(
             self.hidden_dim + 2,
             self.hidden_dim,
         )
-        self.global_graph = GlobalAttentionGraph(
+        self.global_graph = GlobalPolylineAttention(
             hidden_dim=self.hidden_dim,
             num_layers=num_global_layers,
         )
-        self.trajectory_decoder = _build_mlp(
+        self.trajectory_decoder = DirectMLPDecoder(
             input_dim=self.hidden_dim,
+            feature_dim=self.hidden_dim,
+            pred_len=self.pred_len,
+            num_modes=1,
             hidden_dim=decoder_hidden_dim,
-            output_dim=self.pred_len * self.hidden_dim,
             num_layers=decoder_num_layers,
+            dropout=decoder_dropout,
         )
         self.node_reconstruction_head = _build_mlp(
             input_dim=self.hidden_dim,
@@ -150,6 +133,41 @@ class VectorNetModel(BaseModel):
             output_dim=self.hidden_dim,
             num_layers=2,
         )
+
+    def _validate_parameters(self):
+        """Validate configured VectorNet parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.prediction_head is None:
+            raise ValueError("VectorNetModel requires a prediction_head.")
+        if self.map_preprocessor is None or self.map_encoder is None:
+            raise ValueError(
+                "VectorNetModel requires a map_preprocessor and map_encoder."
+            )
+        if self.preprocessor is None:
+            raise ValueError(
+                "VectorNetModel requires the relative-position preprocessor."
+            )
+        if not self.include_agent_polylines:
+            raise ValueError("VectorNet requires agent polylines.")
+        if not self.rotate_to_target_heading:
+            raise ValueError(
+                "VectorNet requires heading-aligned coordinates."
+            )
+        if not 0.0 <= self.node_mask_probability <= 1.0:
+            raise ValueError("node_mask_probability must be in [0, 1].")
+        if (
+            int(getattr(self.map_encoder, "embedding_dim", -1))
+            != self.hidden_dim
+        ):
+            raise ValueError(
+                "map_encoder.embedding_dim must match VectorNet hidden_dim."
+            )
 
     def preprocess(self, batch):
         """Assemble target-relative scene inputs and supervision tensors.
@@ -223,28 +241,31 @@ class VectorNetModel(BaseModel):
 
     @staticmethod
     def _collect_scene_objects(batch):
-        """Select objects enabled for trajectory-history processing.
+        """Read the objects already selected by the scene loader.
 
         Args:
             batch: Scene-layout batch dictionary.
 
         Returns:
-            ``(raw_scenes, selected_indices, scenes)`` where ``scenes`` contains
-            only objects whose ``use_as_past`` flag is true.
+            ``(raw_scenes, selected_indices, scenes)`` preserving the loader's
+            mapping from selected objects to their original scene positions.
         """
-        raw_scenes = batch.get("objects", [])
-        selected_indices = [
-            [
-                index
-                for index, obj in enumerate(objects)
-                if bool(obj.get("use_as_past", True))
+        scenes = batch.get("objects", [])
+        samples = batch.get("samples", [])
+        raw_scenes = [
+            sample.get("objects", [])
+            if isinstance(sample, dict)
+            else []
+            for sample in samples
+        ]
+        if len(raw_scenes) != len(scenes):
+            raw_scenes = scenes
+        selected_indices = batch.get("selected_indices")
+        if selected_indices is None:
+            selected_indices = [
+                list(range(len(objects)))
+                for objects in scenes
             ]
-            for objects in raw_scenes
-        ]
-        scenes = [
-            [objects[index] for index in indices]
-            for objects, indices in zip(raw_scenes, selected_indices)
-        ]
         return raw_scenes, selected_indices, scenes
 
     def _collect_trajectory_targets(self, scenes, max_agents):
@@ -475,7 +496,7 @@ class VectorNetModel(BaseModel):
 
         Args:
             batch: Original scene-layout batch.
-            scenes: Object lists after ``use_as_past`` filtering.
+            scenes: Object lists selected by the scene loader.
             selected_indices: Original indices retained in each scene.
 
         Returns:
@@ -746,11 +767,7 @@ class VectorNetModel(BaseModel):
         Returns:
             Masked head-specific trajectory tensor.
         """
-        decoder_features = self.trajectory_decoder(target_tokens).view(
-            *target_tokens.shape[:-1],
-            self.pred_len,
-            self.hidden_dim,
-        )
+        decoder_features = self.trajectory_decoder(target_tokens).squeeze(-3)
         trajectory = self.prediction_head(decoder_features)
         trajectory = trajectory * target_mask.unsqueeze(-1).unsqueeze(-1).to(
             dtype=trajectory.dtype

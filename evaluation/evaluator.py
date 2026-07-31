@@ -209,12 +209,14 @@ def _evaluate_scene_batch(
     uncertainty_metrics,
 ):
     updated = False
-    for sample in raw_batch.get("samples", []):
-        selected_objects = [
-            obj
-            for obj in sample.get("objects", [])
-            if bool(obj.get("use_as_past", True))
-        ]
+    samples = raw_batch.get("samples", [])
+    selected_scenes = raw_batch.get("objects", [])
+    for sample_index, sample in enumerate(samples):
+        selected_objects = (
+            selected_scenes[sample_index]
+            if sample_index < len(selected_scenes)
+            else []
+        )
         targets = []
         masks = []
         target_tracks = []
@@ -232,7 +234,9 @@ def _evaluate_scene_batch(
         if not target_tracks or not any(target_tracks):
             continue
 
-        prediction = predictor.predict(sample)
+        selected_sample = dict(sample)
+        selected_sample["objects"] = selected_objects
+        prediction = predictor.predict(selected_sample)
         track_mask = torch.tensor(
             target_tracks,
             dtype=torch.bool,
@@ -298,7 +302,12 @@ def evaluate_metrics(
         num_workers=num_workers,
     )
 
-    trajectory_metrics = TrajectoryMetricsAccumulator()
+    scene_joint = bool(
+        getattr(model, "scene_joint_evaluation", False)
+    )
+    trajectory_metrics = TrajectoryMetricsAccumulator(
+        scene_joint=scene_joint,
+    )
     uncertainty_metrics = UncertaintyMetricsAccumulator()
     num_batches = 0
     skipped_batches = 0
@@ -351,6 +360,9 @@ def evaluate_metrics(
         "num_batches": num_batches,
         "skipped_batches": skipped_batches,
         "target_agent_only": True,
+        "multimodal_selection": (
+            "scene_joint" if scene_joint else "per_track"
+        ),
         **trajectory_metrics.compute(),
         **uncertainty_metrics.compute(),
     }

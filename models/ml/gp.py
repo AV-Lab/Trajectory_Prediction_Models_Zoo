@@ -22,23 +22,47 @@ class _MultitaskGP(gpytorch.models.ExactGP):
         initial_lengthscale,
     ):
         super().__init__(train_x, train_y, likelihood)
+        self.input_dim = int(input_dim)
+        self.smooth_kernel = str(smooth_kernel)
+        self.matern_nu = float(matern_nu)
+        self.task_rank = int(task_rank)
+        self.initial_lengthscale = float(initial_lengthscale)
+        self._validate_parameters()
 
         self.mean_module = gpytorch.means.MultitaskMean(
             gpytorch.means.ZeroMean(),
-            num_tasks=input_dim,
+            num_tasks=self.input_dim,
         )
-        if smooth_kernel == "rbf":
+        if self.smooth_kernel == "rbf":
             nonlinear_kernel = gpytorch.kernels.RBFKernel()
         else:
-            nonlinear_kernel = gpytorch.kernels.MaternKernel(nu=matern_nu)
-        nonlinear_kernel.initialize(lengthscale=initial_lengthscale)
+            nonlinear_kernel = gpytorch.kernels.MaternKernel(
+                nu=self.matern_nu
+            )
+        nonlinear_kernel.initialize(lengthscale=self.initial_lengthscale)
 
         temporal_kernel = gpytorch.kernels.LinearKernel() + nonlinear_kernel
         self.covar_module = gpytorch.kernels.MultitaskKernel(
             temporal_kernel,
-            num_tasks=input_dim,
-            rank=task_rank,
+            num_tasks=self.input_dim,
+            rank=self.task_rank,
         )
+
+    def _validate_parameters(self):
+        """Validate configured multitask-GP parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.input_dim <= 0:
+            raise ValueError("input_dim must be positive.")
+        if not 1 <= self.task_rank <= self.input_dim:
+            raise ValueError("task_rank must be between 1 and input_dim.")
+        if self.initial_lengthscale <= 0.0:
+            raise ValueError("initial_lengthscale must be positive.")
 
     def forward(self, time):
         mean = self.mean_module(time)
@@ -89,22 +113,7 @@ class GP(BaseModel):
         self.initial_noise = float(initial_noise)
         self.jitter = float(jitter)
 
-        if self.obs_len < self.minimum_observations:
-            raise ValueError("GP requires obs_len >= 2.")
-        if self.pred_len < 1:
-            raise ValueError("GP requires pred_len >= 1.")
-        if self.input_dim < 1:
-            raise ValueError("input_dim must be positive.")
-        if not 1 <= self.task_rank <= self.input_dim:
-            raise ValueError("task_rank must be between 1 and input_dim.")
-        if self.initial_lengthscale <= 0.0:
-            raise ValueError("initial_lengthscale must be positive.")
-        if self.initial_noise <= 0.0:
-            raise ValueError("initial_noise must be positive.")
-        if self.jitter <= 0.0:
-            raise ValueError("jitter must be positive.")
-        if self.preprocessor is None or self.postprocessor is None:
-            raise ValueError("GP requires relative-position preprocessing and translation postprocessing.")
+        self._validate_parameters()
         likelihood = gpytorch.likelihoods.MultitaskGaussianLikelihood(
             num_tasks=self.input_dim,
             rank=0,
@@ -127,6 +136,32 @@ class GP(BaseModel):
             task_rank=self.task_rank,
             initial_lengthscale=self.initial_lengthscale,
         )
+
+    def _validate_parameters(self):
+        """Validate configured Gaussian-process parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.obs_len < self.minimum_observations:
+            raise ValueError("GP requires obs_len >= 2.")
+        if self.pred_len < 1:
+            raise ValueError("GP requires pred_len >= 1.")
+        if self.input_dim < 1:
+            raise ValueError("input_dim must be positive.")
+        if not 1 <= self.task_rank <= self.input_dim:
+            raise ValueError("task_rank must be between 1 and input_dim.")
+        if self.initial_lengthscale <= 0.0:
+            raise ValueError("initial_lengthscale must be positive.")
+        if self.initial_noise <= 0.0:
+            raise ValueError("initial_noise must be positive.")
+        if self.jitter <= 0.0:
+            raise ValueError("jitter must be positive.")
+        if self.preprocessor is None or self.postprocessor is None:
+            raise ValueError("GP requires relative-position preprocessing and translation postprocessing.")
 
     @property
     def likelihood(self):

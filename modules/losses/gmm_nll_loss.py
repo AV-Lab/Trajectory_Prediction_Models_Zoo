@@ -16,7 +16,19 @@ class GMMNLLLoss(nn.Module):
 
     def __init__(self, reduction):
         super().__init__()
-        self.reduction = reduction
+        self.reduction = str(reduction)
+        self._validate_parameters()
+
+    def _validate_parameters(self):
+        """Validate configured GMM likelihood parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        return None
 
     def forward(self, prediction, output):
         if not isinstance(prediction, dict):

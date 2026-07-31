@@ -89,10 +89,11 @@ class BaseTrajectoryDataset(Dataset):
         """
         self.obs_len = int(obs_len)
         self.pred_len = int(pred_len)
-
-        # Number of observed scenes a sample must have. Defaults to obs_len
-        # (offline). A smaller value enables online tracker-style evaluation.
-        self.sample_obs_len = self._resolve_sample_obs_len(sample_obs_len)
+        self.sample_obs_len = (
+            self.obs_len
+            if sample_obs_len is None
+            else int(sample_obs_len)
+        )
 
         # Number of PAST scenes (current scene excluded). The current scene is
         # the observation point, so past length is one less than the number of
@@ -100,100 +101,40 @@ class BaseTrajectoryDataset(Dataset):
         self.num_past = self.sample_obs_len - 1
 
         self.allow_partial_future = bool(allow_partial_future)
-        self.min_future_len = self._resolve_min_future_len(min_future_len)
-        self.sliding_window = self._resolve_sliding_window(sliding_window)
-
-        self.sample_fraction = self._resolve_sample_fraction(sample_fraction)
+        self.min_future_len = int(min_future_len)
+        self.sliding_window = int(sliding_window)
+        self.sample_fraction = (
+            1.0 if sample_fraction is None else float(sample_fraction)
+        )
         self.sample_seed = int(sample_seed)
+        BaseTrajectoryDataset._validate_parameters(self)
         self._trajectory_tagger = TrajectoryTagger()
 
     # ------------------------------------------------------------------ #
     # Argument validation                                                #
     # ------------------------------------------------------------------ #
 
-    def _resolve_sample_obs_len(self, sample_obs_len):
-        """
-        Validate the observed length and default it to obs_len when unset.
+    def _validate_parameters(self):
+        """Validate configured shared dataset parameters.
 
         Args:
-            sample_obs_len (int or None): Requested observed length, or None to
-                default to `self.obs_len`.
+            None.
 
         Returns:
-            int: The validated observed length, in [2, obs_len].
-
-        Raises:
-            ValueError: If the value is below 2 or greater than `obs_len`.
+            None.
         """
-        if sample_obs_len is None:
-            sample_obs_len = self.obs_len
-        sample_obs_len = int(sample_obs_len)
-        if sample_obs_len < 2:
+        if self.sample_obs_len < 2:
             raise ValueError("sample_obs_len must be at least 2.")
-        if sample_obs_len > self.obs_len:
+        if self.sample_obs_len > self.obs_len:
             raise ValueError("sample_obs_len cannot be greater than obs_len.")
-        return sample_obs_len
-
-    def _resolve_min_future_len(self, min_future_len):
-        """
-        Validate the minimum future length kept under partial-future mode.
-
-        Args:
-            min_future_len (int): Requested minimum future length.
-
-        Returns:
-            int: The validated minimum future length, in [1, pred_len].
-
-        Raises:
-            ValueError: If the value is below 1 or greater than `pred_len`.
-        """
-        min_future_len = int(min_future_len)
-        if min_future_len < 1:
+        if self.min_future_len < 1:
             raise ValueError("min_future_len must be at least 1.")
-        if min_future_len > self.pred_len:
+        if self.min_future_len > self.pred_len:
             raise ValueError("min_future_len cannot be greater than pred_len.")
-        return min_future_len
-
-    @staticmethod
-    def _resolve_sliding_window(sliding_window):
-        """
-        Validate the stride between consecutive window centers.
-
-        Args:
-            sliding_window (int): Requested stride.
-
-        Returns:
-            int: The validated, positive stride.
-
-        Raises:
-            ValueError: If the value is not positive.
-        """
-        sliding_window = int(sliding_window)
-        if sliding_window <= 0:
+        if self.sliding_window <= 0:
             raise ValueError("sliding_window must be positive.")
-        return sliding_window
-
-    @staticmethod
-    def _resolve_sample_fraction(sample_fraction):
-        """
-        Validate the dataset subsampling fraction.
-
-        Args:
-            sample_fraction (float or None): Requested fraction in (0, 1], or
-                None to keep everything.
-
-        Returns:
-            float: The validated fraction in (0, 1] (1.0 when None).
-
-        Raises:
-            ValueError: If the value is outside (0, 1].
-        """
-        if sample_fraction is None:
-            return 1.0
-        sample_fraction = float(sample_fraction)
-        if sample_fraction <= 0.0 or sample_fraction > 1.0:
+        if self.sample_fraction <= 0.0 or self.sample_fraction > 1.0:
             raise ValueError("sample_fraction must be in the interval (0, 1].")
-        return sample_fraction
 
     # ------------------------------------------------------------------ #
     # Dataset subsampling                                                #

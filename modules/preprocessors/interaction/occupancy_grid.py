@@ -15,6 +15,21 @@ class OccupancyGridPreprocessor(nn.Module):
             grid_size=grid_size,
             cell_size=cell_size,
         )
+        self._validate_parameters()
+
+    def _validate_parameters(self):
+        """Validate configured occupancy-grid parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.grid_builder.grid_size <= 0:
+            raise ValueError("grid_size must be positive.")
+        if self.grid_builder.cell_size <= 0.0:
+            raise ValueError("cell_size must be positive.")
 
     @property
     def num_cells(self):

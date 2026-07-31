@@ -38,6 +38,21 @@ class Predictor:
             "checkpoint" if checkpoint_path is not None else "config"
         )
         self.output_representation = output_representation
+        self._validate_parameters()
+
+    def _validate_parameters(self):
+        """Validate configured predictor parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.model is None:
+            raise ValueError("Predictor requires a model.")
+        if not isinstance(self.config, dict):
+            raise TypeError("Predictor config must be a dictionary.")
 
     @classmethod
     def from_config(cls, config, device="cpu"):

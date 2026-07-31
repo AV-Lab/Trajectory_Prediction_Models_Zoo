@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<class_mapping dataset="hetroD">
+  <class raw="car" canonical="vehicle"/>
+  <class raw="truck" canonical="vehicle"/>
+  <class raw="trailer" canonical="vehicle"/>
+  <class raw="pedestrian" canonical="pedestrian"/>
+  <class raw="bicycle" canonical="cyclist"/>
+  <class raw="motorcycle" canonical="motorcyclist"/>
+</class_mapping>

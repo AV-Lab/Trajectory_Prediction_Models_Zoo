@@ -4,8 +4,9 @@
 Data structures for the component registry.
 
 Every trainable/pluggable piece of TrajZoo (dataset, model, loss, optimizer,
-preprocessor, postprocessor, scheduler, dataloader, map_preprocessor,
-interaction_preprocessor, interaction_encoder, head) is described by a YAML spec file under
+preprocessor, postprocessor, scheduler, dataloader, trajectory_encoder,
+map_preprocessor, interaction_preprocessor, interaction_encoder, head) is
+described by a YAML spec file under
 `training/registry/specs/`. `ParamSpec`
 models one constructor parameter of a component; `ComponentSpec` models the
 whole component (its class, params, compatibility rules, and aliases).

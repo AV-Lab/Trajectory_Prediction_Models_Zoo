@@ -1,0 +1,54 @@
+component_type: model
+name: direct_gan
+aliases: []
+class_path: models.neural.gan.gan.DirectGAN
+description: Independent-track GAN that predicts all raw future displacements simultaneously.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  input_dim: {type: int, default: 2}
+  decoder_hidden_dim: {type: int, default: 32}
+  discriminator_hidden_dim: {type: int, default: 64}
+  mlp_dim: {type: int, default: 64}
+  noise_dim: {type: int, default: 8}
+  noise_type: {type: str, default: gaussian, choices: [gaussian, uniform]}
+  noise_mix_type: {type: str, default: global, choices: [global, ped]}
+  batch_norm: {type: bool, default: false}
+  dropout: {type: float, default: 0.0}
+  num_samples: {type: int, default: 20}
+
+contracts:
+  training_input: "track-layout batch with observed displacements [B,1,obs_len-1,2] and future displacements [B,1,pred_len,2]"
+  inference_input: "one observed trajectory or a collection of observed trajectories"
+  output: "K sampled world trajectories [num_tracks,K,pred_len,2] with uniform probabilities"
+
+compatibility:
+  trainers: [adversarial]
+  dataloaders: [track]
+  preprocessors: [displacement]
+  trajectory_encoders: [lstm, mlp]
+  postprocessors: [trajectory]
+  heads: [point]
+  losses: [adversarial_variety]
+  map:
+    preprocessors: []
+    encoders: []
+  interaction:
+    preprocessors: []
+    encoders: []
+
+metadata:
+  allow_extra_params: false
+  requires_checkpoint: true
+  default_trajectory_encoder: lstm
+  default_trainer: adversarial
+  output_representation: point
+  composition:
+    head:
+      constructor_arg: prediction_head
+      input_dim_from: decoder_hidden_dim
+    components:
+      trajectory_encoder: trajectory_encoder
+      preprocessor: preprocessor
+      postprocessor: postprocessor

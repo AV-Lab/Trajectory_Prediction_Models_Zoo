@@ -46,6 +46,7 @@ class FrameDataBuilder:
         self.world_origin = np.zeros(3, dtype=np.float32)
         self.active_image_size = None
         self.last_ego_origin = None
+        self.static_scene_origin = None
         self._map_cache_key = None
         self._map_cache_value = None
 
@@ -53,6 +54,7 @@ class FrameDataBuilder:
         self.world_origin = np.zeros(3, dtype=np.float32)
         self.active_image_size = None
         self.last_ego_origin = None
+        self.static_scene_origin = None
         self._map_cache_key = None
         self._map_cache_value = None
 
@@ -62,6 +64,11 @@ class FrameDataBuilder:
         other.world_origin = self.world_origin.copy()
         other.active_image_size = self.active_image_size
         other.last_ego_origin = None if self.last_ego_origin is None else self.last_ego_origin.copy()
+        other.static_scene_origin = (
+            None
+            if self.static_scene_origin is None
+            else self.static_scene_origin.copy()
+        )
         other._map_cache_key = self._map_cache_key
         other._map_cache_value = self._map_cache_value
         return other
@@ -120,8 +127,6 @@ class FrameDataBuilder:
 
             current = self._local_point(current_raw, z=current_z)
             if current is not None:
-                if camera_follow_center is None:
-                    camera_follow_center = current
                 current_pts.append(current)
                 current_colors.append(marker_color)
                 hover_targets.append({
@@ -465,6 +470,14 @@ class FrameDataBuilder:
         return value
 
     def _choose_origin(self, result):
+        """Choose the fixed rendering origin or the ego-relative origin.
+
+        Args:
+            result: Visualization payload for the current scene frame.
+
+        Returns:
+            Three-dimensional world origin used to localize rendered geometry.
+        """
         if self._is_image_mode() and self._image_size_for_local() is not None:
             return np.zeros(3, dtype=np.float32)
         ego = result.get("ego_state") or {}
@@ -476,18 +489,85 @@ class FrameDataBuilder:
             if self.last_ego_origin is None:
                 self.last_ego_origin = point
             return self.last_ego_origin
-        if self.last_ego_origin is not None:
-            return self.last_ego_origin
+        if self.static_scene_origin is None:
+            self.static_scene_origin = self._static_center(result)
+        return self.static_scene_origin
+
+    def _static_center(self, result):
+        """Find a stable centre for a scene that has no ego state.
+
+        Args:
+            result: Visualization payload for the first rendered scene frame.
+
+        Returns:
+            Map-bounds centre when map geometry exists, otherwise the bounds
+            centre of visible trajectories, lidar, or the world origin.
+        """
+        map_points = []
+        for polylines in (result.get("map_layers") or {}).values():
+            for polyline in polylines or []:
+                self._collect_xy(map_points, polyline)
+        center = self._bounds_center(map_points)
+        if center is not None:
+            return center
+
+        trajectory_points = []
         for item in result.get("items") or []:
-            point = _xy3(item.get("current"))
-            if point is not None:
-                return point
-        cloud = result.get("point_cloud")
-        if cloud is not None:
-            cloud = np.asarray(cloud, dtype=float)
-            if cloud.ndim == 2 and cloud.shape[0] > 0 and cloud.shape[1] >= 3:
-                return np.mean(cloud[:, :3], axis=0).astype(np.float32)
+            self._collect_xy(trajectory_points, [item.get("current")])
+            for key in ("past", "ground_truth", "prediction"):
+                self._collect_xy(trajectory_points, item.get(key))
+        center = self._bounds_center(trajectory_points)
+        if center is not None:
+            return center
+
+        cloud_points = []
+        self._collect_xy(cloud_points, result.get("point_cloud"))
+        center = self._bounds_center(cloud_points)
+        if center is not None:
+            return center
         return np.zeros(3, dtype=np.float32)
+
+    @staticmethod
+    def _collect_xy(destination, points):
+        """Append finite two-dimensional points to a centre calculation.
+
+        Args:
+            destination: Mutable list receiving valid ``[x, y]`` arrays.
+            points: Array-like point or polyline data.
+
+        Returns:
+            None.
+        """
+        if points is None:
+            return
+        try:
+            points = np.asarray(points, dtype=float)
+        except (TypeError, ValueError):
+            return
+        if points.ndim == 1:
+            points = points.reshape(1, -1)
+        if points.ndim != 2 or points.shape[1] < 2:
+            return
+        points = points[:, :2]
+        points = points[np.isfinite(points).all(axis=1)]
+        if points.shape[0] > 0:
+            destination.append(points)
+
+    @staticmethod
+    def _bounds_center(point_parts):
+        """Compute the centre of the axis-aligned bounds of point arrays.
+
+        Args:
+            point_parts: List of finite ``[P, 2]`` arrays.
+
+        Returns:
+            ``[x, y, 0]`` centre or ``None`` when no points are available.
+        """
+        if not point_parts:
+            return None
+        points = np.vstack(point_parts)
+        center_xy = 0.5 * (np.min(points, axis=0) + np.max(points, axis=0))
+        return np.asarray([center_xy[0], center_xy[1], 0.0], dtype=np.float32)
 
     def _local_point(self, point, z=0.0):
         point = _xy3(point, z=z)

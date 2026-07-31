@@ -28,6 +28,19 @@ class DirectionalGridPreprocessor(nn.Module):
         self.normalize = bool(normalize)
         self.eps = float(eps)
         self.cell_feature_dim = 2
+        self._validate_parameters()
+
+    def _validate_parameters(self):
+        """Validate configured directional-grid parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.eps <= 0.0:
+            raise ValueError("eps must be positive.")
 
     @property
     def num_cells(self):

@@ -2,15 +2,20 @@
 # -*- coding: utf-8 -*-
 
 from .base import MapEncoder, PolylineMLPEncoder
-from .local_subgraph import LocalSubgraph, LocalSubgraphLayer
-from .simple_route_encoder import SimpleRouteEncoder
-from .vector_map_encoder import VectorMapEncoder
+from .graph import (
+    LocalSubgraph,
+    LocalSubgraphLayer,
+    SimpleRouteEncoder,
+    VectorMapEncoder,
+)
+from .raster_map_encoder import RasterMapEncoder
 
 __all__ = [
     "MapEncoder",
     "PolylineMLPEncoder",
     "LocalSubgraph",
     "LocalSubgraphLayer",
+    "RasterMapEncoder",
     "SimpleRouteEncoder",
     "VectorMapEncoder",
 ]

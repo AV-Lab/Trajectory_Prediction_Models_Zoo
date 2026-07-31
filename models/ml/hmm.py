@@ -51,26 +51,7 @@ class GaussianHMMModel(BaseModel):
         self.heading_epsilon = float(heading_epsilon)
         self.probability_floor = float(probability_floor)
 
-        if self.obs_len < self.minimum_observations:
-            raise ValueError("HMM requires obs_len >= 2.")
-        if self.pred_len < 1:
-            raise ValueError("HMM requires pred_len >= 1.")
-        if self.input_dim != 2:
-            raise ValueError("HMM currently supports 2D positions only.")
-        if self.num_states < 1:
-            raise ValueError("num_states must be positive.")
-        if self.num_initializations < 1:
-            raise ValueError("num_initializations must be positive.")
-        if self.max_iterations < 1:
-            raise ValueError("max_iterations must be positive.")
-        if min(
-            self.tolerance,
-            self.min_covar,
-            self.normalization_epsilon,
-            self.heading_epsilon,
-            self.probability_floor,
-        ) <= 0.0:
-            raise ValueError("HMM numerical stability parameters must be positive.")
+        self._validate_parameters()
 
         start = torch.full((self.num_states,), 1.0 / self.num_states)
         transition = torch.full(
@@ -101,6 +82,36 @@ class GaussianHMMModel(BaseModel):
         )
 
         self._fit_diagnostics = []
+
+    def _validate_parameters(self):
+        """Validate configured HMM parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.obs_len < self.minimum_observations:
+            raise ValueError("HMM requires obs_len >= 2.")
+        if self.pred_len < 1:
+            raise ValueError("HMM requires pred_len >= 1.")
+        if self.input_dim != 2:
+            raise ValueError("HMM currently supports 2D positions only.")
+        if self.num_states < 1:
+            raise ValueError("num_states must be positive.")
+        if self.num_initializations < 1:
+            raise ValueError("num_initializations must be positive.")
+        if self.max_iterations < 1:
+            raise ValueError("max_iterations must be positive.")
+        if min(
+            self.tolerance,
+            self.min_covar,
+            self.normalization_epsilon,
+            self.heading_epsilon,
+            self.probability_floor,
+        ) <= 0.0:
+            raise ValueError("HMM numerical stability parameters must be positive.")
 
     def preprocess(self, batch):
         """Convert one track-layout batch into aligned training sequences."""

@@ -38,7 +38,20 @@ class MultimodalMinKLoss(nn.Module):
         self.lambda_conf = float(lambda_conf)
         self.selection_metric = selection_metric
         self.regression_metric = regression_metric
-        self.reduction = reduction
+        self.reduction = str(reduction)
+        self._validate_parameters()
+
+    def _validate_parameters(self):
+        """Validate configured multimodal-loss parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.lambda_conf < 0.0:
+            raise ValueError("lambda_conf must be non-negative.")
 
     def _validate_prediction(self, pred):
         if not isinstance(pred, dict):

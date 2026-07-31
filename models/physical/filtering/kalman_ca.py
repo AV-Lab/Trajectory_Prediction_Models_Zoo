@@ -46,22 +46,7 @@ class KalmanCA(BaseModel):
         self.initial_velocity_std = float(initial_velocity_std)
         self.initial_acceleration_std = float(initial_acceleration_std)
 
-        if self.obs_len < self.minimum_observations:
-            raise ValueError("KalmanCA requires obs_len >= 3.")
-        if self.pred_len < 1:
-            raise ValueError("KalmanCA requires pred_len >= 1.")
-        if self.input_dim != 2:
-            raise ValueError("KalmanCA currently supports 2D positions only.")
-        if self.process_noise_std < 0.0:
-            raise ValueError("process_noise_std must be nonnegative.")
-        if self.measurement_noise_std <= 0.0:
-            raise ValueError("measurement_noise_std must be positive.")
-        if min(
-            self.initial_position_std,
-            self.initial_velocity_std,
-            self.initial_acceleration_std,
-        ) < 0.0:
-            raise ValueError("Initial-state standard deviations must be nonnegative.")
+        self._validate_parameters()
 
         self.register_buffer("_device_anchor", torch.empty(0), persistent=False)
         self.register_buffer(
@@ -96,6 +81,32 @@ class KalmanCA(BaseModel):
             ]),
             persistent=False,
         )
+
+    def _validate_parameters(self):
+        """Validate configured Kalman-CA parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self.obs_len < self.minimum_observations:
+            raise ValueError("KalmanCA requires obs_len >= 3.")
+        if self.pred_len < 1:
+            raise ValueError("KalmanCA requires pred_len >= 1.")
+        if self.input_dim != 2:
+            raise ValueError("KalmanCA currently supports 2D positions only.")
+        if self.process_noise_std < 0.0:
+            raise ValueError("process_noise_std must be nonnegative.")
+        if self.measurement_noise_std <= 0.0:
+            raise ValueError("measurement_noise_std must be positive.")
+        if min(
+            self.initial_position_std,
+            self.initial_velocity_std,
+            self.initial_acceleration_std,
+        ) < 0.0:
+            raise ValueError("Initial-state standard deviations must be nonnegative.")
 
     def preprocess(self, batch):
         """Convert a raw track-layout batch into filter inputs and targets."""

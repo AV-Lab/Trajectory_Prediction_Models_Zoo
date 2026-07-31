@@ -57,6 +57,18 @@ class ConstantTurnRateAccelerationModel(BaseModel):
         self.speed_epsilon = float(speed_epsilon)
         self.clamp_speed_nonnegative = bool(clamp_speed_nonnegative)
 
+        self._validate_parameters()
+        self.register_buffer("_device_anchor", torch.empty(0), persistent=False)
+
+    def _validate_parameters(self):
+        """Validate configured CTRA parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
         if self.obs_len < self.minimum_observations:
             raise ValueError("ConstantTurnRateAccelerationModel requires obs_len >= 3.")
         if self.pred_len < 1:
@@ -69,8 +81,6 @@ class ConstantTurnRateAccelerationModel(BaseModel):
             raise ValueError("turn_rate_epsilon must be positive.")
         if self.speed_epsilon < 0.0:
             raise ValueError("speed_epsilon must be nonnegative.")
-
-        self.register_buffer("_device_anchor", torch.empty(0), persistent=False)
 
     def preprocess(self, batch):
         """Convert a raw track-layout batch into CTRA inputs and metric targets."""
