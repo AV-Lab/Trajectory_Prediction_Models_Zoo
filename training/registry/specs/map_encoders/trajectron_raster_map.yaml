@@ -1,7 +1,7 @@
 component_type: map_encoder
-name: raster_map
+name: trajectron_raster_map
 aliases: []
-class_path: models.components.map.raster_map_encoder.RasterMapEncoder
+class_path: models.components.map.trajectron_raster_map_encoder.TrajectronRasterMapEncoder
 description: Official-style Trajectron++ semantic raster CNN.
 
 params:
@@ -15,4 +15,4 @@ params:
 
 compatibility:
   map:
-    preprocessors: [raster_map]
+    preprocessors: [trajectron_raster_map]

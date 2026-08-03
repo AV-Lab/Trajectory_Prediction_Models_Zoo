@@ -8,4 +8,4 @@ params:
   output_dim: {type: int, default: 2}
 
 compatibility:
-  losses: [adversarial_variety, mse, multimodal_min_k]
+  losses: [adversarial_variety, desire, mae, matf_objective, mse, multimodal_min_k]

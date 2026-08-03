@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from .base import MapEncoder
 
 
-class RasterMapEncoder(MapEncoder):
+class TrajectronRasterMapEncoder(MapEncoder):
     """Encode one semantic raster patch into one vector per agent."""
 
     def __init__(

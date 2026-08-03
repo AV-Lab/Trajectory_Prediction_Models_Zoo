@@ -1,4 +1,4 @@
-"""General adversarial trajectory models."""
+"""Adversarial trajectory model family."""
 
 from .context_gan import AutoregressiveContextGAN, DirectContextGAN
 from .gan import AutoregressiveGAN, BaseGAN, DirectGAN

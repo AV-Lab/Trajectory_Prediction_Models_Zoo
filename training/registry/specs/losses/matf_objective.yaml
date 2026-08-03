@@ -1,0 +1,16 @@
+component_type: loss
+name: matf_objective
+aliases: []
+class_path: modules.losses.matf_objective.MATFObjective
+description: MATF absolute-position reconstruction plus Phase 2 adversarial objective.
+
+params:
+  reconstruction_weight: {type: float, default: 1.0}
+  reconstruction_type: {type: str, default: l2, choices: [l2, l1]}
+
+compatibility:
+  heads: [point]
+  models: [matf_gan]
+
+metadata:
+  allow_extra_params: false

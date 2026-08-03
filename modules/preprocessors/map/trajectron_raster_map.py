@@ -10,7 +10,7 @@ from PIL import Image, ImageDraw
 from .base import BaseMapFeaturePreprocessor, map_layers_from_data
 
 
-class RasterMapPreprocessor(BaseMapFeaturePreprocessor):
+class TrajectronRasterMapPreprocessor(BaseMapFeaturePreprocessor):
     """Rasterize unified vector-map geometry around every selected agent."""
 
     def __init__(
@@ -144,7 +144,7 @@ class RasterMapPreprocessor(BaseMapFeaturePreprocessor):
         agents = self._extract_agents(sample, objects=objects)
         if len(agents) != len(objects):
             raise ValueError(
-                "RasterMapPreprocessor requires a valid center for every "
+                "TrajectronRasterMapPreprocessor requires a valid center for every "
                 "selected object."
             )
         map_data = sample.get("map_data") or {}

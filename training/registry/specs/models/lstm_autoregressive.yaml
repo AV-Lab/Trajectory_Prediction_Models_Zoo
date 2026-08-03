@@ -1,7 +1,7 @@
 component_type: model
 name: lstm_autoregressive
 aliases: []
-class_path: models.neural.lstm.lstm.AutoregressiveLSTMModel
+class_path: models.neural.lstm.autoregressive_lstm.AutoregressiveLSTMModel
 description: Track-centered LSTM with a recurrent step-by-step decoder.
 
 params:

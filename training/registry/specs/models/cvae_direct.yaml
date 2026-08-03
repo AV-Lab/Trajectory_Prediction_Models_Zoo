@@ -1,7 +1,7 @@
 component_type: model
 name: cvae_direct
 aliases: []
-class_path: models.neural.cvae.cvae.DirectCVAE
+class_path: models.neural.cvae.direct_cvae.DirectCVAE
 description: Conditional VAE with a direct complete-trajectory decoder.
 
 params:

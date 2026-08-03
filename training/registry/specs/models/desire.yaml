@@ -1,0 +1,58 @@
+component_type: model
+name: desire
+aliases: []
+class_path: models.sota.desire.DESIRE
+description: CVPR 2017 DESIRE with CVAE sampling, IOC ranking, and iterative refinement.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  input_dim: {type: int, default: 2}
+  temporal_convolution_dim: {type: int, default: 32}
+  temporal_kernel_size: {type: int, default: 2}
+  hidden_dim: {type: int, default: 128}
+  latent_hidden_dim: {type: int, default: 128}
+  latent_dim: {type: int, default: 16}
+  decoder_input_dim: {type: int, default: 64}
+  velocity_embedding_dim: {type: int, default: 32}
+  radial_boundaries: {type: list, default: [1.0, 2.0, 4.0, 8.0]}
+  angular_bins: {type: int, default: 8}
+  interaction_chunk_size: {type: int, default: 32}
+  use_interaction: {type: bool, default: true}
+  num_samples: {type: int, default: 50}
+  num_modes: {type: int, default: 6}
+  refinement_iterations: {type: int, default: 4}
+  min_latent_log_variance: {type: float, default: -10.0}
+  max_latent_log_variance: {type: float, default: 10.0}
+  gradient_clip_norm: {type: float, default: 1.0}
+
+contracts:
+  training_input: "scene-layout relative trajectories with optional global static raster"
+  inference_input: "one raw scene dictionary containing selected objects and optional unified map_data"
+  output: "ranked point trajectories with learned per-agent mode probabilities"
+
+compatibility:
+  trainers: [gradient]
+  dataloaders: [scene]
+  preprocessors: [relative_position]
+  postprocessors: [translation]
+  heads: [point]
+  losses: [desire]
+  map:
+    preprocessors: [desire_raster_map]
+    encoders: [desire_raster_map]
+  interaction: {preprocessors: [], encoders: []}
+
+metadata:
+  allow_extra_params: false
+  requires_checkpoint: true
+  default_trainer: gradient
+  default_loss: desire
+  output_representation: point
+  composition:
+    head: {constructor_arg: prediction_head, input_dim_from: hidden_dim}
+    components:
+      preprocessor: preprocessor
+      postprocessor: postprocessor
+      map_preprocessor: map_preprocessor
+      map_encoder: map_encoder

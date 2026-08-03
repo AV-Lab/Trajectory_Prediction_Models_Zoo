@@ -44,8 +44,8 @@ compatibility:
   heads: [bivariate_gaussian]
   losses: [trajectron_plus_plus]
   map:
-    preprocessors: [raster_map]
-    encoders: [raster_map]
+    preprocessors: [trajectron_raster_map]
+    encoders: [trajectron_raster_map]
   interaction:
     preprocessors: [typed_graph]
     encoders: [typed_graph]

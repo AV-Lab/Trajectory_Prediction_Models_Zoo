@@ -1,7 +1,7 @@
 component_type: model
 name: lstm_direct
 aliases: []
-class_path: models.neural.lstm.lstm.DirectLSTMModel
+class_path: models.neural.lstm.direct_lstm.DirectLSTMModel
 description: Track-centered LSTM with a direct MLP decoder producing K future hypotheses.
 
 params:

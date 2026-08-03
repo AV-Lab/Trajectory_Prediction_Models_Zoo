@@ -282,12 +282,22 @@ class GradientTrainer(BaseTrainer):
             loss = self.criterion(prediction, batch["output"])
 
             loss.backward()
+            gradient_clip_norm = getattr(
+                self.model,
+                "gradient_clip_norm",
+                None,
+            )
             gradient_clip_value = getattr(
                 self.model,
                 "gradient_clip_value",
                 None,
             )
-            if gradient_clip_value is not None:
+            if gradient_clip_norm is not None:
+                torch.nn.utils.clip_grad_norm_(
+                    self.model.parameters(),
+                    float(gradient_clip_norm),
+                )
+            elif gradient_clip_value is not None:
                 torch.nn.utils.clip_grad_value_(
                     self.model.parameters(),
                     float(gradient_clip_value),

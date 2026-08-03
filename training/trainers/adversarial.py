@@ -88,7 +88,7 @@ class AdversarialTrainer(BaseTrainer):
         self.resume_checkpoint = str(
             trainer_cfg.get("resume_checkpoint", "")
         )
-        self.best_val_ade = float("inf")
+        self.best_val_loss = float("inf")
         self.start_epoch = 1
         self._validate_parameters()
         self.model.to(self.device)
@@ -237,8 +237,8 @@ class AdversarialTrainer(BaseTrainer):
             self.discriminator_scheduler.load_state_dict(
                 checkpoint["discriminator_scheduler_state_dict"]
             )
-        self.best_val_ade = float(
-            checkpoint.get("best_val_ade", float("inf"))
+        self.best_val_loss = float(
+            checkpoint.get("best_val_loss", float("inf"))
         )
         self.start_epoch = int(checkpoint["epoch"]) + 1
 
@@ -455,17 +455,16 @@ class AdversarialTrainer(BaseTrainer):
 
     @torch.no_grad()
     def validate_epoch(self, loader):
-        """Evaluate scene-joint best-of-K ADE on validation data.
+        """Evaluate the configured generator objective on validation data.
 
         Args:
             loader: Iterable of raw validation scene batches.
 
         Returns:
-            Validation ADE averaged over valid future positions.
+            Mean validation generator loss.
         """
         self.model.eval()
-        total_distance = 0.0
-        total_points = 0
+        losses = []
         iterable = (
             tqdm(loader, desc="validate", leave=False)
             if tqdm is not None
@@ -478,42 +477,42 @@ class AdversarialTrainer(BaseTrainer):
             mask = output["mask"]
             if not mask.any():
                 continue
-            displacement_samples = self.model(
+            generated = self.model(
                 inputs,
                 num_samples=self.criterion.best_k,
             )
-            world_samples = self.model.postprocess(
-                displacement_samples,
-                inputs,
+            variety_loss, _ = self.criterion.variety_loss(
+                predictions=generated,
+                target=output["target_disp"],
+                mask=mask,
             )
-            distances = torch.linalg.norm(
-                world_samples - output["target"].unsqueeze(2),
-                dim=-1,
-            )
-            scene_errors = (
-                distances * mask.unsqueeze(2)
-            ).sum(dim=(1, 3))
-            valid_steps = mask.sum(dim=(1, 2))
-            valid_scenes = valid_steps > 0
-            if valid_scenes.any():
-                total_distance += scene_errors[
-                    valid_scenes
-                ].min(dim=-1).values.sum().item()
-                total_points += int(valid_steps[valid_scenes].sum())
-        if total_points == 0:
+            score_mask = self._complete_target_agents(output)
+            if score_mask.any():
+                scores_fake = self.model.discriminate(
+                    inputs,
+                    generated.select(dim=2, index=generated.size(2) - 1),
+                    output["future_mask"],
+                )[score_mask]
+                adversarial_loss = self.criterion.generator_adversarial_loss(
+                    scores_fake
+                )
+            else:
+                adversarial_loss = generated.sum() * 0.0
+            losses.append(float((variety_loss + adversarial_loss).detach()))
+        if not losses:
             raise ValueError(
                 "Validation produced no valid GAN target trajectories."
             )
-        return total_distance / total_points
+        return sum(losses) / len(losses)
 
-    def save_checkpoint(self, epoch, filename, train_metrics, val_ade):
+    def save_checkpoint(self, epoch, filename, train_losses, val_loss):
         """Save complete adversarial training and reconstruction state.
 
         Args:
             epoch: Completed epoch number.
             filename: Checkpoint filename inside ``save_dir``.
-            train_metrics: Averaged training-loss dictionary.
-            val_ade: Validation ADE or None.
+            train_losses: Averaged training-loss dictionary.
+            val_loss: Validation generator loss or None.
 
         Returns:
             None.
@@ -521,9 +520,9 @@ class AdversarialTrainer(BaseTrainer):
         torch.save(
             {
                 "epoch": int(epoch),
-                "train_metrics": train_metrics,
-                "val_ade": val_ade,
-                "best_val_ade": self.best_val_ade,
+                "train_losses": train_losses,
+                "val_loss": val_loss,
+                "best_val_loss": self.best_val_loss,
                 "config": self.checkpoint_cfg,
                 "model_state_dict": self.model.state_dict(),
                 "optimizer_state_dict": (
@@ -550,8 +549,8 @@ class AdversarialTrainer(BaseTrainer):
         )
 
     @staticmethod
-    def _format_metric(value):
-        """Format an optional scalar for epoch logging.
+    def _format_loss(value):
+        """Format an optional loss for epoch logging.
 
         Args:
             value: Numeric scalar or None.
@@ -572,7 +571,7 @@ class AdversarialTrainer(BaseTrainer):
             None.
         """
         for epoch in range(self.start_epoch, self.epochs + 1):
-            train_metrics = self.train_epoch(train_loader)
+            train_losses = self.train_epoch(train_loader)
             should_validate = (
                 val_loader is not None
                 and (
@@ -580,7 +579,7 @@ class AdversarialTrainer(BaseTrainer):
                     or epoch == self.epochs
                 )
             )
-            val_ade = (
+            val_loss = (
                 self.validate_epoch(val_loader)
                 if should_validate
                 else None
@@ -589,28 +588,30 @@ class AdversarialTrainer(BaseTrainer):
                 self.generator_scheduler.step()
             if self.discriminator_scheduler is not None:
                 self.discriminator_scheduler.step()
-            is_best = val_ade is not None and val_ade < self.best_val_ade
+            is_best = (
+                val_loss is not None and val_loss < self.best_val_loss
+            )
             if is_best:
-                self.best_val_ade = val_ade
+                self.best_val_loss = val_loss
                 self.save_checkpoint(
                     epoch,
                     "best.pth",
-                    train_metrics,
-                    val_ade,
+                    train_losses,
+                    val_loss,
                 )
             self.save_checkpoint(
                 epoch,
                 "last.pth",
-                train_metrics,
-                val_ade,
+                train_losses,
+                val_loss,
             )
             best_text = " [best]" if is_best else ""
             print(
                 f"Epoch {epoch}: "
-                f"d_loss={self._format_metric(train_metrics['discriminator'])}, "
-                f"g_loss={self._format_metric(train_metrics['generator'])}, "
-                f"variety={self._format_metric(train_metrics['variety'])}, "
-                f"adversarial={self._format_metric(train_metrics['adversarial'])}, "
-                f"val_scene_minADE={self._format_metric(val_ade)}"
+                f"d_loss={self._format_loss(train_losses['discriminator'])}, "
+                f"g_loss={self._format_loss(train_losses['generator'])}, "
+                f"variety={self._format_loss(train_losses['variety'])}, "
+                f"adversarial={self._format_loss(train_losses['adversarial'])}, "
+                f"val_loss={self._format_loss(val_loss)}"
                 f"{best_text}"
             )

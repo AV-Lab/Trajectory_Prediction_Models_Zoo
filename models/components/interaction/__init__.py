@@ -11,6 +11,7 @@ from .graph import (
     TypedGraphEncoder,
 )
 from .grid_encoder import GridEncoder
+from .matf_fusion import MATFFusionEncoder
 from .nearest_neighbor_pooling import NearestNeighborPooling
 from .social_pooling import SocialPooling
 
@@ -21,6 +22,7 @@ __all__ = [
     "GlobalPolylineAttentionLayer",
     "GridEncoder",
     "InteractionEncoder",
+    "MATFFusionEncoder",
     "NearestNeighborPooling",
     "SocialPooling",
     "SparseGraphEncoder",

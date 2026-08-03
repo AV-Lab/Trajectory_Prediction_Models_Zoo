@@ -19,4 +19,4 @@ contracts:
 compatibility:
   preprocessors: [displacement, relative_position]
   map:
-    preprocessors: [simple_route, vector_map, raster_map]
+    preprocessors: [simple_route, vector_map, trajectron_raster_map, matf_raster_map]

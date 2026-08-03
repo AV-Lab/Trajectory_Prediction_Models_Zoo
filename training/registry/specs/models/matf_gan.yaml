@@ -1,0 +1,56 @@
+component_type: model
+name: matf_gan
+aliases: [matf]
+class_path: models.sota.matf_gan.MATFGAN
+description: CVPR 2019 Multi-Agent Tensor Fusion with optional scene raster and adversarial Phase 2.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  input_dim: {type: int, default: 2}
+  decoder_hidden_dim: {type: int, default: 48}
+  discriminator_mlp_dim: {type: int, default: 512}
+  discriminator_dropout: {type: float, default: 0.3}
+  noise_dim: {type: int, default: 16}
+  num_modes: {type: int, default: 20}
+  inference_noise: {type: str, default: gaussian, choices: [zero, gaussian]}
+
+contracts:
+  training_input: "scene-layout displacement trajectories on a shared MATF spatial grid"
+  inference_input: "one raw scene dictionary with objects and optional unified map_data"
+  output: "autoregressive point trajectories; Gaussian latent samples have uniform probabilities"
+
+compatibility:
+  trainers: [matf_adversarial]
+  dataloaders: [scene]
+  preprocessors: [displacement]
+  trajectory_encoders: [lstm]
+  postprocessors: [trajectory]
+  heads: [point]
+  losses: [matf_objective]
+  map:
+    preprocessors: [matf_raster_map]
+    encoders: [matf_raster_map]
+  interaction:
+    preprocessors: [matf_spatial]
+    encoders: [matf_fusion]
+
+metadata:
+  allow_extra_params: false
+  requires_checkpoint: true
+  default_trajectory_encoder: matf_lstm
+  default_interaction_preprocessor: matf_spatial
+  default_interaction_encoder: matf_fusion
+  default_trainer: matf_adversarial
+  default_loss: matf_objective
+  output_representation: point
+  composition:
+    head: {constructor_arg: prediction_head, input_dim_from: decoder_hidden_dim}
+    components:
+      trajectory_encoder: trajectory_encoder
+      preprocessor: preprocessor
+      postprocessor: postprocessor
+      map_preprocessor: map_preprocessor
+      map_encoder: map_encoder
+      interaction_preprocessor: interaction_preprocessor
+      interaction_encoder: interaction_encoder

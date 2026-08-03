@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""Direct GCN and GAT trajectory predictors over geometric agent graphs."""
+"""Shared scene pipeline for direct graph trajectory predictors."""
 
 import torch
 import torch.nn as nn
@@ -10,7 +10,7 @@ from models.base_model import BaseModel
 from models.components.trajectory import DirectMLPDecoder
 
 
-class _BaseGNN(BaseModel):
+class BaseGNN(BaseModel):
     """Shared scene pipeline for direct agent-interaction GNN predictors.
 
     A registered trajectory encoder converts each valid agent's observed
@@ -615,20 +615,3 @@ class _BaseGNN(BaseModel):
         self.train(was_training)
         return prediction
 
-
-class GCNModel(_BaseGNN):
-    """Direct trajectory model using normalized graph convolution.
-
-    Agent histories become graph nodes, geometric topology determines directed
-    message flow, and a configured ``GCNEncoder`` produces the contextual node
-    features consumed by the shared direct MLP trajectory decoder.
-    """
-
-
-class GATModel(_BaseGNN):
-    """Direct trajectory model using edge-aware graph attention.
-
-    Agent histories become graph nodes and the configured ``GATEncoder`` uses
-    relative displacement and distance attributes when weighting incoming
-    neighbours before direct future-trajectory decoding.
-    """

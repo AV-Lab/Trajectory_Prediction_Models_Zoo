@@ -1,0 +1,19 @@
+component_type: loss
+name: desire
+aliases: []
+class_path: modules.losses.desire_loss.DESIRELoss
+description: End-to-end DESIRE reconstruction, KL, ranking, and refinement objective.
+
+params:
+  reconstruction_weight: {type: float, default: 1.0}
+  kl_weight: {type: float, default: 1.0}
+  ranking_weight: {type: float, default: 1.0}
+  refinement_weight: {type: float, default: 1.0}
+  free_bits: {type: float, default: 0.0}
+
+compatibility:
+  heads: [point]
+  models: [desire]
+
+metadata:
+  allow_extra_params: false

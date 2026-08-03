@@ -1,0 +1,21 @@
+component_type: interaction_encoder
+name: matf_fusion
+aliases: []
+class_path: models.components.interaction.MATFFusionEncoder
+description: Author-aligned additive multi-scale MATF fusion with max collision pooling.
+
+params:
+  agent_dim: {type: int, default: 32}
+  map_dim: {type: int, default: 0}
+  grid_size: {type: int, default: 32}
+
+contracts:
+  input: "agent embeddings [B,N,D], MATF cells [B,N,2], optional map [B,C,H,W]"
+  output: "fused agent embeddings [B,N,D]"
+
+compatibility:
+  interaction:
+    preprocessors: [matf_spatial]
+
+metadata:
+  allow_extra_params: false

@@ -25,6 +25,8 @@ class LSTMTrajectoryEncoder(TrajectoryEncoder):
         num_layers: Number of stacked recurrent layers.
         dropout: Dropout probability applied between stacked LSTM layers and
             to the final valid-agent embeddings.
+        input_activation: Activation after the timestep projection;
+            ``relu`` or ``none``.
 
     Input:
         trajectory: Tensor with shape ``[B, N, T, F]``.
@@ -42,6 +44,7 @@ class LSTMTrajectoryEncoder(TrajectoryEncoder):
         embedding_dim,
         num_layers,
         dropout,
+        input_activation,
     ):
         """Initialize the timestep projection and recurrent encoder.
 
@@ -51,6 +54,7 @@ class LSTMTrajectoryEncoder(TrajectoryEncoder):
             embedding_dim: Size of the final agent embedding.
             num_layers: Number of stacked LSTM layers.
             dropout: Dropout probability in ``[0, 1)``.
+            input_activation: Activation after the timestep projection.
 
         Returns:
             None.
@@ -62,11 +66,12 @@ class LSTMTrajectoryEncoder(TrajectoryEncoder):
         self.input_embedding_dim = int(input_embedding_dim)
         self.num_layers = int(num_layers)
         self.dropout = float(dropout)
+        self.input_activation = str(input_activation)
         self._validate_parameters()
 
         self.step_embedding = nn.Sequential(
             nn.Linear(self.input_dim, self.input_embedding_dim),
-            nn.ReLU(),
+            nn.ReLU() if self.input_activation == "relu" else nn.Identity(),
         )
         recurrent_dropout = self.dropout if self.num_layers > 1 else 0.0
         self.encoder = nn.LSTM(

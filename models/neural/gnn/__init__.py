@@ -3,6 +3,8 @@
 
 """Direct graph neural networks for scene trajectory prediction."""
 
-from .gnn import GATModel, GCNModel
+from .base import BaseGNN
+from .gat import GATModel
+from .gcn import GCNModel
 
-__all__ = ["GATModel", "GCNModel"]
+__all__ = ["BaseGNN", "GATModel", "GCNModel"]

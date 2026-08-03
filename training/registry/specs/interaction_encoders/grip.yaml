@@ -1,0 +1,25 @@
+component_type: interaction_encoder
+name: grip
+aliases: [grip_graph]
+class_path: models.components.interaction.graph.GRIPGraphEncoder
+description: Dense fixed-plus-trainable GRIP++ graph operations alternating with temporal convolution.
+
+params:
+  input_dim: {type: int, default: 2}
+  embedding_dim: {type: int, default: 64}
+  num_layers: {type: int, default: 3}
+  temporal_kernel_size: {type: int, default: 5}
+  dropout: {type: float, default: 0.0}
+  max_agents: {type: int, default: 120}
+  normalization_epsilon: {type: float, default: 0.001}
+
+contracts:
+  input: "velocity histories [B,N,T,2], dense direct adjacency [B,N,N], agent_mask [B,N], and model max_hop"
+  output: "spatiotemporal graph features [B,N,T,embedding_dim]"
+
+compatibility:
+  interaction:
+    preprocessors: [grip_graph]
+
+metadata:
+  allow_extra_params: false

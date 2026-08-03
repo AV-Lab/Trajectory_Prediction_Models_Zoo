@@ -8,6 +8,7 @@ from .graph import (
 )
 from .grid_builder import GridAssignments, TargetCenteredGridBuilder
 from .hidden_state_grid import HiddenStateGridPreprocessor
+from .matf_spatial import MATFSpatialPreprocessor
 from .occupancy_grid import OccupancyGridPreprocessor
 from .pairwise_builder import PairwiseNeighbors, PairwiseNeighborBuilder
 from .pairwise_features import PairwiseFeaturePreprocessor
@@ -16,6 +17,7 @@ __all__ = [
     "DirectionalGridPreprocessor",
     "GridAssignments",
     "HiddenStateGridPreprocessor",
+    "MATFSpatialPreprocessor",
     "OccupancyGridPreprocessor",
     "PairwiseNeighborBuilder",
     "PairwiseFeaturePreprocessor",

@@ -1,6 +1,6 @@
 component_type: trajectory_encoder
 name: lstm
-aliases: []
+aliases: [matf_lstm]
 class_path: models.components.trajectory.LSTMTrajectoryEncoder
 description: Masked recurrent encoder producing one embedding per agent history.
 
@@ -10,6 +10,7 @@ params:
   embedding_dim: {type: int, default: 256}
   num_layers: {type: int, default: 2}
   dropout: {type: float, default: 0.0}
+  input_activation: {type: str, default: relu, choices: [relu, none]}
 
 contracts:
   input: "trajectory [B,N,T,F], trajectory_mask [B,N,T]"
@@ -28,6 +29,15 @@ compatibility:
     - direct_context_gan
     - gcn
     - gat
+    - matf_gan
 
 metadata:
   allow_extra_params: false
+  alias_params:
+    matf_lstm:
+      input_dim: 2
+      input_embedding_dim: 32
+      embedding_dim: 32
+      num_layers: 1
+      dropout: 0.0
+      input_activation: none

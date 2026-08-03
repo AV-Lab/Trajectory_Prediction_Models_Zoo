@@ -2,13 +2,17 @@
 # -*- coding: utf-8 -*-
 
 from .base import BaseMapFeaturePreprocessor, MapCropConfig
+from .desire_raster_map import DESIRERasterMapPreprocessor
 from .graph import SimpleRoutePreprocessor, VectorMapPreprocessor
-from .raster_map import RasterMapPreprocessor
+from .matf_raster_map import MATFRasterMapPreprocessor
+from .trajectron_raster_map import TrajectronRasterMapPreprocessor
 
 __all__ = [
     "BaseMapFeaturePreprocessor",
+    "DESIRERasterMapPreprocessor",
     "MapCropConfig",
-    "RasterMapPreprocessor",
+    "MATFRasterMapPreprocessor",
+    "TrajectronRasterMapPreprocessor",
     "SimpleRoutePreprocessor",
     "VectorMapPreprocessor",
 ]

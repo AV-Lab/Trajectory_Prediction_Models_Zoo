@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Shared track-level conditional variational trajectory model."""
 
 from abc import abstractmethod
 
@@ -7,13 +9,9 @@ import torch.nn as nn
 from torch.nn.utils.rnn import pack_padded_sequence
 
 from models.base_model import BaseModel
-from models.components.trajectory import (
-    AutoregressiveLSTMDecoder,
-    DirectMLPDecoder,
-)
 
 
-class _BaseCVAE(BaseModel):
+class BaseCVAE(BaseModel):
     """Shared track-level conditional variational trajectory predictor.
 
     The model encodes observed displacements into a motion condition. During
@@ -108,7 +106,7 @@ class _BaseCVAE(BaseModel):
         self.num_modes = int(num_modes)
         self.min_latent_log_variance = float(min_latent_log_variance)
         self.max_latent_log_variance = float(max_latent_log_variance)
-        _BaseCVAE._validate_parameters(self)
+        BaseCVAE._validate_parameters(self)
 
         encoder_dim = int(self.trajectory_encoder.embedding_dim)
         self.motion_projection = (
@@ -128,9 +126,7 @@ class _BaseCVAE(BaseModel):
             dropout=self.dropout if self.num_layers > 1 else 0.0,
         )
         self.prior_projection = nn.Linear(self.hidden_dim, 2 * self.latent_dim)
-        self.posterior_projection = nn.Linear(
-            2 * self.hidden_dim, 2 * self.latent_dim
-        )
+        self.posterior_projection = nn.Linear(2 * self.hidden_dim, 2 * self.latent_dim)
 
     def _validate_parameters(self):
         """Validate configured CVAE parameters.
@@ -142,29 +138,18 @@ class _BaseCVAE(BaseModel):
             None.
         """
         if self.prediction_head is None:
-            raise ValueError(
-                f"{type(self).__name__} requires a prediction_head."
-            )
+            raise ValueError(f"{type(self).__name__} requires a prediction_head.")
         if self.trajectory_encoder is None:
-            raise ValueError(
-                f"{type(self).__name__} requires a trajectory_encoder."
-            )
+            raise ValueError(f"{type(self).__name__} requires a trajectory_encoder.")
         if int(self.trajectory_encoder.input_dim) != self.input_dim:
-            raise ValueError(
-                "trajectory_encoder.input_dim must match model input_dim."
-            )
+            raise ValueError("trajectory_encoder.input_dim must match model input_dim.")
         encoder_obs_len = getattr(
             self.trajectory_encoder,
             "obs_len",
             None,
         )
-        if (
-            encoder_obs_len is not None
-            and int(encoder_obs_len) != self.obs_len - 1
-        ):
-            raise ValueError(
-                "trajectory_encoder.obs_len must equal model obs_len - 1."
-            )
+        if encoder_obs_len is not None and int(encoder_obs_len) != self.obs_len - 1:
+            raise ValueError("trajectory_encoder.obs_len must equal model obs_len - 1.")
         if self.latent_dim < 1 or self.num_modes < 1:
             raise ValueError("latent_dim and num_modes must be positive.")
 
@@ -179,6 +164,7 @@ class _BaseCVAE(BaseModel):
             A copy of ``batch`` containing model ``input``, training ``output``,
             and alignment ``metadata`` dictionaries.
         """
+
         def stack_or_empty(values, *shape, dtype=torch.float32):
             """Stack tensors or create an empty tensor with known dimensions.
 
@@ -199,9 +185,7 @@ class _BaseCVAE(BaseModel):
                 f"{type(self).__name__} requires a trajectory preprocessor."
             )
         if not isinstance(batch, dict):
-            raise TypeError(
-                f"{type(self).__name__}.preprocess expects a batch dict."
-            )
+            raise TypeError(f"{type(self).__name__}.preprocess expects a batch dict.")
         if batch.get("layout") != "track":
             raise ValueError(
                 f"{type(self).__name__} expects the track dataloader layout."
@@ -360,9 +344,7 @@ class _BaseCVAE(BaseModel):
             no valid steps are zero.
         """
         if sequence.dim() != 3 or sequence.size(-1) != self.input_dim:
-            raise ValueError(
-                f"CVAE sequence must have shape [B, T, {self.input_dim}]."
-            )
+            raise ValueError(f"CVAE sequence must have shape [B, T, {self.input_dim}].")
         if mask is None:
             mask = torch.ones(
                 sequence.shape[:2],
@@ -487,11 +469,9 @@ class _BaseCVAE(BaseModel):
             self.future_embedding,
             self.future_encoder,
         )
-        posterior_mean, posterior_log_variance = (
-            self._project_latent_distribution(
+        posterior_mean, posterior_log_variance = self._project_latent_distribution(
             self.posterior_projection,
-                torch.cat([condition, future_feature], dim=-1),
-            )
+            torch.cat([condition, future_feature], dim=-1),
         )
         return (
             prior_mean,
@@ -548,9 +528,7 @@ class _BaseCVAE(BaseModel):
             )
         else:
             z = posterior_mean
-        reconstruction = self._decode(
-            condition, z, pred_len, obs_input[:, -1, :]
-        )
+        reconstruction = self._decode(condition, z, pred_len, obs_input[:, -1, :])
         return {
             "reconstruction": reconstruction,
             "latent": {
@@ -576,8 +554,7 @@ class _BaseCVAE(BaseModel):
         """
         if isinstance(samples, dict):
             raise TypeError(
-                "CVAE prediction expects trajectory coordinates, "
-                "not a dataset dict."
+                "CVAE prediction expects trajectory coordinates, " "not a dataset dict."
             )
 
         try:
@@ -591,21 +568,15 @@ class _BaseCVAE(BaseModel):
             trajectories = list(dense)
         elif isinstance(samples, (list, tuple)):
             trajectories = [
-                torch.as_tensor(item, dtype=torch.float32)
-                for item in samples
+                torch.as_tensor(item, dtype=torch.float32) for item in samples
             ]
         else:
-            raise TypeError(
-                "Expected one [T, 2] trajectory or a collection of them."
-            )
+            raise TypeError("Expected one [T, 2] trajectory or a collection of them.")
 
         if not trajectories:
             raise ValueError("Prediction received no trajectories.")
         for index, trajectory in enumerate(trajectories):
-            if (
-                trajectory.dim() != 2
-                or trajectory.size(-1) != self.input_dim
-            ):
+            if trajectory.dim() != 2 or trajectory.size(-1) != self.input_dim:
                 raise ValueError(
                     f"Prediction trajectory at index {index} must have shape "
                     f"[T, {self.input_dim}]."
@@ -633,13 +604,13 @@ class _BaseCVAE(BaseModel):
         last_position = torch.stack(
             [sample["last_position"] for sample in processed_samples]
         ).to(device)
-        obs_mask = torch.stack(
-            [sample["obs_mask"] for sample in processed_samples]
-        ).to(device)
+        obs_mask = torch.stack([sample["obs_mask"] for sample in processed_samples]).to(
+            device
+        )
         obs_step_mask = obs_mask[..., 1:] & obs_mask[..., :-1]
         condition = self._encode_motion(obs_input, obs_step_mask)
-        prior_mean, prior_log_variance, _, _ = (
-            self._compute_latent_distributions(condition)
+        prior_mean, prior_log_variance, _, _ = self._compute_latent_distributions(
+            condition
         )
 
         batch_size = condition.size(0)
@@ -652,13 +623,17 @@ class _BaseCVAE(BaseModel):
             latents = torch.cat([means, sampled], dim=1)
         else:
             latents = means
-        flat_condition = condition[:, None, :].expand(
-            -1, self.num_modes, -1
-        ).reshape(batch_size * self.num_modes, -1)
+        flat_condition = (
+            condition[:, None, :]
+            .expand(-1, self.num_modes, -1)
+            .reshape(batch_size * self.num_modes, -1)
+        )
         flat_latents = latents.reshape(batch_size * self.num_modes, -1)
-        flat_last_disp = obs_input[:, -1, :][:, None, :].expand(
-            -1, self.num_modes, -1
-        ).reshape(batch_size * self.num_modes, -1)
+        flat_last_disp = (
+            obs_input[:, -1, :][:, None, :]
+            .expand(-1, self.num_modes, -1)
+            .reshape(batch_size * self.num_modes, -1)
+        )
         raw = self._decode(
             flat_condition, flat_latents, self.pred_len, flat_last_disp
         ).reshape(batch_size, self.num_modes, self.pred_len, self.output_dim)
@@ -676,13 +651,9 @@ class _BaseCVAE(BaseModel):
             absolute coordinates.
         """
         reconstruction = (
-            raw_output["reconstruction"]
-            if isinstance(raw_output, dict)
-            else raw_output
+            raw_output["reconstruction"] if isinstance(raw_output, dict) else raw_output
         )
-        return self.postprocessor.process(
-            reconstruction, model_input["last_position"]
-        )
+        return self.postprocessor.process(reconstruction, model_input["last_position"])
 
     def _format_prediction(self, raw, last_position):
         """Format decoded modes into the public prediction dictionary.
@@ -755,114 +726,3 @@ class _BaseCVAE(BaseModel):
             Head outputs shaped ``[B, pred_len, output_dim]``.
         """
         raise NotImplementedError
-
-
-class DirectCVAE(_BaseCVAE):
-    """Conditional VAE that decodes the complete future in one MLP pass."""
-
-    def __init__(
-        self,
-        *args,
-        decoder_hidden_dim,
-        decoder_num_layers,
-        **kwargs,
-    ):
-        """Initialize the direct trajectory decoder.
-
-        Args:
-            *args: Positional arguments forwarded to ``_BaseCVAE``.
-            decoder_hidden_dim: Hidden dimension of the decoder MLP.
-            decoder_num_layers: Number of decoder MLP linear layers.
-            **kwargs: Keyword arguments forwarded to ``_BaseCVAE``.
-
-        Returns:
-            None.
-        """
-        super().__init__(*args, **kwargs)
-        self.decoder = DirectMLPDecoder(
-            input_dim=self.hidden_dim + self.latent_dim,
-            feature_dim=self.hidden_dim,
-            pred_len=self.pred_len,
-            num_modes=1,
-            hidden_dim=decoder_hidden_dim or self.hidden_dim,
-            num_layers=decoder_num_layers,
-            dropout=self.dropout,
-        )
-
-    def _decode(self, condition, latent, pred_len, last_displacement):
-        """Decode all future steps simultaneously.
-
-        Args:
-            condition: Encoded motion features shaped ``[B, hidden_dim]``.
-            latent: Latent values shaped ``[B, latent_dim]``.
-            pred_len: Number of future steps to decode.
-            last_displacement: Unused last observed displacement.
-
-        Returns:
-            Head outputs shaped ``[B, pred_len, output_dim]``.
-        """
-        del last_displacement
-        features = self.decoder(
-            torch.cat([condition, latent], dim=-1)
-        ).squeeze(-3)
-        return self.prediction_head(features)
-
-
-class AutoregressiveCVAE(_BaseCVAE):
-    """Conditional VAE that recurrently decodes future displacements."""
-
-    def __init__(self, *args, **kwargs):
-        """Initialize the recurrent trajectory decoder.
-
-        Args:
-            *args: Positional arguments forwarded to ``_BaseCVAE``.
-            **kwargs: Keyword arguments forwarded to ``_BaseCVAE``.
-
-        Returns:
-            None.
-        """
-        super().__init__(*args, **kwargs)
-        decoder_state_dim = self.num_layers * self.hidden_dim
-        self.hidden_projection = nn.Linear(
-            self.hidden_dim + self.latent_dim, decoder_state_dim
-        )
-        self.cell_projection = nn.Linear(
-            self.hidden_dim + self.latent_dim, decoder_state_dim
-        )
-        self.decoder = AutoregressiveLSTMDecoder(
-            input_dim=self.input_dim,
-            input_embedding_dim=self.embedding_dim,
-            hidden_dim=self.hidden_dim,
-            num_layers=self.num_layers,
-            dropout=self.dropout,
-            embed_input=True,
-        )
-
-    def _decode(self, condition, latent, pred_len, last_displacement):
-        """Decode future steps autoregressively.
-
-        Args:
-            condition: Encoded motion features shaped ``[B, hidden_dim]``.
-            latent: Latent values shaped ``[B, latent_dim]``.
-            pred_len: Number of future steps to decode.
-            last_displacement: Initial decoder input shaped
-                ``[B, input_dim]``.
-
-        Returns:
-            Head outputs shaped ``[B, pred_len, output_dim]``.
-        """
-        combined = torch.cat([condition, latent], dim=-1)
-        batch_size = combined.size(0)
-        hidden = self.hidden_projection(combined).view(
-            batch_size, self.num_layers, self.hidden_dim
-        ).transpose(0, 1).contiguous()
-        cell = self.cell_projection(combined).view(
-            batch_size, self.num_layers, self.hidden_dim
-        ).transpose(0, 1).contiguous()
-        return self.decoder(
-            initial_input=last_displacement,
-            initial_hidden=hidden,
-            initial_cell=cell,
-            pred_len=pred_len,
-            prediction_head=self.prediction_head,
-        )
