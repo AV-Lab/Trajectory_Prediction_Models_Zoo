@@ -182,7 +182,7 @@ class DisplacementPreprocessor:
                 appended to past_traj. When None, past_traj is assumed to
                 already include the current observation.
             future_traj (Sequence[Sequence[float]] or None): Future positions,
-                [F, 2]. When None, only observation fields are returned.
+                [F, 2]. When None or empty, only observation fields are returned.
             obs_len (int): Fixed observation length.
             pred_len (int): Fixed prediction length.
 
@@ -190,8 +190,7 @@ class DisplacementPreprocessor:
             dict or None: Always contains "obs_traj", "obs_disp", "obs_mask",
                 and "last_position". When future_traj is provided, also contains
                 "future_traj", "future_disp", and "future_mask". Returns None
-                if the observation has fewer than two points, or if a provided
-                future trajectory has no valid point.
+                if the observation has fewer than two points.
         """
         past = torch.as_tensor(past_traj, dtype=torch.float32)
         current_center = None
@@ -206,6 +205,8 @@ class DisplacementPreprocessor:
             return observation
 
         future = torch.as_tensor(future_traj, dtype=torch.float32)
+        if future.numel() == 0:
+            return observation
         future_out = self._build_future(future, observation["last_position"], pred_len)
         if future_out is None:
             return None

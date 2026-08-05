@@ -1,0 +1,21 @@
+component_type: trainer
+name: dense_tnt
+aliases: []
+class_path: training.trainers.dense_tnt_trainer.DenseTNTTrainer
+description: DenseTNT backbone training with optional frozen goal-set-predictor distillation.
+
+params:
+  backbone_epochs: {type: int, default: 16}
+  selector_epochs: {type: int, default: 16}
+  selector_data_fraction: {type: float, default: 0.4}
+  backbone_lr: {type: float, default: 0.001}
+  selector_lr: {type: float, default: 0.001}
+  backbone_decay_step: {type: int, default: 5}
+  backbone_decay_gamma: {type: float, default: 0.3}
+  selector_decay_step: {type: int, default: 5}
+  selector_decay_gamma: {type: float, default: 0.3}
+  selector_refinement_decay_gamma: {type: float, default: 0.9}
+  resume_checkpoint: {type: str, default: ""}
+
+metadata:
+  allow_extra_params: false

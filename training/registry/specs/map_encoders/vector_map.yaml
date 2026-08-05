@@ -16,7 +16,7 @@ params:
 
 compatibility:
   map:
-    preprocessors: [vector_map]
+    preprocessors: [dense_goal_map, vector_map]
 
 contracts:
   output: "map_tokens [B,N,M,D], map_mask [B,N,M], map_positions [B,N,M,2]"

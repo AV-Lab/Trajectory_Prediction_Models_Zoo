@@ -1,0 +1,16 @@
+component_type: loss
+name: mtp_go
+aliases: []
+class_path: modules.losses.mtp_go_loss.MTPGOLoss
+description: MTP-GO evolving-WTA warm-up, blended transition, and full-state mixture NLL.
+
+params:
+  huber_delta: {type: float, default: 1.0}
+  covariance_epsilon: {type: float, default: 0.000001}
+
+compatibility:
+  heads: [gmm]
+  models: [mtp_go]
+
+metadata:
+  allow_extra_params: false

@@ -241,13 +241,18 @@ def build_from_yaml(component_type, name, *args, registry=None, **kwargs):
     return target(*args, **constructor_kwargs)
 
 
-def build_head(head_cfg, input_dim, registry=None):
+def build_head(head_cfg, input_dim, registry=None, **kwargs):
     """Build an output-only prediction head for decoder features."""
     if head_cfg is None:
         raise ValueError("Model composition requires a prediction head config.")
+    resolved_head_cfg = dict(head_cfg)
+    resolved_head_cfg["params"] = {
+        **dict(head_cfg.get("params", {})),
+        **kwargs,
+    }
     return build_component(
         "head",
-        head_cfg,
+        resolved_head_cfg,
         registry=registry,
         input_dim=int(input_dim),
     )
@@ -333,10 +338,24 @@ def build_model(cfg, registry=None):
                 f"model/{model_spec.name} head composition references missing "
                 f"model param {input_dim_param!r}."
             )
+        head_kwargs = {}
+        params_from = head_binding.get("params_from", {})
+        if not isinstance(params_from, dict):
+            raise ValueError(
+                f"model/{model_spec.name} head params_from must be a mapping."
+            )
+        for head_param, model_param in params_from.items():
+            if model_param not in model_params:
+                raise ValueError(
+                    f"model/{model_spec.name} head composition references missing "
+                    f"model param {model_param!r}."
+                )
+            head_kwargs[str(head_param)] = model_params[model_param]
         constructor_kwargs[constructor_arg] = build_head(
             cfg.get("head"),
             input_dim=model_params[input_dim_param],
             registry=registry,
+            **head_kwargs,
         )
 
     component_bindings = composition.get("components", {})

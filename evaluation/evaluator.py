@@ -71,6 +71,7 @@ def _build_evaluation_dataset(
     pred_len,
     protocol,
     load_map,
+    sample_fraction,
 ):
     if not isinstance(base_dataset_config, dict) or not base_dataset_config.get("name"):
         raise ValueError("Evaluation config does not contain a resolved dataset.")
@@ -87,7 +88,7 @@ def _build_evaluation_dataset(
     if "load_map" in params:
         params["load_map"] = load_map
     if "sample_fraction" in params:
-        params["sample_fraction"] = 1.0
+        params["sample_fraction"] = float(sample_fraction)
     params.pop("scenario_ids", None)
     params.pop("max_scenarios", None)
 
@@ -226,7 +227,12 @@ def _evaluate_scene_batch(
             targets.append(target)
             masks.append(mask)
             target_tracks.append(
-                bool(obj.get("target_agent", True))
+                bool(
+                    obj.get(
+                        "evaluation_target_agent",
+                        obj.get("target_agent", True),
+                    )
+                )
                 and observation.size(0) >= minimum_observations
                 and bool(mask.any())
             )
@@ -270,6 +276,7 @@ def evaluate_metrics(
     online_obs_len=2,
     min_future_len=1,
     sliding_window=1,
+    sample_fraction=1.0,
 ):
     """Build configured evaluation data, run the model, and save metrics."""
     model = predictor.model
@@ -294,6 +301,7 @@ def evaluate_metrics(
         pred_len=pred_len,
         protocol=protocol,
         load_map=getattr(model, "map_preprocessor", None) is not None,
+        sample_fraction=sample_fraction,
     )
     loader = _build_evaluation_loader(
         dataloader_config=evaluation_config["dataloader"],

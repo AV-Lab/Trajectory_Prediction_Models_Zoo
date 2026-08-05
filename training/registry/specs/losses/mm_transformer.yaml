@@ -1,0 +1,22 @@
+component_type: loss
+name: mm_transformer
+aliases: []
+class_path: modules.losses.mm_transformer_loss.MMTransformerLoss
+description: Endpoint-routed mmTransformer objective with K=M*N RTS and full intermediate supervision.
+
+params:
+  strategy: {type: str, default: vanilla, choices: [vanilla, region]}
+  regression_delta: {type: float, default: 1.0}
+  confidence_temperature: {type: float, default: 1.0}
+  regression_weight: {type: float, default: 1.0}
+  confidence_weight: {type: float, default: 1.0}
+  region_weight: {type: float, default: 1.0}
+  intermediate_weight: {type: float, default: 1.0}
+  learn_uncertainty_weights: {type: bool, default: true}
+
+compatibility:
+  heads: [mm_transformer]
+  models: [mm_transformer]
+
+metadata:
+  allow_extra_params: false

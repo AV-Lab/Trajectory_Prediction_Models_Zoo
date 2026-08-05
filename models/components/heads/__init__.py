@@ -8,11 +8,13 @@ from .trajectory_head import (
     GaussianHead,
     PointHead,
 )
+from .mm_transformer_head import MMTransformerHead
 
 __all__ = [
     "BaseTrajectoryHead",
     "BivariateGaussianHead",
     "GMMTrajectoryHead",
     "GaussianHead",
+    "MMTransformerHead",
     "PointHead",
 ]

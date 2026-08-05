@@ -1,0 +1,79 @@
+component_type: model
+name: dense_tnt
+aliases: []
+class_path: models.sota.dense_tnt.DenseTNTModel
+description: Official-style DenseTNT with dense goal probabilities, offline optimization, and an online set predictor.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  hidden_dim: {type: int, default: 128}
+  num_global_layers: {type: int, default: 1}
+  num_modes: {type: int, default: 6}
+  coarse_top_k: {type: int, default: 150}
+  dense_radius_m: {type: float, default: 2.0}
+  dense_spacing_m: {type: float, default: 1.0}
+  max_dense_candidates: {type: int, default: 4608}
+  lane_retention_probability: {type: float, default: 0.95}
+  selector_type: {type: str, default: optimization, choices: [optimization, learned]}
+  predictor_heads: {type: int, default: 6}
+  predictor_shared_encoder: {type: bool, default: true}
+  selector_probability_threshold: {type: float, default: 0.00001}
+  optimization_objective: {type: str, default: miss_rate, choices: [min_fde, miss_rate, mixed]}
+  miss_threshold_m: {type: float, default: 2.0}
+  miss_weight: {type: float, default: 1.0}
+  selector_miss_weight: {type: float, default: 1.0}
+  optimization_miss_penalty: {type: float, default: 10.0}
+  selector_miss_penalty: {type: float, default: 1.0}
+  optimization_probability_threshold: {type: float, default: 0.001}
+  optimization_perturbation_m: {type: float, default: 1.0}
+  selector_perturbation_m: {type: float, default: 1.0}
+  optimization_perturbation_decay: {type: float, default: 2.0}
+  optimization_acceptance_probability: {type: float, default: 0.01}
+  optimization_change_probability: {type: float, default: 0.3}
+  selector_change_probability: {type: float, default: 0.5}
+  optimization_restarts: {type: int, default: 8}
+  optimization_workers: {type: int, default: 8}
+  optimization_iterations: {type: int, default: 1000000}
+  selector_refinement_iterations: {type: int, default: 100}
+  optimization_time_budget_ms: {type: float, default: 100.0}
+  optimization_subcell_count: {type: int, default: 3}
+  optimization_distribution_cell_size_m: {type: float, default: 1.0}
+  optimization_probability_scale: {type: float, default: 1000.0}
+  optimization_medium_probability_count: {type: int, default: 5}
+  optimization_high_probability_count: {type: int, default: 10}
+  optimization_medium_subcell_multiplier: {type: int, default: 2}
+  optimization_high_subcell_multiplier: {type: int, default: 3}
+  optimization_seed: {type: int, default: 0}
+  include_agent_polylines: {type: bool, default: true}
+  rotate_to_target_heading: {type: bool, default: true}
+
+contracts:
+  training_input: "scene-layout target-aligned vector map, agent polylines, and lane goals"
+  inference_input: "one raw scene with objects and unified vector map"
+  output: "point trajectories [B,N,K,pred_len,2] with optimized proxy goal scores"
+
+compatibility:
+  trainers: [dense_tnt]
+  dataloaders: [scene]
+  preprocessors: [relative_position]
+  heads: [point]
+  losses: [dense_tnt]
+  postprocessors: [translation]
+  map:
+    preprocessors: [dense_goal_map]
+    encoders: [vector_map]
+  interaction: {preprocessors: [], encoders: []}
+
+metadata:
+  allow_extra_params: false
+  requires_checkpoint: true
+  default_trainer: dense_tnt
+  default_loss: dense_tnt
+  output_representation: point
+  composition:
+    components:
+      preprocessor: preprocessor
+      postprocessor: postprocessor
+      map_preprocessor: map_preprocessor
+      map_encoder: map_encoder

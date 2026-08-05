@@ -1,7 +1,7 @@
 component_type: trainer
 name: adversarial
 aliases: []
-class_path: training.trainers.adversarial.AdversarialTrainer
+class_path: training.trainers.adversarial_trainer.AdversarialTrainer
 description: Alternating generator and discriminator optimization.
 
 params:

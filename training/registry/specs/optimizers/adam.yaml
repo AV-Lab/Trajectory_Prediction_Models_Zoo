@@ -1,6 +1,6 @@
 component_type: optimizer
 name: adam
-aliases: []
+aliases: [mtp_go_adam]
 class_path: torch.optim.Adam
 description: Adam optimizer.
 
@@ -10,3 +10,7 @@ params:
 
 metadata:
   allow_extra_params: true
+  alias_params:
+    mtp_go_adam:
+      lr: 0.0001
+      weight_decay: 0.0

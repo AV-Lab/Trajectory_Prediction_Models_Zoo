@@ -1,0 +1,13 @@
+component_type: scheduler
+name: linear_lr
+aliases: []
+class_path: torch.optim.lr_scheduler.LinearLR
+description: Linearly scales the learning rate between two multiplicative factors.
+
+params:
+  start_factor: {type: float, default: 1.0}
+  end_factor: {type: float, default: 0.5}
+  total_iters: {type: int, default: 120}
+
+metadata:
+  step_interval: epoch

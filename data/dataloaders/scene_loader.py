@@ -8,8 +8,8 @@ class SceneLoader(BaseTrajectoryLoader):
     """
     Preserve scene grouping and apply the configured agent-selection policy.
 
-    Agents with trusted history (``use_as_past=True``) are always retained.
-    When ``include_context_agents`` is enabled, agents marked only for context
+    Prediction targets with trusted history are always retained. When
+    ``include_context_agents`` is enabled, agents marked for contextual use
     are retained as well. The loader records their indices in the original
     sample so model outputs remain aligned with raw objects.
     """
@@ -34,8 +34,8 @@ class SceneLoader(BaseTrajectoryLoader):
             shuffle: Whether to shuffle samples.
             num_workers: Number of data-loading worker processes.
             load_sensors: Whether referenced sensor data should be loaded.
-            include_context_agents: Whether agents marked ``use_as_context``
-                may be included when ``use_as_past`` is false.
+            include_context_agents: Whether non-target agents marked
+                ``use_as_context`` are included in addition to valid targets.
 
         Returns:
             None.
@@ -71,7 +71,10 @@ class SceneLoader(BaseTrajectoryLoader):
             raw_objects = sample.get("objects", [])
             num_objects.append(len(raw_objects))
             for object_index, obj in enumerate(raw_objects):
-                include = bool(obj.get("use_as_past", True))
+                include = (
+                    bool(obj.get("target_agent", True))
+                    and bool(obj.get("use_as_past", True))
+                )
                 if self.include_context_agents:
                     include = include or bool(
                         obj.get("use_as_context", False)

@@ -36,7 +36,7 @@ DEFAULT_COMPONENTS = {
     "model": "lstm_autoregressive",
     "trainer": "auto",
     "dataloader": "track",
-    "head": "point",
+    "head": "auto",
     "loss": "mse",
     "optimizer": "adam",
     "preprocessor": "displacement",
@@ -119,7 +119,7 @@ def build_parser():
     parser.add_argument(
         "--head",
         default=DEFAULT_COMPONENTS["head"],
-        choices=["none", *list_component_names("head")],
+        choices=["auto", "none", *list_component_names("head")],
         help=f"Prediction head name (default: {DEFAULT_COMPONENTS['head']}).",
     )
     parser.add_argument(

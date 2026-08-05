@@ -1,6 +1,6 @@
 component_type: dataset
 name: levelx
-aliases: []
+aliases: [levelx_mtp_go]
 class_path: data.datasets.LevelXDataset
 description: Unified native LevelX CSV reader for inD, rounD, uniD, and exiD.
 
@@ -15,6 +15,36 @@ params:
   val_ratio: {type: float, default: 0.15}
   recording_cache_size: {type: int, default: 2}
   map_connection_tolerance: {type: float, default: 1.0}
+  scene_origins:
+    type: any
+    default:
+      - variants: [roundd]
+        recordings: [0]
+        origin: [115.51669730710512, -70.6429033531912]
+      - variants: [roundd]
+        recordings: [1]
+        origin: [137.8338032894461, -61.07768929146573]
+      - variants: [roundd]
+        recordings: [2, 3, 4, 5, 6, 7, 8]
+        origin: [81.1796093796538, -47.04150080448024]
+      - variants: [roundd]
+        recordings: [9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+        origin: [80.97640635242064, -46.93989929086365]
+      - variants: [ind]
+        recordings: [0, 1, 2, 3, 4, 5, 6]
+        origin: [143.255269808385, -57.91170481615564]
+      - variants: [ind]
+        recordings: [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+        origin: [55.72110867398384, -32.74837088734138]
+      - variants: [ind]
+        recordings: [18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+        origin: [47.4118205383659, -28.8381176470473]
+      - variants: [ind]
+        recordings: [30, 31, 32]
+        origin: [40.080060675120016, -25.416623842759034]
+  focal_agent_samples: {type: bool, default: false}
+  neighbor_radius: {type: float, default: 50.0}
+  max_neighbors: {type: int, default: 10}
   sample_obs_len: {type: any, default: null}
   allow_partial_future: {type: bool, default: false}
   min_future_len: {type: int, default: 1}
@@ -28,3 +58,8 @@ metadata:
   storage: native_levelx_csv
   coordinate_unit: meters
   split_unit: recording
+  alias_params:
+    levelx_mtp_go:
+      focal_agent_samples: true
+      neighbor_radius: 50.0
+      max_neighbors: 10

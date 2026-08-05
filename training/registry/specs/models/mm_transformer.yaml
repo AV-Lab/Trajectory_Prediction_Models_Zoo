@@ -1,0 +1,66 @@
+component_type: model
+name: mm_transformer
+aliases: []
+class_path: models.sota.mm_transformer.MMTransformer
+description: Proposal-based stacked motion/map/social Transformer with optional map context and RTS support.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  input_dim: {type: int, default: 2}
+  model_dim: {type: int, default: 128}
+  num_proposals: {type: int, default: 6}
+  num_modes: {type: int, default: 6}
+  num_attention_heads: {type: int, default: 2}
+  feedforward_dim: {type: int, default: 256}
+  motion_decoder_layers: {type: int, default: 2}
+  map_decoder_layers: {type: int, default: 2}
+  social_decoder_layers: {type: int, default: 4}
+  social_encoder_layers: {type: int, default: 2}
+  dropout: {type: float, default: 0.0}
+  rotate_to_target_heading: {type: bool, default: true}
+  heading_lookback_steps: {type: int, default: 6}
+  heading_min_displacement_m: {type: float, default: 2.0}
+  nms_distance_m: {type: float, default: 2.0}
+  nms_min_distance_m: {type: float, default: 0.0}
+  nms_relaxation_factor: {type: float, default: 0.5}
+  endpoint_normalization_m: {type: float, default: 50.0}
+  gradient_clip_norm: {type: float, default: 0.1}
+
+contracts:
+  training_input: "scene-layout target-local histories and optional lane tensors"
+  inference_input: "one unified raw scene with optional vector map"
+  output: "K direct point trajectories, confidence probabilities, and intermediate proposals"
+
+compatibility:
+  trainers: [mm_transformer]
+  dataloaders: [scene]
+  preprocessors: [relative_position]
+  trajectory_encoders: [mm_transformer]
+  heads: [mm_transformer]
+  losses: [mm_transformer]
+  postprocessors: [translation]
+  map:
+    preprocessors: [mm_transformer_map]
+    encoders: [mm_transformer_map]
+  interaction: {preprocessors: [], encoders: []}
+
+metadata:
+  allow_extra_params: false
+  requires_checkpoint: true
+  default_trainer: mm_transformer
+  default_trajectory_encoder: mm_transformer
+  default_head: mm_transformer
+  default_loss: mm_transformer
+  output_representation: point
+  composition:
+    head:
+      constructor_arg: prediction_head
+      input_dim_from: model_dim
+      params_from: {pred_len: pred_len}
+    components:
+      trajectory_encoder: trajectory_encoder
+      preprocessor: preprocessor
+      postprocessor: postprocessor
+      map_preprocessor: map_preprocessor
+      map_encoder: map_encoder

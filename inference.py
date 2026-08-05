@@ -62,6 +62,12 @@ def build_args(argv=None):
     metrics.add_argument("--output_dir", type=str, default="outputs/evaluation")
     metrics.add_argument("--batch_size", type=int, default=32)
     metrics.add_argument("--num_workers", type=int, default=4)
+    metrics.add_argument(
+        "--sample_fraction",
+        type=float,
+        default=1.0,
+        help="Fraction of the evaluation split to evaluate.",
+    )
 
     args, unknown = parser.parse_known_args(argv)
     component_params = parse_component_param_args(
@@ -88,6 +94,8 @@ def build_args(argv=None):
     args.component_params = component_params
     if args.num_modes is not None and args.num_modes <= 0:
         parser.error("--num_modes must be positive.")
+    if not 0.0 < args.sample_fraction <= 1.0:
+        parser.error("--sample_fraction must be in the interval (0, 1].")
     return args
 
 
@@ -160,7 +168,11 @@ def main(argv=None):
                 f"{predictor.model.__class__.__name__} does not support "
                 "--num_modes."
             )
-        predictor.model.num_modes = args.num_modes
+        set_num_modes = getattr(predictor.model, "set_num_modes", None)
+        if callable(set_num_modes):
+            set_num_modes(args.num_modes)
+        else:
+            predictor.model.num_modes = args.num_modes
 
     results = evaluate_metrics(
         predictor=predictor,
@@ -172,6 +184,7 @@ def main(argv=None):
         online_obs_len=args.online_obs_len,
         min_future_len=args.min_future_len,
         sliding_window=args.sliding_window,
+        sample_fraction=args.sample_fraction,
     )
     print_metrics_summary(results)
 

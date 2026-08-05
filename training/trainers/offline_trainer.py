@@ -5,7 +5,7 @@ import os
 
 import torch
 
-from training.trainers.base import BaseTrainer
+from training.trainers.base_trainer import BaseTrainer
 
 
 class OfflineTrainer(BaseTrainer):

@@ -26,6 +26,8 @@ class RelativePositionPreprocessor:
             return observation
 
         future = torch.as_tensor(future_traj, dtype=torch.float32)
+        if future.numel() == 0:
+            return observation
         future_out = self._build_future(
             future,
             observation["last_position"],

@@ -12,7 +12,7 @@ import os
 import torch
 
 from training.registry.builders import build_component, build_loss
-from training.trainers.base import BaseTrainer
+from training.trainers.base_trainer import BaseTrainer
 
 try:
     from tqdm.auto import tqdm

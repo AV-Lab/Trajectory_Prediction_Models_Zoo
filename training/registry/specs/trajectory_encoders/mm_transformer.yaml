@@ -1,0 +1,23 @@
+component_type: trajectory_encoder
+name: mm_transformer
+aliases: []
+class_path: models.components.trajectory.MMTransformerTrajectoryEncoder
+description: Sequence-preserving scaled Transformer history encoder for mmTransformer.
+
+params:
+  input_dim: {type: int, default: 4}
+  embedding_dim: {type: int, default: 128}
+  num_attention_heads: {type: int, default: 2}
+  feedforward_dim: {type: int, default: 256}
+  num_layers: {type: int, default: 2}
+  dropout: {type: float, default: 0.0}
+
+contracts:
+  input: "motion features [B,N,T,4] and validity mask [B,N,T]"
+  output: "encoded history tokens [B,N,T,128]"
+
+compatibility:
+  models: [mm_transformer]
+
+metadata:
+  allow_extra_params: false

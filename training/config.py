@@ -68,6 +68,8 @@ def build_config(args, raw_component_params, default_components):
             "default_trajectory_encoder",
             "none",
         )
+    if selected.get("head") == "auto":
+        selected["head"] = model_spec.metadata.get("default_head", "point")
     for component_type in (
         "interaction_preprocessor",
         "interaction_encoder",

@@ -1,7 +1,7 @@
 component_type: trainer
 name: gradient
 aliases: []
-class_path: training.trainers.gradient.GradientTrainer
+class_path: training.trainers.gradient_trainer.GradientTrainer
 description: Standard differentiable training with one loss and optimizer.
 
 params: {}

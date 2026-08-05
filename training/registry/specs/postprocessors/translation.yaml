@@ -14,8 +14,8 @@ contracts:
     prediction: absolute_position_tensor_or_dict
 
 compatibility:
-  models: [desire, gp, social_lstm, trajectron_plus_plus, vectornet]
-  heads: [point, gaussian, bivariate_gaussian]
+  models: [dense_tnt, desire, gp, mm_transformer, mtp_go, social_lstm, trajectron_plus_plus, vectornet]
+  heads: [point, gaussian, bivariate_gaussian, gmm, mm_transformer]
 
 metadata:
   allow_extra_params: false

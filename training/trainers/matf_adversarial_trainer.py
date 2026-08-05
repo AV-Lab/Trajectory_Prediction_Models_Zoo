@@ -8,7 +8,7 @@ import torch
 
 from training.registry.builders import build_component, build_loss
 
-from .adversarial import AdversarialTrainer
+from .adversarial_trainer import AdversarialTrainer
 
 try:
     from tqdm.auto import tqdm

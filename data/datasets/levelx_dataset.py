@@ -105,6 +105,10 @@ class LevelXDataset(BaseTrajectoryDataset):
         val_ratio,
         recording_cache_size,
         map_connection_tolerance,
+        scene_origins,
+        focal_agent_samples,
+        neighbor_radius,
+        max_neighbors,
         load_map,
         **kwargs,
     ):
@@ -122,6 +126,10 @@ class LevelXDataset(BaseTrajectoryDataset):
             recording_cache_size: Number of parsed recording CSVs retained.
             map_connection_tolerance: Maximum endpoint distance in metres when
                 inferring Lanelet2 predecessor/successor connectivity.
+            scene_origins: Dataset/recording-specific coordinate origins.
+            focal_agent_samples: Whether each indexed item is one focal graph.
+            neighbor_radius: Focal-neighbor distance limit in metres.
+            max_neighbors: Maximum neighbors retained around each focal agent.
             load_map: Whether samples include converted Lanelet2 geometry.
             **kwargs: Shared windowing and sampling parameters.
 
@@ -138,6 +146,10 @@ class LevelXDataset(BaseTrajectoryDataset):
         self.val_ratio = float(val_ratio)
         self.recording_cache_size = int(recording_cache_size)
         self.map_connection_tolerance = float(map_connection_tolerance)
+        self.scene_origins = list(scene_origins or [])
+        self.focal_agent_samples = bool(focal_agent_samples)
+        self.neighbor_radius = float(neighbor_radius)
+        self.max_neighbors = int(max_neighbors)
         self.load_map = bool(load_map)
         self.has_future = True
         self.class_mapping = self._load_class_mapping()
@@ -193,6 +205,38 @@ class LevelXDataset(BaseTrajectoryDataset):
             raise ValueError("recording_cache_size must be positive.")
         if self.map_connection_tolerance <= 0.0:
             raise ValueError("map_connection_tolerance must be positive.")
+        if getattr(self, "neighbor_radius", 1.0) <= 0.0:
+            raise ValueError("neighbor_radius must be positive.")
+        if getattr(self, "max_neighbors", 1) <= 0:
+            raise ValueError("max_neighbors must be positive.")
+        for entry in getattr(self, "scene_origins", []):
+            if not isinstance(entry, dict):
+                raise ValueError("scene_origins entries must be dictionaries.")
+            required = {"variants", "recordings", "origin"}
+            if not required.issubset(entry):
+                raise ValueError(
+                    "scene_origins entries require variants, recordings, and origin."
+                )
+            origin = entry["origin"]
+            if not isinstance(origin, (list, tuple)) or len(origin) != 2:
+                raise ValueError("scene origin must contain exactly two coordinates.")
+
+    def _scene_origin(self, recording_id):
+        """Resolve the configured fixed coordinate origin for one recording.
+
+        Args:
+            recording_id: Numeric LevelX recording identifier.
+
+        Returns:
+            Two-coordinate origin list, or ``None`` when no fixed origin is
+            configured for this dataset variant and recording.
+        """
+        for entry in getattr(self, "scene_origins", []):
+            variants = {str(value).lower() for value in entry["variants"]}
+            recordings = {int(value) for value in entry["recordings"]}
+            if self.variant in variants and int(recording_id) in recordings:
+                return [float(value) for value in entry["origin"]]
+        return None
 
     @staticmethod
     def _read_single_row(path):
@@ -338,12 +382,22 @@ class LevelXDataset(BaseTrajectoryDataset):
             ):
                 past_start = current_frame - self.num_past * self.frame_step
                 required_end = current_frame + required_future * self.frame_step
-                if any(
-                    item["initial_frame"] <= past_start
+                eligible = [
+                    item for item in tracks
+                    if item["initial_frame"] <= past_start
                     and item["final_frame"] >= required_end
-                    for item in tracks
-                ):
-                    recording_id = recording["recording_id"]
+                ]
+                recording_id = recording["recording_id"]
+                if getattr(self, "focal_agent_samples", False):
+                    for item in eligible:
+                        references.append({
+                            "scenario_id": f"{self.variant}_{recording_id}",
+                            "scene_id": str(current_frame),
+                            "recording_id": recording_id,
+                            "current_frame": current_frame,
+                            "focal_track_id": item["track_id"],
+                        })
+                elif eligible:
                     references.append({
                         "scenario_id": f"{self.variant}_{recording_id}",
                         "scene_id": str(current_frame),
@@ -351,6 +405,49 @@ class LevelXDataset(BaseTrajectoryDataset):
                         "current_frame": current_frame,
                     })
         return references
+
+    def _focal_neighborhood(self, objects, focal_track_id):
+        """Select the official focal agent and its nearest valid neighbors.
+
+        Args:
+            objects: Complete current-frame object list.
+            focal_track_id: Track identifier selected while indexing.
+
+        Returns:
+            Ordered object list with the focal agent first.
+        """
+        focal_index = next(
+            (
+                index for index, obj in enumerate(objects)
+                if int(obj["track_id"]) == int(focal_track_id)
+            ),
+            None,
+        )
+        if focal_index is None:
+            raise ValueError(f"Focal track {focal_track_id} is absent from its scene.")
+        focal = objects[focal_index]
+        focal_center = np.asarray(focal["current_state"]["center"][:2], dtype=float)
+        candidates = []
+        for index, obj in enumerate(objects):
+            if index == focal_index or not bool(obj.get("use_as_past", True)):
+                continue
+            center = np.asarray(obj["current_state"]["center"][:2], dtype=float)
+            distance = float(np.linalg.norm(center - focal_center))
+            if np.isfinite(distance) and distance < self.neighbor_radius:
+                candidates.append((distance, index, obj))
+        candidates.sort(key=lambda item: (item[0], item[1]))
+
+        focal_copy = dict(focal)
+        focal_copy["target_agent"] = True
+        focal_copy["evaluation_target_agent"] = True
+        focal_copy["source_object_index"] = focal_index
+        neighborhood = [focal_copy]
+        for _, index, obj in candidates[: self.max_neighbors]:
+            neighbor = dict(obj)
+            neighbor["evaluation_target_agent"] = False
+            neighbor["source_object_index"] = index
+            neighborhood.append(neighbor)
+        return neighborhood
 
     def _load_recording_tracks(self, recording):
         """Load one large tracks CSV into compact per-track NumPy arrays.
@@ -380,12 +477,14 @@ class LevelXDataset(BaseTrajectoryDataset):
                         "centers": [],
                         "headings": [],
                         "velocities": [],
+                        "accelerations": [],
                     },
                 )
                 track["frames"].append(state["frame"])
                 track["centers"].append(state["center"])
                 track["headings"].append(state["heading"])
                 track["velocities"].append(state["velocity"])
+                track["accelerations"].append(state["acceleration"])
 
         parsed = {}
         for track_id, track in columns.items():
@@ -395,6 +494,9 @@ class LevelXDataset(BaseTrajectoryDataset):
                 "centers": np.asarray(track["centers"], dtype=np.float64)[order],
                 "headings": np.asarray(track["headings"], dtype=np.float64)[order],
                 "velocities": np.asarray(track["velocities"], dtype=np.float64)[order],
+                "accelerations": np.asarray(
+                    track["accelerations"], dtype=np.float64
+                )[order],
             }
         self._recording_cache[recording_id] = parsed
         self._recording_cache.move_to_end(recording_id)
@@ -416,8 +518,15 @@ class LevelXDataset(BaseTrajectoryDataset):
             "track_id": int(row["trackId"]),
             "frame": int(row["frame"]),
             "center": [float(row["xCenter"]), float(row["yCenter"])],
-            "heading": math.radians(float(row["heading"])),
+            "heading": math.atan2(
+                math.sin(math.radians(float(row["heading"]))),
+                math.cos(math.radians(float(row["heading"]))),
+            ),
             "velocity": [float(row["xVelocity"]), float(row["yVelocity"])],
+            "acceleration": [
+                float(row["xAcceleration"]),
+                float(row["yAcceleration"]),
+            ],
         }
 
     @staticmethod
@@ -438,6 +547,7 @@ class LevelXDataset(BaseTrajectoryDataset):
             "center": track["centers"][index].tolist(),
             "heading": float(track["headings"][index]),
             "velocity": track["velocities"][index].tolist(),
+            "acceleration": track["accelerations"][index].tolist(),
         }
 
     def _build_object(self, metadata, track, current_frame):
@@ -481,10 +591,12 @@ class LevelXDataset(BaseTrajectoryDataset):
             "past_traj": [state["center"] for state in past_states],
             "past_heading": [state["heading"] for state in past_states],
             "past_velocity": [state["velocity"] for state in past_states],
+            "past_acceleration": [state["acceleration"] for state in past_states],
             "current_state": {
                 "center": center,
                 "heading": current_state["heading"],
                 "velocity": current_state["velocity"],
+                "acceleration": current_state["acceleration"],
                 "bbox": [
                     center[0],
                     center[1],
@@ -497,6 +609,7 @@ class LevelXDataset(BaseTrajectoryDataset):
             "future_traj": [state["center"] for state in future_states],
             "future_heading": [state["heading"] for state in future_states],
             "future_velocity": [state["velocity"] for state in future_states],
+            "future_acceleration": [state["acceleration"] for state in future_states],
             "metadata": {"raw_class": metadata["raw_class"]},
         }
 
@@ -525,8 +638,15 @@ class LevelXDataset(BaseTrajectoryDataset):
             if obj is not None:
                 objects.append(obj)
         objects.sort(key=lambda item: int(item["track_id"]))
+        focal_track_id = reference.get("focal_track_id")
+        if focal_track_id is not None:
+            objects = self._focal_neighborhood(objects, focal_track_id)
         sample = {
-            "sample_id": f"{self.variant}_{recording_id}_{current_frame}",
+            "sample_id": (
+                f"{self.variant}_{recording_id}_{current_frame}"
+                if focal_track_id is None
+                else f"{self.variant}_{recording_id}_{current_frame}_target_{focal_track_id}"
+            ),
             "scenario_id": f"{self.variant}_{recording_id}",
             "scene_id": str(current_frame),
             "ego_state": None,
@@ -540,6 +660,7 @@ class LevelXDataset(BaseTrajectoryDataset):
                 "frame_id": current_frame,
                 "frame_step": self.frame_step,
                 "frame_rate": float(recording["recording_meta"]["frameRate"]),
+                "scene_origin": self._scene_origin(recording_id),
             },
             "objects": objects,
         }

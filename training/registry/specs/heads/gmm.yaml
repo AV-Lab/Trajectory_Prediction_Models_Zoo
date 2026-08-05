@@ -14,4 +14,4 @@ params:
   covariance_epsilon: {type: float, default: 1.0e-6}
 
 compatibility:
-  losses: [gmm_nll]
+  losses: [gmm_nll, mtp_go]
