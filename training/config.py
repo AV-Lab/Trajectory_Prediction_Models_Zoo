@@ -16,6 +16,7 @@ and returns one config dict `train.py` can build components from directly.
 
 import yaml
 
+from data.datasets.base_dataset import BaseTrajectoryDataset
 from training.registry import (
     fetch_component,
     resolve_component_config,
@@ -97,6 +98,21 @@ def build_config(args, raw_component_params, default_components):
         raw_component_params,
         component_types,
     )
+    dataset_spec = fetch_component("dataset", selected["dataset"])
+    sample_fps = resolve_dataset_sample_fps(
+        dataset_spec,
+        component_params["dataset"],
+    )
+    obs_len = BaseTrajectoryDataset.resolve_sequence_length(
+        args.obs_len,
+        sample_fps,
+        "obs_len",
+    )
+    pred_len = BaseTrajectoryDataset.resolve_sequence_length(
+        args.pred_len,
+        sample_fps,
+        "pred_len",
+    )
 
     head_spec = (
         None
@@ -113,8 +129,8 @@ def build_config(args, raw_component_params, default_components):
     )
     _inject_shared_sequence_lengths(
         component_params,
-        args.obs_len,
-        args.pred_len,
+        obs_len,
+        pred_len,
         model_spec,
         head_spec,
         trajectory_encoder_spec,
@@ -247,8 +263,8 @@ def build_config(args, raw_component_params, default_components):
             "train_fraction": args.train_fraction,
             "val_fraction": args.val_fraction,
             "dataset_seed": args.dataset_seed,
-            "obs_len": args.obs_len,
-            "pred_len": args.pred_len,
+            "obs_len": obs_len,
+            "pred_len": pred_len,
         },
     }
 
@@ -625,8 +641,8 @@ def _inject_shared_sequence_lengths(
     Args:
         component_params (dict): Component type -> coerced param dict,
             mutated in place.
-        obs_len (int): Observation length from `--obs_len`.
-        pred_len (int): Prediction horizon from `--pred_len`.
+        obs_len (int): Resolved observation point count.
+        pred_len (int): Resolved prediction point count.
         model_spec (ComponentSpec): Selected model spec.
         head_spec (ComponentSpec or None): Selected prediction-head spec.
         trajectory_encoder_spec (ComponentSpec or None): Selected
@@ -664,6 +680,31 @@ def _inject_shared_sequence_lengths(
             encoder_obs_len,
             "trajectory_encoder",
         )
+
+
+def resolve_dataset_sample_fps(dataset_spec, dataset_params):
+    """Resolve the output frequency needed for duration-based CLI lengths.
+
+    Args:
+        dataset_spec (ComponentSpec): Selected dataset registry specification.
+        dataset_params (dict): Explicitly configured dataset parameters.
+
+    Returns:
+        float or None: Configured `sample_fps`, falling back to `native_fps`
+            when sampling preserves the native rate.
+    """
+    sample_fps = dataset_params.get("sample_fps")
+    if "sample_fps" not in dataset_params:
+        parameter = dataset_spec.params.get("sample_fps")
+        sample_fps = parameter.default if parameter and parameter.has_default else None
+    if sample_fps is not None:
+        return float(sample_fps)
+
+    native_fps = dataset_params.get("native_fps")
+    if "native_fps" not in dataset_params:
+        parameter = dataset_spec.params.get("native_fps")
+        native_fps = parameter.default if parameter and parameter.has_default else None
+    return None if native_fps is None else float(native_fps)
 
 
 def _inject_dataset_root(dataset_params, data_path):

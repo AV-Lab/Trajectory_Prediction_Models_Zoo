@@ -22,8 +22,8 @@ def _resolve_protocol(
     name,
     model_obs_len,
     pred_len,
-    online_obs_len,
-    min_future_len,
+    min_obs_len,
+    min_pred_len,
     sliding_window,
     minimum_observations=2,
 ):
@@ -31,23 +31,24 @@ def _resolve_protocol(
     if name not in {"standard", "online"}:
         raise ValueError("eval_protocol must be either 'standard' or 'online'.")
 
-    min_future_len = int(min_future_len)
-    if not 1 <= min_future_len <= pred_len:
-        raise ValueError("min_future_len must be between 1 and pred_len.")
-
     if name == "online":
-        sample_obs_len = int(online_obs_len)
+        min_obs_len = int(min_obs_len)
+        min_pred_len = int(min_pred_len)
         minimum_observations = int(minimum_observations)
-        if not minimum_observations <= sample_obs_len <= model_obs_len:
+        if min_obs_len != -1 and not (
+            minimum_observations <= min_obs_len <= model_obs_len
+        ):
             raise ValueError(
-                "online_obs_len must be between the model's minimum observation "
-                f"length ({minimum_observations}) and model obs_len ({model_obs_len})."
+                "min_obs_len must be -1 or between the model's minimum "
+                f"observation length ({minimum_observations}) and model "
+                f"obs_len ({model_obs_len})."
             )
+        if min_pred_len != -1 and not 1 <= min_pred_len <= pred_len:
+            raise ValueError("min_pred_len must be -1 or between 1 and pred_len.")
         return {
             "name": name,
-            "sample_obs_len": sample_obs_len,
-            "allow_partial_future": True,
-            "min_future_len": min_future_len,
+            "min_obs_len": min_obs_len,
+            "min_pred_len": min_pred_len,
             "sliding_window": 1,
             "future_policy": "available_until_track_end",
         }
@@ -57,9 +58,8 @@ def _resolve_protocol(
         raise ValueError("sliding_window must be at least 1.")
     return {
         "name": name,
-        "sample_obs_len": model_obs_len,
-        "allow_partial_future": False,
-        "min_future_len": min_future_len,
+        "min_obs_len": -1,
+        "min_pred_len": -1,
         "sliding_window": sliding_window,
         "future_policy": "full_horizon_required",
     }
@@ -80,9 +80,8 @@ def _build_evaluation_dataset(
     params.update({
         "obs_len": obs_len,
         "pred_len": pred_len,
-        "sample_obs_len": protocol["sample_obs_len"],
-        "allow_partial_future": protocol["allow_partial_future"],
-        "min_future_len": protocol["min_future_len"],
+        "min_obs_len": protocol["min_obs_len"],
+        "min_pred_len": protocol["min_pred_len"],
         "sliding_window": protocol["sliding_window"],
     })
     if "load_map" in params:
@@ -273,8 +272,8 @@ def evaluate_metrics(
     batch_size=32,
     num_workers=0,
     eval_protocol="standard",
-    online_obs_len=2,
-    min_future_len=1,
+    min_obs_len=-1,
+    min_pred_len=-1,
     sliding_window=1,
     sample_fraction=1.0,
 ):
@@ -290,8 +289,8 @@ def evaluate_metrics(
         name=eval_protocol,
         model_obs_len=obs_len,
         pred_len=pred_len,
-        online_obs_len=online_obs_len,
-        min_future_len=min_future_len,
+        min_obs_len=min_obs_len,
+        min_pred_len=min_pred_len,
         sliding_window=sliding_window,
         minimum_observations=getattr(model, "minimum_observations", 2),
     )
@@ -356,11 +355,10 @@ def evaluate_metrics(
         "data_path": str(dataset_config["params"]["root"]),
         "split": split,
         "obs_len": obs_len,
-        "sample_obs_len": protocol["sample_obs_len"],
+        "min_obs_len": protocol["min_obs_len"],
         "pred_len": pred_len,
         "eval_protocol": protocol["name"],
-        "allow_partial_future": protocol["allow_partial_future"],
-        "min_future_len": protocol["min_future_len"],
+        "min_pred_len": protocol["min_pred_len"],
         "future_policy": protocol["future_policy"],
         "requested_sliding_window": int(sliding_window),
         "effective_sliding_window": protocol["sliding_window"],

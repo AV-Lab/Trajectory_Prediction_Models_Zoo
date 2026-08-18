@@ -298,7 +298,7 @@ def build_ego_state(ego_label, local_to_world):
     }
 
 
-def build_sensors_data(agent_base, scenario_folder, frame_stem, lidar_pose=None):
+def build_sensors_data(agent_base, scenario_folder, frame_stem, lidar_to_world):
     """
     Build the sensor paths for one agent frame.
 
@@ -306,19 +306,25 @@ def build_sensors_data(agent_base, scenario_folder, frame_stem, lidar_pose=None)
         agent_base (Path): The agent's base directory (…/<agent>).
         scenario_folder (str): The scenario folder name (shared across sensors).
         frame_stem (str): The frame stem.
+        lidar_to_world (np.ndarray): Homogeneous LiDAR-to-world transform.
 
     Returns:
-        dict: {"images": {channel: path}, "lidar": path, "lidar_pose": pose}.
+        dict: Canonical sensor paths and calibration payload.
     """
-    images = {
-        camera: str(agent_base / camera / scenario_folder / f"{frame_stem}.jpg")
+    images = [
+        str(agent_base / camera / scenario_folder / f"{frame_stem}.jpg")
         for camera in CAMERA_SENSORS
-    }
+    ]
     lidar = agent_base / LIDAR_SENSOR / scenario_folder / f"{frame_stem}.npz"
-    out = {"images": images, "lidar": str(lidar)}
-    if lidar_pose is not None:
-        out["lidar_pose"] = np.asarray(lidar_pose, dtype=float).tolist()
-    return out
+    return {
+        "images": images,
+        "lidar": str(lidar),
+        "calibration": {
+            "lidar_to_world": np.asarray(lidar_to_world, dtype=float).tolist(),
+            "camera_to_lidar": [None] * len(images),
+            "camera_intrinsics": [None] * len(images),
+        },
+    }
 
 
 # ---------------------------------------------------------------------------- #
@@ -373,7 +379,7 @@ def agent_label_frames(label_scenario_dir):
     return frames
 
 
-def convert_scenario(scenario_id, agent_map, deduplicate=True):
+def convert_scenario(scenario_id, agent_map, fps, deduplicate=True):
     """
     Convert one shared scenario into one trajzoo_v1 scenario per agent.
 
@@ -381,6 +387,7 @@ def convert_scenario(scenario_id, agent_map, deduplicate=True):
         scenario_id (str): The shared scenario id.
         agent_map (dict[str, tuple[Path, Path]]): agent_id -> (agent_base,
             label_scenario_dir).
+        fps (float): Frequency represented by consecutive converted scenes.
         deduplicate (bool): If True, deduplicate cross-agent objects per frame.
 
     Returns:
@@ -396,7 +403,7 @@ def convert_scenario(scenario_id, agent_map, deduplicate=True):
         frame_map = agent_label_frames(label_scenario_dir)
 
         scenes = []
-        for frame_num in sorted(frame_map):
+        for scene_index, frame_num in enumerate(sorted(frame_map)):
             label_path = frame_map[frame_num]
             objects_local, ego_label = parse_label_file(label_path)
             calib_path = agent_base / "calib" / scenario_folder / f"{label_path.stem}.pkl"
@@ -414,6 +421,7 @@ def convert_scenario(scenario_id, agent_map, deduplicate=True):
 
             scenes.append({
                 "scene_id": str(frame_num),
+                "timestamp_seconds": scene_index / float(fps),
                 "ego_state": build_ego_state(ego_label, local_to_world),
                 "sensors_data": build_sensors_data(agent_base, scenario_folder, label_path.stem, local_to_world),
                 "map_data": None,
@@ -438,7 +446,12 @@ def convert_split(dataset_root, output_dir, split, fps=DEFAULT_FPS, agents=AGENT
     deduplicate = split == "train"
     for scenario_id in sorted(scenario_map):
         try:
-            for scenario in convert_scenario(scenario_id, scenario_map[scenario_id], deduplicate=deduplicate):
+            for scenario in convert_scenario(
+                scenario_id,
+                scenario_map[scenario_id],
+                fps,
+                deduplicate=deduplicate,
+            ):
                 scenarios.append(scenario)
                 print(f"[ok] {split}/{scenario['scenario_id']} ({len(scenario['scenes'])} scenes)")
         except Exception as exc:

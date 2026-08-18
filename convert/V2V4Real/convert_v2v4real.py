@@ -241,15 +241,29 @@ def build_object(track_id, vehicle, ego_to_world, vehicle_frame):
     }
 
 
-def build_sensors_data(cav_dir, frame_stem, frame_yaml):
-    """Build the lidar sensor metadata for one CAV frame."""
+def build_sensors_data(cav_dir, frame_stem, lidar_to_world):
+    """
+    Build the LiDAR path and world transform for one CAV frame.
+
+    Args:
+        cav_dir (Path): Directory containing one CAV's frame files.
+        frame_stem (str): Current frame file stem.
+        lidar_to_world (np.ndarray): Homogeneous LiDAR-to-world transform.
+
+    Returns:
+        dict: Canonical sensor paths and calibration payload.
+    """
     pcd = cav_dir / f"{frame_stem}.pcd"
     bin_ = cav_dir / f"{frame_stem}.bin"
     lidar = pcd if pcd.is_file() else (bin_ if bin_.is_file() else pcd)
     return {
-        "images": {},
+        "images": [],
         "lidar": str(lidar),
-        "lidar_pose": frame_yaml.get("lidar_pose"),
+        "calibration": {
+            "lidar_to_world": np.asarray(lidar_to_world, dtype=float).tolist(),
+            "camera_to_lidar": [],
+            "camera_intrinsics": [],
+        },
     }
 
 
@@ -272,13 +286,14 @@ def cav_frames(cav_dir):
     return frames
 
 
-def convert_scenario(scenario_dir, vehicle_frame, deduplicate=True):
+def convert_scenario(scenario_dir, vehicle_frame, fps, deduplicate=True):
     """
     Convert one raw V2V4Real scenario into one trajzoo_v1 scenario per CAV.
 
     Args:
         scenario_dir (Path): The raw scenario directory.
         vehicle_frame (str): "global" or "local".
+        fps (float): Frequency represented by consecutive converted scenes.
         deduplicate (bool): If True, deduplicate cross-CAV objects per frame.
 
     Returns:
@@ -294,7 +309,9 @@ def convert_scenario(scenario_dir, vehicle_frame, deduplicate=True):
     scenarios = []
     for cav_dir, frame_map in zip(cav_dirs, frames_by_cav):
         scenes = []
-        for frame_stem in sorted(frame_map, key=lambda s: numeric_sort_key(Path(s))):
+        for scene_index, frame_stem in enumerate(
+            sorted(frame_map, key=lambda s: numeric_sort_key(Path(s)))
+        ):
             frame_yaml = read_yaml(frame_map[frame_stem])
             ego_to_world = ego_to_world_matrix(frame_yaml)
             covered = covered_ids_by_frame.setdefault(frame_stem, set())
@@ -311,8 +328,11 @@ def convert_scenario(scenario_dir, vehicle_frame, deduplicate=True):
 
             scenes.append({
                 "scene_id": str(frame_number(frame_stem)),
+                "timestamp_seconds": scene_index / float(fps),
                 "ego_state": build_ego_state(frame_yaml, ego_to_world),
-                "sensors_data": build_sensors_data(cav_dir, frame_stem, frame_yaml),
+                "sensors_data": build_sensors_data(
+                    cav_dir, frame_stem, ego_to_world
+                ),
                 "map_data": None,
                 "metadata": {"frame_stem": frame_stem},
                 "objects": objects,
@@ -335,7 +355,12 @@ def convert_split(dataset_root, output_dir, split, fps=DEFAULT_FPS, vehicle_fram
     deduplicate = split == "train"
     for scenario_dir in sorted(p for p in split_dir.iterdir() if p.is_dir()):
         try:
-            for scenario in convert_scenario(scenario_dir, vehicle_frame, deduplicate=deduplicate):
+            for scenario in convert_scenario(
+                scenario_dir,
+                vehicle_frame,
+                fps,
+                deduplicate=deduplicate,
+            ):
                 scenarios.append(scenario)
                 print(f"[ok] {split}/{scenario['scenario_id']} ({len(scenario['scenes'])} scenes)")
         except Exception as exc:

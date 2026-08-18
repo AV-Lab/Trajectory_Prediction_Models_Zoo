@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from data.sensors.sensor_io import read_image_file
+from data.sensors.image_io import read_image_file
 
 
 PAST_COLOR = (1.0, 0.22, 0.18, 0.72)
@@ -331,11 +331,24 @@ def _preprocess_lidar(point_cloud, world_origin, lidar_range):
     return pts
 
 
-def _preload_image(image_path):
-    if not image_path:
+def _preload_image(image):
+    """
+    Prepare a path-backed or materialized image for rendering.
+
+    Args:
+        image (str, Path, np.ndarray, or None): Image source.
+
+    Returns:
+        dict or None: Image array and its height/width, or None when the source
+            cannot be loaded as an image.
+    """
+    if image is None:
         return None
     try:
-        data = read_image_file(image_path)
+        data = image if isinstance(image, np.ndarray) else read_image_file(image)
+        data = np.asarray(data)
+        if data.ndim < 2 or data.size == 0:
+            return None
         h, w = data.shape[:2]
         return {"data": data, "h": h, "w": w}
     except Exception:

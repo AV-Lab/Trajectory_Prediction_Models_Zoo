@@ -139,33 +139,45 @@ def _candidate_indices(scene_to_indices, scene_names, max_checks=50):
 
 
 def _has_image(sample):
+    """
+    Check whether a sample contains an existing or materialized image.
+
+    Args:
+        sample (dict): Canonical trajectory sample.
+
+    Returns:
+        bool: True when at least one usable image is available.
+    """
     sensors_data = sample.get("sensors_data") or {}
-    if _path_exists(sensors_data.get("image")):
-        return True
-    return any(_path_exists(path) for path in (sensors_data.get("images") or {}).values())
+    for image in sensors_data.get("images") or []:
+        if _path_exists(image):
+            return True
+        if isinstance(image, np.ndarray) and image.size > 0 and image.ndim >= 2:
+            return True
+    return False
 
 
 def _has_lidar(sample):
-    point_cloud = sample.get("point_cloud")
-    if point_cloud is not None:
-        try:
-            points = np.asarray(point_cloud)
-        except Exception:
-            points = None
-        if points is not None and points.ndim == 2 and points.shape[0] > 0 and points.shape[1] >= 3:
-            return True
+    """
+    Check whether a sample contains an existing or materialized LiDAR source.
 
+    Args:
+        sample (dict): Canonical trajectory sample.
+
+    Returns:
+        bool: True when a LiDAR file or non-empty point array is available.
+    """
     sensors_data = sample.get("sensors_data") or {}
-    if _path_exists(sensors_data.get("lidar")):
+    lidar = sensors_data.get("lidar")
+    if _path_exists(lidar):
         return True
-    point_cloud = sensors_data.get("point_cloud")
-    if point_cloud is not None:
-        try:
-            points = np.asarray(point_cloud)
-        except Exception:
-            points = None
-        return points is not None and points.ndim == 2 and points.shape[0] > 0 and points.shape[1] >= 3
-    return False
+    if lidar is None:
+        return False
+    try:
+        points = np.asarray(lidar)
+    except (TypeError, ValueError):
+        return False
+    return points.ndim == 2 and points.shape[0] > 0 and points.shape[1] >= 3
 
 
 def _has_map(sample):
@@ -173,7 +185,16 @@ def _has_map(sample):
 
 
 def _path_exists(path):
-    return bool(path) and Path(path).is_file()
+    """
+    Check whether a value is an existing filesystem path.
+
+    Args:
+        path: Candidate path value.
+
+    Returns:
+        bool: True only for an existing string or Path file.
+    """
+    return isinstance(path, (str, Path)) and Path(path).is_file()
 
 
 def _empty_dataset_message(dataset, dataset_name, split, obs_len=None, pred_len=None):

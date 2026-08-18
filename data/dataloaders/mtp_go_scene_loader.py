@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""Batch already-indexed focal-agent scenes for MTP-GO."""
+"""Batch complete interaction scenes for MTP-GO."""
 
 from .base_loader import BaseTrajectoryLoader
 
 
 class MTPGOSceneLoader(BaseTrajectoryLoader):
-    """Preserve LevelX focal graphs without applying generic target filtering.
+    """Preserve complete scenes for MTP-GO graph construction.
 
-    The ``levelx_mtp_go`` dataset alias constructs one focal graph per item.
-    This loader keeps its focal target and context neighbors together so its
-    configured batch size counts focal graphs, matching the official training
-    protocol.
+    This loader keeps each scene's targets and context agents together for the
+    MTP-GO graph preprocessor.
     """
 
     layout = "scene"
@@ -23,12 +21,12 @@ class MTPGOSceneLoader(BaseTrajectoryLoader):
         num_workers,
         load_sensors,
     ):
-        """Initialize focal-graph batching.
+        """Initialize scene batching.
 
         Args:
             dataset: Dataset yielding preselected focal graph dictionaries.
-            batch_size: Number of focal graphs per batch.
-            shuffle: Whether focal graphs are shuffled.
+            batch_size: Number of scenes per batch.
+            shuffle: Whether scenes are shuffled.
             num_workers: Number of data-loading worker processes.
             load_sensors: Whether referenced sensors are materialized.
 
@@ -44,21 +42,16 @@ class MTPGOSceneLoader(BaseTrajectoryLoader):
         )
 
     def arrange_samples(self, samples):
-        """Arrange focal graphs into the standard scene-layout contract.
+        """Arrange complete scenes into the standard scene-layout contract.
 
         Args:
-            samples: Sequence of focal graph dictionaries.
+            samples: Sequence of canonical scene dictionaries.
 
         Returns:
-            Scene-layout batch preserving every preselected graph node.
+            Scene-layout batch preserving every scene agent.
         """
         batch = self._batch_metadata(samples)
         scenes = [list(sample.get("objects", [])) for sample in samples]
-        for objects in scenes:
-            if not objects or not bool(objects[0].get("target_agent", False)):
-                raise ValueError(
-                    "mtp_go_scene requires dataset items with a focal target first."
-                )
         batch.update(
             {
                 "layout": self.layout,

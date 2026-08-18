@@ -2,7 +2,7 @@ component_type: dataloader
 name: mtp_go_scene
 aliases: []
 class_path: data.dataloaders.mtp_go_scene_loader.MTPGOSceneLoader
-description: Official MTP-GO focal-agent graphs with bounded nearest neighbors.
+description: Complete scene batching for MTP-GO interaction graphs.
 
 params:
   batch_size: {type: int, default: 128}
@@ -13,7 +13,7 @@ params:
 contracts:
   output:
     layout: scene
-    input_shape: [focal_graph, agents, time, xy]
+    input_shape: [scene, agents, time, xy]
 
 compatibility:
   preprocessors: [relative_position]

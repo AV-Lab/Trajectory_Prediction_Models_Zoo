@@ -8,7 +8,9 @@ from pathlib import Path
 import numpy as np
 
 from .base_dataset import BaseTrajectoryDataset
-from .categories import to_canonical
+from utils.categories import to_canonical
+from utils.conversion import first_non_null, optional_float, optional_int
+from utils.map_geometry import resample_polyline
 
 
 class Argoverse2Dataset(BaseTrajectoryDataset):
@@ -37,8 +39,6 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
     * object_category: integer 0..3 (TRACK_FRAGMENT, UNSCORED_TRACK,
       SCORED_TRACK, FOCAL_TRACK).
     * focal_track_id: the scenario's focal track id.
-    * city_name is NOT in the parquet (it lives in the map JSON), so it is
-      left as None here.
 
     Agent flags
     -----------
@@ -57,11 +57,11 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
     """
 
     SPLIT_INFO = {
-        "train": {"dir": "train", "sequence_len": 110, "has_future": True},
-        "val": {"dir": "val", "sequence_len": 110, "has_future": True},
-        "valid": {"dir": "val", "sequence_len": 110, "has_future": True},
-        "validation": {"dir": "val", "sequence_len": 110, "has_future": True},
-        "test": {"dir": "test", "sequence_len": 50, "has_future": False},
+        "train": {"data_dir": "train", "sequence_len": 110, "has_future": True},
+        "val": {"data_dir": "val", "sequence_len": 110, "has_future": True},
+        "valid": {"data_dir": "val", "sequence_len": 110, "has_future": True},
+        "validation": {"data_dir": "val", "sequence_len": 110, "has_future": True},
+        "test": {"data_dir": "test", "sequence_len": 50, "has_future": False},
     }
 
     # object_category integers -> names (category is numeric in the parquet).
@@ -92,16 +92,19 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
         "focal_track_id",
     )
 
-    COARSE_MAP_RADIUS_METERS = 150.0
-    MAX_MAP_POLYLINES = 1200
-
     def __init__(
         self,
         root,
+        category_mapping,
         split,
         obs_len,
         pred_len,
-        scenario_ids,
+        native_fps,
+        min_obs_len,
+        min_pred_len,
+        sliding_window,
+        sample_fraction,
+        sample_seed,
         max_scenarios,
         load_map,
         **kwargs,
@@ -111,15 +114,24 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
 
         Args:
             root (str or Path): Dataset root containing the split directories.
+            category_mapping (str): XML category-mapping filename stem.
             split (str): One of "train", "val"/"valid"/"validation", "test".
             obs_len (int): Full observation length in scenes (see base class).
             pred_len (int): Prediction horizon in scenes (see base class).
-            scenario_ids (Iterable[str] or None): If given, restrict to these
-                scenario ids (directory names); otherwise use all scenarios.
+            native_fps (float): Frequency of native trajectory states.
+            min_obs_len (int): Minimum accepted observation length; `-1`
+                requires the full `obs_len`.
+            min_pred_len (int): Minimum accepted future length; `-1` requires
+                the full `pred_len`.
+            sliding_window (int): Stride between current-scene sample anchors.
+            sample_fraction (float): Deterministic fraction of scenarios kept.
+            sample_seed (int): Seed used for deterministic scenario sampling.
             max_scenarios (int or None): Optional cap on indexed scenarios.
             load_map (bool): If True, parse and attach the local vector map;
                 otherwise only map references are attached.
-            **kwargs: Forwarded to `BaseTrajectoryDataset`.
+            **kwargs: Additional parameters. Argoverse 2 consumes `map_radius`
+                `max_map_polylines`, and `centerline_points`; remaining values
+                are forwarded to the base dataset.
 
         Returns:
             None
@@ -129,27 +141,45 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
             ImportError: If pyarrow is unavailable.
             FileNotFoundError: If the split directory or a scenario is missing.
         """
-        super().__init__(obs_len=obs_len, pred_len=pred_len, **kwargs)
+        map_radius = kwargs.pop("map_radius")
+        max_map_polylines = kwargs.pop("max_map_polylines")
+        centerline_points = kwargs.pop("centerline_points")
+        super().__init__(
+            obs_len=obs_len,
+            pred_len=pred_len,
+            min_obs_len=min_obs_len,
+            min_pred_len=min_pred_len,
+            sliding_window=sliding_window,
+            sample_fraction=sample_fraction,
+            sample_seed=sample_seed,
+            native_fps=native_fps,
+            sample_fps=native_fps,
+        )
 
         self.split = split.lower()
         self.root = Path(root)
+        self.category_mapping = str(category_mapping)
         self.load_map = bool(load_map)
         self.max_scenarios = (
             None if max_scenarios is None else int(max_scenarios)
         )
+        self.map_radius = float(map_radius)
+        self.max_map_polylines = int(max_map_polylines)
+        self.centerline_points = int(centerline_points)
         self._validate_parameters()
 
         self.split_info = self.SPLIT_INFO[self.split]
         self.sequence_len = self.split_info["sequence_len"]
         self.has_future = self.split_info["has_future"]
+        self.data_dir = self.root / self.split_info["data_dir"]
         self._map_cache = {}
 
         self._ensure_parquet_reader_available()
 
         # Sequence length is fixed, so window centers are the same for every
         # scenario and computed once here.
-        self.window_centers = self._scenario_window_centers()
-        self.samples = self._build_index(scenario_ids)
+        self.window_centers = self.current_scene_indices(self.sequence_len)
+        self.samples = self._build_index()
 
     def _validate_parameters(self):
         """Validate configured Argoverse 2 parameters.
@@ -165,6 +195,12 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
             raise ValueError(f"Unknown Argoverse 2 split: {self.split}")
         if self.max_scenarios is not None and self.max_scenarios <= 0:
             raise ValueError("max_scenarios must be positive.")
+        if self.map_radius <= 0.0:
+            raise ValueError("map_radius must be positive.")
+        if self.max_map_polylines <= 0:
+            raise ValueError("max_map_polylines must be positive.")
+        if self.centerline_points < 2:
+            raise ValueError("centerline_points must be at least two.")
 
     @staticmethod
     def _ensure_parquet_reader_available():
@@ -192,36 +228,6 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
     # Indexing (lazy: paths + window references only)                    #
     # ------------------------------------------------------------------ #
 
-    def _scenario_window_centers(self):
-        """
-        Compute the window-center scene indices for one scenario.
-
-        Args:
-            None
-
-        Returns:
-            list[int]: Current-scene indices, identical for every scenario
-                because the sequence length is fixed.
-        """
-        if self.has_future:
-            return self.window_current_indices(self.sequence_len)
-
-        if self.sequence_len < self.sample_obs_len:
-            return []
-        return list(range(self.num_past, self.sequence_len, self.sliding_window))
-
-    def _split_dir(self):
-        """
-        Return the split's scenario directory.
-
-        Args:
-            None
-
-        Returns:
-            Path: Directory containing per-scenario subdirectories.
-        """
-        return self.root / self.split_info["dir"]
-
     def _scenario_paths(self, scenario_dir, scenario_id):
         """
         Resolve the parquet and map paths for one scenario.
@@ -247,26 +253,26 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
                 map_path = matches[0]
         return parquet_path, map_path
 
-    def _build_index(self, scenario_ids):
+    def _build_index(self):
         """
         Build the lazy sample index: one reference per (scenario, window).
 
         Args:
-            scenario_ids (Iterable[str] or None): Restrict to these scenario ids
-                (directory names), or None to use all scenarios.
+            None.
 
         Returns:
             list[dict]: Sample references, each with "scenario_dir",
                 "scenario_id", "parquet_path", "map_path", "current_index".
 
         Raises:
-            FileNotFoundError: If the split directory or a scenario is missing.
+            FileNotFoundError: If the split directory is missing.
         """
-        split_dir = self._split_dir()
-        if not split_dir.is_dir():
-            raise FileNotFoundError(f"Missing Argoverse 2 split directory: {split_dir}")
+        if not self.data_dir.is_dir():
+            raise FileNotFoundError(
+                f"Missing Argoverse 2 split directory: {self.data_dir}"
+            )
 
-        scenario_dirs = self._scenario_dirs(split_dir, scenario_ids)
+        scenario_dirs = self._scenario_dirs(self.data_dir)
         scenario_dirs = self.select_fraction(scenario_dirs)
         if self.max_scenarios is not None:
             scenario_dirs = scenario_dirs[: self.max_scenarios]
@@ -285,36 +291,22 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
                 })
         return samples
 
-    def _scenario_dirs(self, split_dir, scenario_ids):
+    def _scenario_dirs(self, split_dir):
         """
         Resolve the ordered list of scenario directories for the split.
 
         Args:
             split_dir (Path): The split directory.
-            scenario_ids (Iterable[str] or None): Restrict to these scenario ids
-                (directory names), or None to use all scenarios.
 
         Returns:
             list[Path]: Sorted scenario directories.
-
-        Raises:
-            FileNotFoundError: If a requested scenario directory is missing.
         """
-        if scenario_ids is None:
-            entries = [
-                Path(entry.path)
-                for entry in os.scandir(split_dir)
-                if entry.is_dir(follow_symlinks=False)
-            ]
-            return sorted(entries, key=lambda path: path.name)
-
-        dirs = []
-        for scenario_id in sorted({str(sid) for sid in scenario_ids}):
-            scenario_dir = split_dir / scenario_id
-            if not scenario_dir.is_dir():
-                raise FileNotFoundError(f"Missing Argoverse 2 scenario directory: {scenario_dir}")
-            dirs.append(scenario_dir)
-        return dirs
+        entries = [
+            Path(entry.path)
+            for entry in os.scandir(split_dir)
+            if entry.is_dir(follow_symlinks=False)
+        ]
+        return sorted(entries, key=lambda path: path.name)
 
     # ------------------------------------------------------------------ #
     # Raw parquet reading                                                #
@@ -381,7 +373,7 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
             timestep = int(timesteps[row])
             object_type = str(object_types[row]).lower()
             object_category = self.OBJECT_CATEGORY_BY_ID.get(
-                self._as_int(object_categories[row])
+                optional_int(object_categories[row])
             )
 
             track = tracks.setdefault(
@@ -395,71 +387,18 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
             )
             track["positions"][timestep] = [float(xs[row]), float(ys[row])]
             track["states"][timestep] = {
-                "heading": self._optional_float(headings[row]),
+                "heading": optional_float(headings[row]),
                 "velocity": [
-                    self._optional_float(velocity_xs[row], default=0.0),
-                    self._optional_float(velocity_ys[row], default=0.0),
+                    optional_float(velocity_xs[row], default=0.0),
+                    optional_float(velocity_ys[row], default=0.0),
                 ],
             }
             timestep_values.add(timestep)
 
-        focal_track_id = self._first_non_null(focal_track_ids)
+        focal_track_id = first_non_null(focal_track_ids)
         if focal_track_id is not None:
             focal_track_id = str(focal_track_id)
         return tracks, sorted(timestep_values), focal_track_id
-
-    @staticmethod
-    def _as_int(value):
-        """
-        Convert a value to int, or None if it cannot be converted.
-
-        Args:
-            value: The value to convert.
-
-        Returns:
-            int or None: The integer value, or None.
-        """
-        if value is None:
-            return None
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return None
-
-    @staticmethod
-    def _optional_float(value, default=None):
-        """
-        Convert a value to float, or return `default` if not possible.
-
-        Args:
-            value: The value to convert.
-            default (float or None): Value to return on failure.
-
-        Returns:
-            float or None: The float value, or `default`.
-        """
-        if value is None:
-            return default
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return default
-
-    @staticmethod
-    def _first_non_null(values):
-        """
-        Return the first non-null entry of an iterable.
-
-        Args:
-            values (Iterable or None): Values to scan.
-
-        Returns:
-            The first non-null value, or None.
-        """
-        for value in values or []:
-            if value is not None:
-                return value
-        return None
 
     # ------------------------------------------------------------------ #
     # Sample construction                                                #
@@ -483,8 +422,8 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
         tracks, timesteps, focal_track_id = self._build_tracks(columns)
 
         current_index = sample_ref["current_index"]
-        past_idx = self.past_indices(current_index)
-        future_idx = self.future_indices(len(timesteps), current_index) if self.has_future else []
+        past_idx = self.past_scene_indices(current_index)
+        future_idx = self.future_scene_indices(len(timesteps), current_index) if self.has_future else []
         if self.has_future and future_idx is None:
             future_idx = []
 
@@ -515,11 +454,11 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
             "scene_id": str(current_time),
             "ego_state": ego_state,
             "sensors_data": None,
-            "map_data": self._build_map_data(sample_ref, None, ego_state, objects),
+            "map_data": self._build_map_data(sample_ref, ego_state, objects),
             "metadata": {
                 "dataset": "argoverse2",
-                "city_name": None,
                 "focal_track_id": focal_track_id,
+                **self._sampling_metadata(),
             },
             "objects": objects,
         }
@@ -556,12 +495,18 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
                 break
             kept_future.append(timestep)
 
-        target_agent = self._is_target_agent(track_id, track, focal_track_id)
+        target_agent = (
+            self._is_target_agent(track_id, track, focal_track_id)
+            and (
+                not self.has_future
+                or len(kept_future) >= self.required_pred_len
+            )
+        )
         current_state = states[current_time]
         raw_class = track["object_type"]
         return {
             "track_id": track_id,
-            "agent_class": to_canonical(raw_class, "argoverse2"),
+            "agent_class": to_canonical(raw_class, self.category_mapping),
             "target_agent": target_agent,
             "use_as_context": True,        # static already dropped; every emitted agent is context
             "use_as_past": target_agent,   # only target history is trusted as model past
@@ -640,8 +585,19 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
     # Map handling                                                       #
     # ------------------------------------------------------------------ #
 
-    def _build_map_data(self, sample_ref, city_name, ego_state, objects):
-        """Build the unified map_data block with a coarse scenario map bound."""
+    def _build_map_data(self, sample_ref, ego_state, objects):
+        """Build the unified map block for one scene-window sample.
+
+        Args:
+            sample_ref (dict): Lazy sample reference containing the scenario
+                directory and native map path.
+            ego_state (dict or None): Canonical ego state at the current scene.
+            objects (list[dict]): Canonical objects in the current sample.
+
+        Returns:
+            dict: Canonical `map_data`, with local vector geometry when map
+                loading is enabled and usable geometry is available.
+        """
         center = self._map_center(ego_state, objects or [])
         map_path = Path(sample_ref["map_path"])
         vector_map_path = str(map_path) if self.load_map and map_path.is_file() else None
@@ -653,7 +609,6 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
             "polylines": [],
             "source": {
                 "dataset": "argoverse2",
-                "city_name": city_name,
                 "scenario_dir": str(sample_ref["scenario_dir"]),
                 "vector_map": vector_map_path,
             },
@@ -671,14 +626,30 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
 
     @staticmethod
     def _has_vector_content(vector):
-        """Return whether a parsed vector map holds any usable geometry."""
+        """Check whether a parsed vector map contains usable geometry.
+
+        Args:
+            vector (dict or None): Parsed vector-map fields.
+
+        Returns:
+            bool: True when at least one lane, polygon, or polyline exists.
+        """
         if not isinstance(vector, dict):
             return False
         return any(vector.get(name) for name in ("lanes", "polygons", "polylines"))
 
     @staticmethod
     def _map_center(ego_state, objects):
-        """Choose the map center: ego if available, else mean of target objects."""
+        """Choose the position around which local map geometry is retained.
+
+        Args:
+            ego_state (dict or None): Canonical ego state at the current scene.
+            objects (list[dict]): Canonical objects in the current sample.
+
+        Returns:
+            list[float] or None: Map-center coordinates, using ego first,
+                target agents second, and all remaining objects last.
+        """
         if ego_state is not None:
             center = ego_state.get("state", {}).get("center")
             if center is not None:
@@ -700,7 +671,16 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
         return np.mean(np.asarray(centers, dtype=float), axis=0).tolist()
 
     def _build_local_vector_map(self, map_path, center):
-        """Coarsely bound the parsed map to lanes/polygons near `center`."""
+        """Retain scenario-map geometry near the current sample.
+
+        Args:
+            map_path (Path): Native AV2 scenario map JSON path.
+            center (Sequence[float] or None): Map-center position.
+
+        Returns:
+            dict or None: Local `lanes`, `polygons`, and `polylines`, or None
+                when no map center is available.
+        """
         if center is None:
             return None
         full_map = self._load_map_json(map_path)
@@ -711,7 +691,7 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
             if not self._within_radius(lane["centerline"], center):
                 continue
             lanes.append(lane)
-            if len(lanes) >= self.MAX_MAP_POLYLINES:
+            if len(lanes) >= self.max_map_polylines:
                 break
 
         polygons = [
@@ -721,7 +701,14 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
         return {"lanes": lanes, "polygons": polygons, "polylines": []}
 
     def _load_map_json(self, map_path):
-        """Load and cache the parsed map for a scenario."""
+        """Load, convert, and cache one native AV2 scenario map.
+
+        Args:
+            map_path (Path): Native AV2 scenario map JSON path.
+
+        Returns:
+            dict: Parsed vector-map fields in the canonical geometry format.
+        """
         key = str(map_path)
         if key not in self._map_cache:
             with open(map_path, "r") as f:
@@ -729,10 +716,23 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
         return self._map_cache[key]
 
     def _parse_map_json(self, data):
-        """Parse the AV2 map JSON into the unified map geometry schema."""
+        """Convert native AV2 map JSON into canonical vector geometry.
+
+        Args:
+            data (dict): Decoded AV2 map JSON containing lane segments,
+                pedestrian crossings, and drivable areas.
+
+        Returns:
+            dict: Canonical `lanes`, `polygons`, and `polylines` fields.
+        """
         lanes = []
         for lane_id, lane in (data.get("lane_segments") or {}).items():
-            centerline = self._points_to_xy(lane.get("centerline"))
+            left_boundary = self._points_to_xy(lane.get("left_lane_boundary"))
+            right_boundary = self._points_to_xy(lane.get("right_lane_boundary"))
+            centerline = self._centerline_from_boundaries(
+                left_boundary,
+                right_boundary,
+            )
             if centerline.shape[0] < 2:
                 continue
             lanes.append({
@@ -770,9 +770,42 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
 
         return {"lanes": lanes, "polygons": polygons, "polylines": []}
 
+    def _centerline_from_boundaries(self, left_boundary, right_boundary):
+        """Derive an AV2 lane centerline from its left and right boundaries.
+
+        Args:
+            left_boundary (np.ndarray): Left boundary with shape `[L, 2]`.
+            right_boundary (np.ndarray): Right boundary with shape `[R, 2]`.
+
+        Returns:
+            np.ndarray: Midpoint centerline with shape `[C, 2]`, or an empty
+                array when either boundary is unavailable.
+        """
+        if left_boundary.shape[0] == 0 or right_boundary.shape[0] == 0:
+            return np.empty((0, 2), dtype=float)
+
+        if left_boundary.shape[0] == 1:
+            return (np.repeat(left_boundary, right_boundary.shape[0], axis=0)
+                    + right_boundary) / 2.0
+        if right_boundary.shape[0] == 1:
+            return (left_boundary
+                    + np.repeat(right_boundary, left_boundary.shape[0], axis=0)) / 2.0
+
+        left_points = resample_polyline(left_boundary, self.centerline_points)
+        right_points = resample_polyline(right_boundary, self.centerline_points)
+        return (left_points + right_points) / 2.0
+
     @staticmethod
     def _points_to_xy(points):
-        """Convert a list of {x, y, ...} points to an [N, 2] array."""
+        """Convert native AV2 point dictionaries into planar coordinates.
+
+        Args:
+            points (list[dict] or None): Native points containing `x` and `y`.
+
+        Returns:
+            np.ndarray: Coordinates with shape `[N, 2]`; empty when no valid
+                points are supplied.
+        """
         if not points:
             return np.empty((0, 2), dtype=float)
         return np.asarray(
@@ -786,7 +819,15 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
 
     @staticmethod
     def _closed_polygon(points):
-        """Close a polygon by repeating the first vertex; None if degenerate."""
+        """Close valid polygon geometry by repeating its first vertex.
+
+        Args:
+            points (array-like): Planar polygon vertices with shape `[N, 2]`.
+
+        Returns:
+            np.ndarray or None: Closed polygon coordinates, or None when fewer
+                than three valid vertices are provided.
+        """
         points = np.asarray(points, dtype=float)
         if points.ndim != 2 or points.shape[0] < 3:
             return None
@@ -794,44 +835,22 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
             points = np.vstack([points, points[0]])
         return points
 
-    @staticmethod
-    def _mean_lane_width(left_boundary, right_boundary):
-        """Estimate mean lane width from left/right boundary polylines."""
-        if left_boundary.shape[0] == 0 or right_boundary.shape[0] == 0:
-            return None
-        left_boundary = left_boundary[np.isfinite(left_boundary[:, :2]).all(axis=1)]
-        right_boundary = right_boundary[np.isfinite(right_boundary[:, :2]).all(axis=1)]
-        if left_boundary.shape[0] == 0 or right_boundary.shape[0] == 0:
-            return None
-        count = max(left_boundary.shape[0], right_boundary.shape[0], 2)
-        left = Argoverse2Dataset._resample_boundary(left_boundary[:, :2], count)
-        right = Argoverse2Dataset._resample_boundary(right_boundary[:, :2], count)
-        distances = np.linalg.norm(left - right, axis=1)
-        return float(np.mean(distances)) if distances.size else None
-
-    @staticmethod
-    def _resample_boundary(points, count):
-        """Resample a polyline to `count` evenly spaced points by arc length."""
-        points = np.asarray(points, dtype=float)
-        if points.shape[0] == 1:
-            return np.repeat(points, int(count), axis=0)
-        deltas = np.linalg.norm(points[1:] - points[:-1], axis=1)
-        cumulative = np.concatenate([[0.0], np.cumsum(deltas)])
-        total = float(cumulative[-1])
-        if total <= 1e-9:
-            return np.repeat(points[:1], int(count), axis=0)
-        targets = np.linspace(0.0, total, int(count))
-        xs = np.interp(targets, cumulative, points[:, 0])
-        ys = np.interp(targets, cumulative, points[:, 1])
-        return np.stack([xs, ys], axis=1)
-
     def _within_radius(self, points, center):
-        """Return whether any point lies within the coarse scenario map bound."""
+        """Check whether geometry intersects the configured local-map radius.
+
+        Args:
+            points (array-like): Geometry coordinates with shape `[N, D]`.
+            center (np.ndarray): Planar map-center coordinates.
+
+        Returns:
+            bool: True when at least one geometry point lies within
+                `map_radius` of the center.
+        """
         points = np.asarray(points, dtype=float)
         if points.ndim != 2 or points.shape[0] == 0:
             return False
         distances = np.linalg.norm(points[:, :2] - center[None, :2], axis=1)
-        return bool(np.min(distances) <= self.COARSE_MAP_RADIUS_METERS)
+        return bool(np.min(distances) <= self.map_radius)
 
     # ------------------------------------------------------------------ #
     # Dataset protocol                                                   #
@@ -849,5 +868,4 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
         """
         sample_ref = self.samples[index]
         columns = self._read_parquet_columns(sample_ref["parquet_path"])
-        sample = self._build_sample(sample_ref, columns)
-        return self._apply_trajectory_tags(sample)
+        return self._build_sample(sample_ref, columns)

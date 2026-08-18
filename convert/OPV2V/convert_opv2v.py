@@ -26,8 +26,8 @@ test keep every CAV's observed objects for faithful exploration/evaluation.
 
     Each CAV scenario keeps its own ego (from `true_ego_pos`) and its own sensor
     metadata (cameras + lidar path + lidar pose). Every agent is emitted as a
-    target. Raw classes are passed through as-is; the dataset maps them to the
-    canonical vocabulary at read time.
+    target. The converter maps raw classes to the canonical TrajZoo vocabulary
+    and preserves each original class under object metadata.
 
 Output conforms to `trajzoo_v1`: dataset -> scenarios -> scenes -> objects, with
 kinematics under `state` for both ego and objects.
@@ -36,16 +36,23 @@ kinematics under `state` for both ego and objects.
 import argparse
 import math
 import pickle
+import sys
 from pathlib import Path
 
+import numpy as np
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from utils.categories import to_canonical
 
 
 CAMERA_SENSORS = ("camera0", "camera1", "camera2", "camera3")
 DEFAULT_FPS = 10.0
-DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent / "converted"
+OUTPUT_DIR = Path(__file__).resolve().parent / "tmp"
 FORMAT = "trajzoo_v1"
 DATASET_NAME = "opv2v"
+SUPPORTED_SPLITS = ("train", "validate", "test")
 
 
 def read_yaml(path):
@@ -67,6 +74,62 @@ def numeric_sort_key(path):
         return 1, path.stem
 
 
+def frame_id(frame_stem):
+    """
+    Parse the numeric OPV2V frame identifier used for temporal alignment.
+
+    Args:
+        frame_stem (str): Frame filename stem, such as `000042`.
+
+    Returns:
+        int: Numeric frame identifier.
+
+    Raises:
+        ValueError: If the frame stem is not numeric.
+    """
+    try:
+        return int(frame_stem)
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            f"OPV2V frame filename must have a numeric stem, got "
+            f"{frame_stem!r}."
+        ) from error
+
+
+def rotation_matrix(roll_deg, yaw_deg, pitch_deg):
+    """
+    Build the OPV2V vehicle rotation matrix from Euler angles in degrees.
+
+    Args:
+        roll_deg (float): Roll angle in degrees.
+        yaw_deg (float): Yaw angle in degrees.
+        pitch_deg (float): Pitch angle in degrees.
+
+    Returns:
+        np.ndarray: Rotation matrix with shape [3, 3].
+    """
+    roll, yaw, pitch = map(
+        math.radians,
+        (float(roll_deg), float(yaw_deg), float(pitch_deg)),
+    )
+    cr, sr = math.cos(roll), math.sin(roll)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    rotation_x = np.asarray(
+        [[1, 0, 0], [0, cr, -sr], [0, sr, cr]],
+        dtype=float,
+    )
+    rotation_y = np.asarray(
+        [[cp, 0, sp], [0, 1, 0], [-sp, 0, cp]],
+        dtype=float,
+    )
+    rotation_z = np.asarray(
+        [[cy, -sy, 0], [sy, cy, 0], [0, 0, 1]],
+        dtype=float,
+    )
+    return rotation_z @ rotation_y @ rotation_x
+
+
 def build_object(obj_id, vehicle):
     """
     Build one trajzoo_v1 object from an OPV2V vehicle entry.
@@ -79,36 +142,56 @@ def build_object(obj_id, vehicle):
     Returns:
         dict: A trajzoo_v1 object with kinematics under `state`.
     """
-    x, y, z = map(float, vehicle["location"])
-    _, yaw_deg, _ = map(float, vehicle["angle"])
+    location = np.asarray(vehicle["location"], dtype=float).reshape(3)
+    roll_deg, yaw_deg, pitch_deg = map(float, vehicle["angle"])
     yaw = math.radians(yaw_deg)
-    speed = float(vehicle.get("speed", 0.0))
+    speed_mps = float(vehicle.get("speed", 0.0)) / 3.6
+
+    bbox_center = location.copy()
+    center_offset = vehicle.get("center")
+    if center_offset is not None:
+        center_offset = np.asarray(center_offset, dtype=float).reshape(3)
+        # OPV2V stores the local vector from the bounding-box center to the
+        # vehicle's frontal-axis origin, so subtract it from the actor pose.
+        bbox_center -= rotation_matrix(
+            roll_deg,
+            yaw_deg,
+            pitch_deg,
+        ) @ center_offset
 
     extent = vehicle.get("extent")
     bbox = None
-    z_center = z
     if extent is not None:
-        z_center = z + float(extent[2])
+        extent = np.asarray(extent, dtype=float).reshape(3)
+        if center_offset is None:
+            bbox_center[2] += extent[2]
         # OPV2V extent is a half-size; double it for full length/width/height.
         bbox = [
-            x, y, z_center,
-            2.0 * float(extent[0]),   # length
-            2.0 * float(extent[1]),   # width
-            2.0 * float(extent[2]),   # height
+            *bbox_center.tolist(),
+            2.0 * extent[0],   # length
+            2.0 * extent[1],   # width
+            2.0 * extent[2],   # height
         ]
 
+    raw_class = "vehicle"
     return {
         "track_id": str(obj_id),
-        "agent_class": "vehicle",     # OPV2V agents are vehicles (raw label)
+        "agent_class": to_canonical(raw_class, DATASET_NAME),
         "target_agent": True,
         "use_as_context": True,
         "use_as_past": True,
         "state": {
-            "center": [x, y],
+            "center": bbox_center[:2].tolist(),
             "heading": yaw,
-            "velocity": [speed * math.cos(yaw), speed * math.sin(yaw)],
+            "velocity": [
+                speed_mps * math.cos(yaw),
+                speed_mps * math.sin(yaw),
+            ],
             "bbox": bbox,
-            "z": z_center,
+            "z": float(bbox_center[2]),
+        },
+        "metadata": {
+            "raw_class": raw_class,
         },
     }
 
@@ -120,24 +203,117 @@ def build_ego_state(frame_yaml):
         return None
     x, y, z, _, yaw_deg, _ = ego_pos
     yaw = math.radians(float(yaw_deg))
-    speed = float(frame_yaml.get("ego_speed", 0.0))
+    speed_mps = float(frame_yaml.get("ego_speed", 0.0)) / 3.6
     return {
         "state": {
             "center": [float(x), float(y)],
             "heading": yaw,
-            "velocity": [speed * math.cos(yaw), speed * math.sin(yaw)],
+            "velocity": [
+                speed_mps * math.cos(yaw),
+                speed_mps * math.sin(yaw),
+            ],
             "z": float(z),
         }
     }
 
 
+def _matrix(value, shape):
+    """
+    Convert a raw calibration value into a finite matrix of the requested shape.
+
+    Args:
+        value: Raw nested or flattened matrix value.
+        shape (tuple[int, int]): Required matrix shape.
+
+    Returns:
+        np.ndarray or None: Converted matrix, or None when unavailable/invalid.
+    """
+    if value is None:
+        return None
+    try:
+        matrix = np.asarray(value, dtype=float).reshape(shape)
+    except (TypeError, ValueError):
+        return None
+    return matrix if np.isfinite(matrix).all() else None
+
+
+def _pose_matrix(values):
+    """
+    Build a 4x4 transform from [x, y, z, roll, yaw, pitch] in degrees.
+
+    Args:
+        values (Sequence[float] or None): Six-degree-of-freedom pose.
+
+    Returns:
+        np.ndarray or None: Homogeneous transform, or None for invalid input.
+    """
+    matrix = _matrix(values, (4, 4))
+    if matrix is not None:
+        return matrix
+    if values is None or len(values) < 6:
+        return None
+    try:
+        x, y, z, roll, yaw, pitch = [float(value) for value in values[:6]]
+    except (TypeError, ValueError):
+        return None
+    transform = np.eye(4, dtype=float)
+    transform[:3, :3] = rotation_matrix(roll, yaw, pitch)
+    transform[:3, 3] = [x, y, z]
+    return transform
+
+
 def build_sensors_data(cav_dir, frame_stem, camera_sensors, frame_yaml):
-    """Build the sensor metadata (cameras + lidar path/pose) for one CAV frame."""
-    images = {camera: str(cav_dir / f"{frame_stem}_{camera}.png") for camera in camera_sensors}
+    """
+    Build ordered sensor paths and available OPV2V calibration matrices.
+
+    Args:
+        cav_dir (Path): Directory containing one CAV's frame files.
+        frame_stem (str): Current frame file stem.
+        camera_sensors (Sequence[str]): Camera names in canonical list order.
+        frame_yaml (dict): Parsed OPV2V frame metadata.
+
+    Returns:
+        dict: Canonical sensor paths and calibration payload.
+    """
+    images = [
+        str(cav_dir / f"{frame_stem}_{camera}.png")
+        for camera in camera_sensors
+    ]
+    lidar_to_world = _pose_matrix(frame_yaml.get("lidar_pose"))
+    camera_to_lidar = []
+    camera_intrinsics = []
+    for camera in camera_sensors:
+        camera_data = frame_yaml.get(camera) or {}
+        camera_to_lidar.append(
+            None
+            if (matrix := _matrix(camera_data.get("extrinsic"), (4, 4))) is None
+            else matrix.tolist()
+        )
+        camera_intrinsics.append(
+            None
+            if (matrix := _matrix(camera_data.get("intrinsic"), (3, 3))) is None
+            else matrix.tolist()
+        )
+
+    has_calibration = (
+        lidar_to_world is not None
+        or any(matrix is not None for matrix in camera_to_lidar)
+        or any(matrix is not None for matrix in camera_intrinsics)
+    )
     return {
         "images": images,
         "lidar": str(cav_dir / f"{frame_stem}.pcd"),
-        "lidar_pose": frame_yaml.get("lidar_pose"),
+        "calibration": (
+            {
+                "lidar_to_world": (
+                    lidar_to_world.tolist() if lidar_to_world is not None else None
+                ),
+                "camera_to_lidar": camera_to_lidar,
+                "camera_intrinsics": camera_intrinsics,
+            }
+            if has_calibration
+            else None
+        ),
     }
 
 
@@ -147,7 +323,7 @@ def cav_frames(cav_dir):
     return {path.stem: path for path in yaml_files}
 
 
-def convert_scenario(scenario_dir, camera_sensors, deduplicate=True):
+def convert_scenario(scenario_dir, camera_sensors, fps, deduplicate=True):
     """
     Convert one raw OPV2V scenario into one trajzoo_v1 scenario per CAV.
 
@@ -158,6 +334,7 @@ def convert_scenario(scenario_dir, camera_sensors, deduplicate=True):
     Args:
         scenario_dir (Path): The raw scenario directory (contains CAV folders).
         camera_sensors (tuple[str]): Camera channel names.
+        fps (float): Frequency represented by consecutive converted scenes.
         deduplicate (bool): If True, deduplicate cross-CAV objects per frame.
 
     Returns:
@@ -174,8 +351,16 @@ def convert_scenario(scenario_dir, camera_sensors, deduplicate=True):
 
     scenarios = []
     for cav_dir, frame_map in zip(cav_dirs, frames_by_cav):
+        frame_stems = sorted(
+            frame_map,
+            key=lambda stem: numeric_sort_key(Path(stem)),
+        )
+        if not frame_stems:
+            continue
+        first_frame_id = frame_id(frame_stems[0])
         scenes = []
-        for scene_index, frame_stem in enumerate(sorted(frame_map, key=lambda s: numeric_sort_key(Path(s)))):
+        for frame_stem in frame_stems:
+            current_frame_id = frame_id(frame_stem)
             frame_yaml = read_yaml(frame_map[frame_stem])
             covered = covered_ids_by_frame.setdefault(frame_stem, set())
 
@@ -191,10 +376,13 @@ def convert_scenario(scenario_dir, camera_sensors, deduplicate=True):
 
             scenes.append({
                 "scene_id": str(frame_stem),
+                "timestamp_seconds": (
+                    current_frame_id - first_frame_id
+                ) / float(fps),
                 "ego_state": build_ego_state(frame_yaml),
                 "sensors_data": build_sensors_data(cav_dir, frame_stem, camera_sensors, frame_yaml),
                 "map_data": None,
-                "metadata": {"scene_index": scene_index},
+                "metadata": {"frame_id": current_frame_id},
                 "objects": objects,
             })
 
@@ -203,7 +391,7 @@ def convert_scenario(scenario_dir, camera_sensors, deduplicate=True):
     return scenarios
 
 
-def convert_split(dataset_root, output_dir, split, fps=DEFAULT_FPS, camera_sensors=CAMERA_SENSORS):
+def convert_split(dataset_root, split, fps=DEFAULT_FPS, camera_sensors=CAMERA_SENSORS):
     """Convert one OPV2V split to a `trajzoo_v1` pickle."""
     split_dir = Path(dataset_root).expanduser().resolve() / split
     if not split_dir.is_dir():
@@ -213,13 +401,17 @@ def convert_split(dataset_root, output_dir, split, fps=DEFAULT_FPS, camera_senso
     scenarios = []
     deduplicate = split == "train"
     for scenario_dir in sorted(path for path in split_dir.iterdir() if path.is_dir()):
-        for scenario in convert_scenario(scenario_dir, camera_sensors, deduplicate=deduplicate):
+        for scenario in convert_scenario(
+            scenario_dir,
+            camera_sensors,
+            fps,
+            deduplicate=deduplicate,
+        ):
             scenarios.append(scenario)
             print(f"[ok] {split}/{scenario['scenario_id']} ({len(scenario['scenes'])} scenes)")
 
-    output_dir = Path(output_dir).expanduser().resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
-    output_path = output_dir / f"{split}.pkl"
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    output_path = OUTPUT_DIR / f"{split}.pkl"
 
     data = {
         "format": FORMAT,
@@ -238,8 +430,17 @@ def convert_split(dataset_root, output_dir, split, fps=DEFAULT_FPS, camera_senso
 def build_args():
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(description="Convert raw OPV2V to the TrajZoo trajzoo_v1 format.")
-    parser.add_argument("dataset_root", type=str, help="Path containing OPV2V train/valid/test folders.")
-    parser.add_argument("--splits", nargs="+", default=["train", "valid", "test"])
+    parser.add_argument(
+        "dataset_root",
+        type=str,
+        help="Path containing OPV2V train/validate/test folders.",
+    )
+    parser.add_argument(
+        "--splits",
+        nargs="+",
+        choices=SUPPORTED_SPLITS,
+        default=list(SUPPORTED_SPLITS),
+    )
     parser.add_argument("--fps", type=float, default=DEFAULT_FPS)
     parser.add_argument("--camera_sensors", nargs="+", default=list(CAMERA_SENSORS))
     return parser.parse_args()
@@ -250,7 +451,6 @@ if __name__ == "__main__":
     for split_name in args.splits:
         convert_split(
             dataset_root=args.dataset_root,
-            output_dir=DEFAULT_OUTPUT_DIR,
             split=split_name,
             fps=args.fps,
             camera_sensors=tuple(args.camera_sensors),

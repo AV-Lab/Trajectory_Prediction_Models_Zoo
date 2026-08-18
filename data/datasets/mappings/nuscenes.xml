@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<class_mapping dataset="nuscenes">
+  <class raw="animal" canonical="unknown"/>
+  <class raw="human.pedestrian.adult" canonical="pedestrian"/>
+  <class raw="human.pedestrian.child" canonical="pedestrian"/>
+  <class raw="human.pedestrian.construction_worker" canonical="pedestrian"/>
+  <class raw="human.pedestrian.personal_mobility" canonical="pedestrian"/>
+  <class raw="human.pedestrian.police_officer" canonical="pedestrian"/>
+  <class raw="human.pedestrian.stroller" canonical="pedestrian"/>
+  <class raw="human.pedestrian.wheelchair" canonical="pedestrian"/>
+  <class raw="movable_object.barrier" canonical="unknown"/>
+  <class raw="movable_object.debris" canonical="unknown"/>
+  <class raw="movable_object.pushable_pullable" canonical="unknown"/>
+  <class raw="movable_object.trafficcone" canonical="unknown"/>
+  <class raw="static_object.bicycle_rack" canonical="unknown"/>
+  <class raw="vehicle.bicycle" canonical="cyclist"/>
+  <class raw="vehicle.bus.bendy" canonical="vehicle"/>
+  <class raw="vehicle.bus.rigid" canonical="vehicle"/>
+  <class raw="vehicle.car" canonical="vehicle"/>
+  <class raw="vehicle.construction" canonical="vehicle"/>
+  <class raw="vehicle.emergency.ambulance" canonical="vehicle"/>
+  <class raw="vehicle.emergency.police" canonical="vehicle"/>
+  <class raw="vehicle.motorcycle" canonical="motorcyclist"/>
+  <class raw="vehicle.trailer" canonical="vehicle"/>
+  <class raw="vehicle.truck" canonical="vehicle"/>
+</class_mapping>

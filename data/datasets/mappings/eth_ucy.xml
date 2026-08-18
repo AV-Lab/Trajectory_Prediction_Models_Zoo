@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<class_mapping dataset="eth_ucy">
+  <class raw="pedestrian" canonical="pedestrian"/>
+</class_mapping>

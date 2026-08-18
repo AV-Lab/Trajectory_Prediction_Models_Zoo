@@ -8,29 +8,37 @@ from collections import OrderedDict
 from pathlib import Path
 
 from .base_dataset import BaseTrajectoryDataset
-from .categories import to_canonical
+from utils.cache import get_lru, put_lru
+from utils.categories import to_canonical
 
 
-DATASET_NAME = "waymo"
-DEFAULT_FPS = 10.0
-WAYMO_PROTO_INSTALL_COMMAND = "python -m pip install --no-deps waymo-open-dataset-tf-2-12-0"
-
-# Split -> raw layout. sequence_len is the number of scenes (timesteps) per
-# scenario and is fixed by the dataset, but windowing still reads the actual
-# per-scenario step count so shorter/variable scenarios are handled safely.
+# Split -> raw Waymo Motion layout.
 SPLIT_INFO = {
-    "train": {"dir": "scenario/training_20s", "pattern": "training_20s.tfrecord-*", "has_future": True},
-    "training": {"dir": "training", "pattern": "training.tfrecord-*", "has_future": True},
-    "training_20s": {"dir": "scenario/training_20s", "pattern": "training_20s.tfrecord-*", "has_future": True},
-    "val": {"dir": "scenario/validation", "pattern": "validation.tfrecord-*", "has_future": True},
-    "valid": {"dir": "scenario/validation", "pattern": "validation.tfrecord-*", "has_future": True},
-    "validation": {"dir": "scenario/validation", "pattern": "validation.tfrecord-*", "has_future": True},
-    "test": {"dir": "scenario/testing", "pattern": "testing.tfrecord-*", "has_future": False},
-    "testing": {"dir": "scenario/testing", "pattern": "testing.tfrecord-*", "has_future": False},
+    "train_9s": {
+        "dir": "training",
+        "pattern": "training.tfrecord-*",
+        "has_future": True,
+        "indexing": "official",
+    },
+    "train_20s": {
+        "dir": "scenario/training_20s",
+        "pattern": "training_20s.tfrecord-*",
+        "has_future": True,
+        "indexing": "windowed",
+    },
+    "val": {
+        "dir": "scenario/validation",
+        "pattern": "validation.tfrecord-*",
+        "has_future": True,
+        "indexing": "official",
+    },
+    "test": {
+        "dir": "scenario/testing",
+        "pattern": "testing.tfrecord-*",
+        "has_future": False,
+        "indexing": "official",
+    },
 }
-TRAIN_TARGET_FALLBACK_SPLITS = {"train", "training", "training_20s"}
-
-
 def load_scenario_pb2():
     """
     Import the Waymo scenario protobuf module.
@@ -48,8 +56,8 @@ def load_scenario_pb2():
         from waymo_open_dataset.protos import scenario_pb2
     except ImportError as exc:
         raise ImportError(
-            "WaymoMotionDataset requires the official Waymo Open Dataset protobufs. "
-            f"Install them with:\n  {WAYMO_PROTO_INSTALL_COMMAND}"
+            "WaymoMotionDataset requires the "
+            "'waymo-open-dataset-tf-2-12-0' package."
         ) from exc
     return scenario_pb2
 
@@ -109,17 +117,39 @@ def read_tfrecord_record(path, offset):
         data = f.read(length)
         if len(data) != length:
             raise ValueError(f"Truncated TFRecord payload in {path} at offset {offset}")
-        f.read(4)  # trailing CRC, unused
+        trailing_crc = f.read(4)
+        if len(trailing_crc) != 4:
+            raise ValueError(
+                f"Truncated TFRecord footer in {path} at offset {offset}"
+            )
         return data
 
 
 def object_velocity(state):
-    """Return [vx, vy] from an object state proto."""
-    return [float(getattr(state, "velocity_x", 0.0)), float(getattr(state, "velocity_y", 0.0))]
+    """Return planar velocity from a Waymo object state.
+
+    Args:
+        state: Waymo object-state proto.
+
+    Returns:
+        list[float]: Velocity as `[vx, vy]`.
+    """
+    return [
+        float(getattr(state, "velocity_x", 0.0)),
+        float(getattr(state, "velocity_y", 0.0)),
+    ]
 
 
 def point_xy(point):
-    """Return [x, y] from a map point proto, or None if non-finite."""
+    """Convert one finite Waymo map point to planar coordinates.
+
+    Args:
+        point: Waymo map-point proto or None.
+
+    Returns:
+        list[float] or None: Point as `[x, y]`, or None when unavailable or
+            non-finite.
+    """
     if point is None:
         return None
     x = float(getattr(point, "x", 0.0))
@@ -130,7 +160,14 @@ def point_xy(point):
 
 
 def points_from_proto(points):
-    """Convert a repeated map point proto into a list of [x, y]."""
+    """Convert repeated Waymo map points to finite planar coordinates.
+
+    Args:
+        points: Iterable of Waymo map-point protos.
+
+    Returns:
+        list[list[float]]: Finite points represented as `[x, y]`.
+    """
     out = []
     for point in points:
         xy = point_xy(point)
@@ -162,24 +199,25 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
 
     Reads Scenario protobufs directly from TFRecord shards (indexed by byte
     offset for lazy random access) and maps them to the TrajZoo unified sample
-    contract. Scenarios have a per-file step count that is read from the proto,
-    so window centers are computed per scenario.
+    contract. The 20-second training split produces sliding temporal windows.
+    The 9-second training, validation, and test splits produce one sample at
+    Waymo's `current_time_index` and use the associated `tracks_to_predict` list.
 
     Agent handling
     --------------
     Every track in a Waymo scenario is a dynamic agent (Waymo does not store
-    static infrastructure as tracks), so all tracks are emitted; none are
-    dropped as static. Each agent's class is mapped to the shared canonical
-    vocabulary via `to_canonical`; Waymo's TYPE_OTHER / TYPE_UNKNOWN resolve to
+    static infrastructure as tracks), so no track is dropped merely because of
+    its class. Tracks that lack the configured consecutive observation history
+    are omitted. Each retained agent's class is mapped to the shared canonical
+    vocabulary via `to_canonical`; Waymo's TYPE_OTHER / TYPE_UNSET resolve to
     "unknown" but are still emitted. The dataset-native type is preserved in
     metadata as `raw_class`.
 
     Agent flags follow the same convention as the other datasets. When Waymo
-    provides official targets, they are the tracks in the scenario's
-    `tracks_to_predict` list. Some training shards leave that list empty; for
-    those training-only samples, all valid non-SDC agents become training
-    targets. Every emitted agent has verified past and is usable as context;
-    ``target_agent`` independently controls future supervision:
+    provides official targets, they are used by the 9-second training,
+    validation, and test splits. The 20-second training split instead uses all
+    valid non-SDC agents. Every emitted agent has verified past and is usable as
+    context; ``target_agent`` independently controls future supervision:
 
         target agent         : target_agent=True,  use_as_context=True,  use_as_past=True
         non-target agent     : target_agent=False, use_as_context=True,  use_as_past=True
@@ -197,30 +235,40 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
     def __init__(
         self,
         root,
+        category_mapping,
         split,
         obs_len,
         pred_len,
-        scenario_ids,
+        native_fps,
+        min_obs_len,
+        min_pred_len,
+        sliding_window,
+        sample_fraction,
+        sample_seed,
         max_scenarios,
         load_map,
         scenario_cache_size,
-        **kwargs,
     ):
         """
         Index a Waymo Motion split for lazy reading.
 
         Args:
             root (str or Path): Dataset root (contains the scenario/ folders).
-            split (str): One of the keys in SPLIT_INFO (e.g. "train", "val",
-                "test").
+            category_mapping (str): XML category-mapping filename stem.
+            split (str): One of `train_9s`, `train_20s`, `val`, or `test`.
             obs_len (int): Full observation length in scenes (see base class).
             pred_len (int): Prediction horizon in scenes (see base class).
-            scenario_ids (Iterable[str] or None): Restrict to these scenario ids.
+            native_fps (float): Frequency of native trajectory states.
+            min_obs_len (int): Minimum accepted observation length.
+            min_pred_len (int): Minimum accepted future length.
+            sliding_window (int): Stride between 20-second training anchors;
+                must be 1 for official-anchor splits.
+            sample_fraction (float): Deterministic fraction of scenarios retained.
+            sample_seed (int): Seed used for deterministic scenario subsampling.
             max_scenarios (int or None): Optional cap on indexed scenarios.
-            load_map (bool): If True, attach map data (carried as-is for now).
+            load_map (bool): If True, convert and attach Waymo vector-map data.
             scenario_cache_size (int): Number of parsed scenarios to keep in an
                 LRU cache (speeds up repeated access to the same scenario).
-            **kwargs: Forwarded to `BaseTrajectoryDataset`.
 
         Returns:
             None
@@ -229,18 +277,26 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
             ValueError: If `split` is unknown.
             FileNotFoundError: If the split directory or shards are missing.
         """
-        super().__init__(obs_len=obs_len, pred_len=pred_len, **kwargs)
+        super().__init__(
+            obs_len=obs_len,
+            pred_len=pred_len,
+            native_fps=native_fps,
+            sample_fps=native_fps,
+            min_obs_len=min_obs_len,
+            min_pred_len=min_pred_len,
+            sliding_window=sliding_window,
+            sample_fraction=sample_fraction,
+            sample_seed=sample_seed,
+        )
 
         self.split = split.lower()
         self.root = Path(root).expanduser()
+        self.category_mapping = str(category_mapping)
         self.load_map = bool(load_map)
         self.max_scenarios = (
             None if max_scenarios is None else int(max_scenarios)
         )
-        self.scenario_cache_size = max(
-            0,
-            int(scenario_cache_size or 0),
-        )
+        self.scenario_cache_size = int(scenario_cache_size)
         self._validate_parameters()
 
         self.split_info = self.SPLIT_INFO[self.split]
@@ -250,7 +306,7 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
         self._scenario_cache = OrderedDict()
 
         self.tfrecord_paths = self._resolve_tfrecord_paths()
-        self.samples = self._build_index(scenario_ids)
+        self.samples = self._build_index()
 
     def _validate_parameters(self):
         """Validate configured Waymo parameters.
@@ -266,6 +322,16 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
             raise ValueError(f"Unknown Waymo Motion split: {self.split}")
         if self.max_scenarios is not None and self.max_scenarios <= 0:
             raise ValueError("max_scenarios must be positive.")
+        if self.scenario_cache_size <= 0:
+            raise ValueError("scenario_cache_size must be positive.")
+        if (
+            self.SPLIT_INFO[self.split]["indexing"] == "official"
+            and self.sliding_window != 1
+        ):
+            raise ValueError(
+                f"Waymo split {self.split!r} uses one official anchor per "
+                "scenario; sliding_window must be 1."
+            )
 
     # ------------------------------------------------------------------ #
     # Shard resolution and indexing                                      #
@@ -317,32 +383,34 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
             )
         return paths
 
-    def _build_index(self, scenario_ids):
+    def _build_index(self):
         """
-        Build the lazy sample index: one reference per (scenario, window center).
+        Build lazy temporal-window references for retained Waymo scenarios.
 
-        Each scenario is parsed once here to read its step count (needed for
-        windowing) and, when filtering, its id.
+        Scenarios are parsed once to obtain their identifier and length.
+        `train_20s` indexes every valid temporal window; all other splits index
+        only `scenario.current_time_index`.
 
         Args:
-            scenario_ids (Iterable[str] or None): Restrict to these scenario ids,
-                or None for all scenarios.
+            None.
 
         Returns:
-            list[dict]: Sample references with "path", "offset", "scenario_id",
-                and "current_index".
+            list[dict]: References containing TFRecord location, scenario
+                identity, and current index.
         """
-        wanted_ids = {str(s) for s in scenario_ids} if scenario_ids is not None else None
         early_limit = self.max_scenarios if self.sample_fraction >= 1.0 else None
 
         refs = []
         for path in self.tfrecord_paths:
             for offset in iter_tfrecord_offsets(path):
                 scenario = self._load_scenario(path, offset)
-                scenario_id = str(scenario.scenario_id)
-                if wanted_ids is not None and scenario_id not in wanted_ids:
-                    continue
-                refs.append((path, offset, scenario_id, scenario_num_steps(scenario)))
+                refs.append((
+                    path,
+                    int(offset),
+                    str(scenario.scenario_id),
+                    scenario_num_steps(scenario),
+                    int(scenario.current_time_index),
+                ))
                 if early_limit is not None and len(refs) >= early_limit:
                     break
             if early_limit is not None and len(refs) >= early_limit:
@@ -351,33 +419,64 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
         refs = self.select_fraction(refs)
         if self.max_scenarios is not None:
             refs = refs[: self.max_scenarios]
-
         samples = []
-        for path, offset, scenario_id, num_steps in refs:
-            for current_index in self._scene_window_centers(num_steps):
+        for path, offset, scenario_id, num_steps, official_index in refs:
+            current_indices = self._scenario_current_indices(
+                scenario_id,
+                num_steps,
+                official_index,
+            )
+
+            for current_index in current_indices:
                 samples.append({
                     "path": path,
-                    "offset": int(offset),
+                    "offset": offset,
                     "scenario_id": scenario_id,
+                    "scene_id": str(current_index),
                     "current_index": current_index,
                 })
         return samples
 
-    def _scene_window_centers(self, num_scenes):
-        """
-        Window-center indices for a scenario of `num_scenes` scenes.
+    def _scenario_current_indices(self, scenario_id, num_steps, official_index):
+        """Return sample anchors required by the selected Waymo split.
 
         Args:
-            num_scenes (int): Number of scenes in the scenario.
+            scenario_id (str): Scenario identifier used in validation errors.
+            num_steps (int): Number of trajectory states in the scenario.
+            official_index (int): Waymo `current_time_index`.
 
         Returns:
-            list[int]: Valid current-scene indices.
+            list[int]: Sliding anchors for `train_20s`, otherwise the single
+                official anchor.
+
+        Raises:
+            ValueError: If an official split cannot satisfy the configured
+                observation or future requirements at `current_time_index`.
         """
-        if self.has_future:
-            return self.window_current_indices(num_scenes)
-        if num_scenes < self.sample_obs_len:
-            return []
-        return list(range(self.num_past, num_scenes, self.sliding_window))
+        if self.split_info["indexing"] == "windowed":
+            return self.current_scene_indices(num_steps)
+
+        if official_index < 0 or official_index >= num_steps:
+            raise ValueError(
+                f"Waymo scenario {scenario_id!r} has invalid "
+                f"current_time_index={official_index} for {num_steps} scenes."
+            )
+        if self.past_scene_indices(official_index) is None:
+            raise ValueError(
+                f"Waymo scenario {scenario_id!r} cannot provide "
+                f"required_obs_len={self.required_obs_len} at "
+                f"current_time_index={official_index}."
+            )
+        if (
+            self.has_future
+            and self.future_scene_indices(num_steps, official_index) is None
+        ):
+            raise ValueError(
+                f"Waymo scenario {scenario_id!r} cannot provide "
+                f"required_pred_len={self.required_pred_len} at "
+                f"current_time_index={official_index}."
+            )
+        return [official_index]
 
     # ------------------------------------------------------------------ #
     # Scenario loading (LRU cached)                                      #
@@ -395,17 +494,18 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
             Scenario: The parsed Waymo Scenario proto.
         """
         key = (str(path), int(offset))
-        cached = self._scenario_cache.get(key)
+        cached = get_lru(self._scenario_cache, key)
         if cached is not None:
-            self._scenario_cache.move_to_end(key)
             return cached
 
         scenario = self.scenario_pb2.Scenario()
         scenario.ParseFromString(read_tfrecord_record(path, offset))
-        if self.scenario_cache_size > 0:
-            self._scenario_cache[key] = scenario
-            while len(self._scenario_cache) > self.scenario_cache_size:
-                self._scenario_cache.popitem(last=False)
+        put_lru(
+            self._scenario_cache,
+            key,
+            scenario,
+            self.scenario_cache_size,
+        )
         return scenario
 
     # ------------------------------------------------------------------ #
@@ -441,70 +541,152 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
         """
         return {int(t.track_index) for t in getattr(scenario, "tracks_to_predict", [])}
 
-    def _uses_train_target_fallback(self):
-        return self.split in TRAIN_TARGET_FALLBACK_SPLITS
+    def _consecutive_past_indices(self, track, past_idx, current_index):
+        """Return the valid history suffix required for one track.
 
-    def _train_fallback_target_indices(self, scenario, sdc_index, past_idx, current_index, future_idx):
+        Args:
+            track: Waymo track proto.
+            past_idx (list[int]): Candidate past-scene indices.
+            current_index (int): Current-scene index.
+
+        Returns:
+            list[int] or None: Consecutive past indices immediately before the
+                current state, or None when the current state is invalid or the
+                track does not satisfy `required_obs_len`.
         """
-        Return valid non-SDC training targets when Waymo omits tracks_to_predict.
+        if not self._state_valid(track, current_index):
+            return None
 
-        The fallback is intentionally train-only. Validation/test should keep
-        official Waymo target semantics so evaluation remains faithful.
+        kept_past = []
+        for index in reversed(past_idx):
+            if not self._state_valid(track, index):
+                break
+            kept_past.append(index)
+        kept_past.reverse()
+        if len(kept_past) + 1 < self.required_obs_len:
+            return None
+        return kept_past
+
+    def _valid_target_indices(
+        self,
+        scenario,
+        sdc_index,
+        past_idx,
+        current_index,
+        future_idx,
+    ):
+        """Return valid non-SDC targets for a general temporal anchor.
+
+        Args:
+            scenario: Waymo Scenario proto.
+            sdc_index (int): Index of the self-driving-car track.
+            past_idx (list[int]): Candidate past-state indices.
+            current_index (int): Current temporal anchor.
+            future_idx (list[int]): Candidate future-state indices.
+
+        Returns:
+            set[int]: Non-SDC track indices eligible for supervision.
         """
         target_indices = set()
-        required_idx = list(past_idx) + [current_index]
         for track_index, track in enumerate(scenario.tracks):
             if track_index == sdc_index:
                 continue
-            if not all(self._state_valid(track, index) for index in required_idx):
+            if self._consecutive_past_indices(
+                track,
+                past_idx,
+                current_index,
+            ) is None:
                 continue
-            if self.has_future and not any(self._state_valid(track, index) for index in future_idx):
+            if self.has_future and not any(
+                self._state_valid(track, index) for index in future_idx
+            ):
                 continue
             target_indices.add(track_index)
         return target_indices
 
     @staticmethod
     def _state_center(state):
-        """Return [x, y] from an object state proto."""
-        return [float(getattr(state, "center_x", 0.0)), float(getattr(state, "center_y", 0.0))]
+        """Return planar position from a Waymo object state.
+
+        Args:
+            state: Waymo object-state proto.
+
+        Returns:
+            list[float]: Position as `[x, y]`.
+        """
+        return [
+            float(getattr(state, "center_x", 0.0)),
+            float(getattr(state, "center_y", 0.0)),
+        ]
 
     @staticmethod
     def _state_valid(track, index):
-        """Return whether a track has a valid state at `index`."""
+        """Check whether a track contains a valid state at one index.
+
+        Args:
+            track: Waymo track proto.
+            index (int): State index.
+
+        Returns:
+            bool: True when the state exists and Waymo marks it valid.
+        """
         return 0 <= index < len(track.states) and bool(track.states[index].valid)
 
     def _build_sample(self, sample_ref):
         """
-        Build the output sample for one window of one scenario.
+        Build the canonical sample at one indexed temporal anchor.
 
         Args:
             sample_ref (dict): A sample reference (see `_build_index`).
 
         Returns:
             dict: The unified output sample.
+
+        Raises:
+            ValueError: If the indexed anchor is invalid or cannot satisfy the
+                configured observation or future requirements.
         """
         scenario = self._load_scenario(sample_ref["path"], sample_ref["offset"])
         num_scenes = scenario_num_steps(scenario)
-        current_index = sample_ref["current_index"]
+        current_index = int(sample_ref["current_index"])
 
-        past_idx = self.past_indices(current_index)
-        future_idx = self.future_indices(num_scenes, current_index) if self.has_future else []
+        if current_index < 0 or current_index >= num_scenes:
+            raise ValueError(
+                f"Waymo scenario {scenario.scenario_id!r} has invalid indexed "
+                f"current_index={current_index} for {num_scenes} scenes."
+            )
+
+        past_idx = self.past_scene_indices(current_index)
+        if past_idx is None:
+            raise ValueError(
+                f"Waymo scenario {scenario.scenario_id!r} cannot provide "
+                f"required_obs_len={self.required_obs_len} at "
+                f"current_index={current_index}."
+            )
+
+        future_idx = (
+            self.future_scene_indices(num_scenes, current_index)
+            if self.has_future
+            else []
+        )
         if self.has_future and future_idx is None:
-            future_idx = []
+            raise ValueError(
+                f"Waymo scenario {scenario.scenario_id!r} cannot provide "
+                f"required_pred_len={self.required_pred_len} at "
+                f"current_index={current_index}."
+            )
 
         sdc_index = int(getattr(scenario, "sdc_track_index", -1))
-        official_target_indices = self._target_track_indices(scenario)
-        target_indices = official_target_indices
-        target_source = "tracks_to_predict"
-        if not target_indices and self._uses_train_target_fallback():
-            target_indices = self._train_fallback_target_indices(
+        if self.split_info["indexing"] == "windowed":
+            target_indices = self._valid_target_indices(
                 scenario,
                 sdc_index,
                 past_idx,
                 current_index,
                 future_idx,
             )
-            target_source = "train_all_valid_non_sdc"
+        else:
+            target_indices = self._target_track_indices(scenario)
 
         objects = []
         for track_index, track in enumerate(scenario.tracks):
@@ -520,14 +702,17 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
             "scene_id": str(current_index),
             "ego_state": self._ego_state(scenario, current_index),
             "sensors_data": None,
-            "map_data": self._build_map_data(scenario) if self.load_map else None,
+            "map_data": (
+                self._build_map_data(scenario)
+                if self.load_map
+                else None
+            ),
             "metadata": {
-                "dataset": DATASET_NAME,
+                "dataset": "waymo",
                 "source_tfrecord": str(sample_ref["path"]),
                 "tfrecord_offset": int(sample_ref["offset"]),
                 "sdc_track_index": sdc_index,
-                "official_target_count": len(official_target_indices),
-                "target_source": target_source,
+                **self._sampling_metadata(),
             },
             "objects": objects,
         }
@@ -543,17 +728,21 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
             past_idx (list[int]): Past-scene indices (current excluded).
             current_index (int): Current-scene index.
             future_idx (list[int]): Candidate future-scene indices.
-            target_indices (set[int]): Official target track indices.
+            target_indices (set[int]): Selected target track indices.
 
         Returns:
             dict or None: The output object, or None if the track lacks a valid
-                past/current state. Future is truncated at the first invalid
-                state.
+                current state or does not satisfy `required_obs_len`. Past
+                retains the consecutive suffix immediately before current;
+                future is truncated at the first invalid state.
         """
-        # Past and current validity are mandatory.
-        for index in past_idx + [current_index]:
-            if not self._state_valid(track, index):
-                return None
+        kept_past = self._consecutive_past_indices(
+            track,
+            past_idx,
+            current_index,
+        )
+        if kept_past is None:
+            return None
 
         # Keep future up to the first invalid state.
         kept_future = []
@@ -563,18 +752,31 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
             kept_future.append(index)
 
         raw_class = self._agent_type_name(track.object_type)
-        target_agent = track_index in target_indices
+        target_agent = (
+            track_index in target_indices
+            and (
+                not self.has_future
+                or len(kept_future) >= self.required_pred_len
+            )
+        )
         current_state = track.states[current_index]
 
         return {
             "track_id": f"{scenario.scenario_id}#{track.id}",
-            "agent_class": to_canonical(raw_class, DATASET_NAME),
+            "agent_class": to_canonical(raw_class, self.category_mapping),
             "target_agent": target_agent,
             "use_as_context": True,        # every agent is usable as context
             "use_as_past": True,           # every emitted track has verified past
-            "past_traj": [self._state_center(track.states[i]) for i in past_idx],
-            "past_heading": [float(getattr(track.states[i], "heading", 0.0)) for i in past_idx],
-            "past_velocity": [object_velocity(track.states[i]) for i in past_idx],
+            "past_traj": [
+                self._state_center(track.states[i]) for i in kept_past
+            ],
+            "past_heading": [
+                float(getattr(track.states[i], "heading", 0.0))
+                for i in kept_past
+            ],
+            "past_velocity": [
+                object_velocity(track.states[i]) for i in kept_past
+            ],
             "current_state": {
                 "center": self._state_center(current_state),
                 "heading": float(getattr(current_state, "heading", 0.0)),
@@ -632,9 +834,60 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
     # Map handling                                                       #
     # ------------------------------------------------------------------ #
 
+    @staticmethod
+    def _primary_lane_neighbor(neighbors):
+        """Select the neighbor covering the longest part of a Waymo lane.
+
+        Args:
+            neighbors: Repeated Waymo lane-neighbor records.
+
+        Returns:
+            str or None: Selected neighboring lane identifier.
+        """
+        candidates = list(neighbors or [])
+        if not candidates:
+            return None
+        neighbor = max(
+            candidates,
+            key=lambda item: (
+                int(getattr(item, "self_end_index", 0))
+                - int(getattr(item, "self_start_index", 0))
+            ),
+        )
+        return str(neighbor.feature_id)
+
+    @staticmethod
+    def _stop_control_lane_ids(scenario):
+        """Collect lanes associated with static Waymo stop signs.
+
+        Args:
+            scenario: Waymo Scenario proto.
+
+        Returns:
+            set[str]: Stop-controlled lane identifiers.
+        """
+        lane_ids = set()
+        for feature in getattr(scenario, "map_features", []):
+            if feature.WhichOneof("feature_data") != "stop_sign":
+                continue
+            lane_ids.update(
+                str(lane_id)
+                for lane_id in getattr(feature.stop_sign, "lane", [])
+            )
+
+        return lane_ids
+
     def _build_map_data(self, scenario):
-        """Build the unified map_data block from the scenario's map_features."""
+        """Convert one scenario's map features to the canonical map contract.
+
+        Args:
+            scenario: Waymo Scenario proto.
+
+        Returns:
+            dict: Canonical map data containing lanes, polygons, and polylines.
+        """
         lanes, polygons, polylines = [], [], []
+        controlled_lanes = self._stop_control_lane_ids(scenario)
 
         for feature in getattr(scenario, "map_features", []):
             feature_id = str(getattr(feature, "id", ""))
@@ -651,15 +904,19 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
                         "centerline": polyline,
                         "predecessors": [str(v) for v in getattr(data, "entry_lanes", [])],
                         "successors": [str(v) for v in getattr(data, "exit_lanes", [])],
-                        "left_neighbor": None,
-                        "right_neighbor": None,
+                        "left_neighbor": self._primary_lane_neighbor(
+                            getattr(data, "left_neighbors", [])
+                        ),
+                        "right_neighbor": self._primary_lane_neighbor(
+                            getattr(data, "right_neighbors", [])
+                        ),
                         "is_intersection": None,
-                        "has_traffic_control": None,
+                        "has_traffic_control": feature_id in controlled_lanes,
                         "turn_direction": None,
                     })
             elif feature_type == "crosswalk":
                 polygon = points_from_proto(getattr(data, "polygon", []))
-                if len(polygon) >= 2:
+                if len(polygon) >= 3:
                     polygons.append({
                         "id": feature_id,
                         "type": "crosswalk",
@@ -674,14 +931,31 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
                         "polyline": polyline,
                     })
 
+        retained_lane_ids = {lane["id"] for lane in lanes}
+        for lane in lanes:
+            lane["predecessors"] = [
+                lane_id
+                for lane_id in lane["predecessors"]
+                if lane_id in retained_lane_ids
+            ]
+            lane["successors"] = [
+                lane_id
+                for lane_id in lane["successors"]
+                if lane_id in retained_lane_ids
+            ]
+            if lane["left_neighbor"] not in retained_lane_ids:
+                lane["left_neighbor"] = None
+            if lane["right_neighbor"] not in retained_lane_ids:
+                lane["right_neighbor"] = None
+
         return {
             "available": any((lanes, polygons, polylines)),
-            "coordinate_frame": "world",
+            "coordinate_frame": "global",
             "lanes": lanes,
             "polygons": polygons,
             "polylines": polylines,
             "source": {
-                "dataset": DATASET_NAME,
+                "dataset": "waymo",
                 "scenario_id": str(scenario.scenario_id),
             },
         }
@@ -701,4 +975,4 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
             dict: The unified output sample.
         """
         sample = self._build_sample(self.samples[index])
-        return self._apply_trajectory_tags(sample)
+        return sample

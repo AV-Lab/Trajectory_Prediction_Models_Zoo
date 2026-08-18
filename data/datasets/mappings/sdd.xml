@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<class_mapping dataset="sdd">
+  <class raw="Pedestrian" canonical="pedestrian"/>
+  <class raw="Biker" canonical="cyclist"/>
+  <class raw="Skater" canonical="other_vru"/>
+  <class raw="Cart" canonical="vehicle"/>
+  <class raw="Car" canonical="vehicle"/>
+  <class raw="Bus" canonical="vehicle"/>
+</class_mapping>

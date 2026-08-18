@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<class_mapping dataset="v2v4real">
+  <class raw="vehicle" canonical="vehicle"/>
+  <class raw="car" canonical="vehicle"/>
+  <class raw="Car" canonical="vehicle"/>
+</class_mapping>

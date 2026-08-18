@@ -6,17 +6,20 @@ description: Native Argoverse 1 forecasting dataset reader.
 
 params:
   root: {type: str, required: true}
+  category_mapping: {type: str, default: argoverse1}
   split: {type: str, required: true}
-  obs_len: {type: int, default: 10}
-  pred_len: {type: int, default: 20}
-  sample_obs_len: {type: any, default: null}
-  allow_partial_future: {type: bool, default: false}
-  min_future_len: {type: int, default: 1}
+  obs_len: {type: int, default: 20}
+  pred_len: {type: int, default: 30}
+  # Fixed native benchmark frequency; do not change.
+  native_fps: {type: float, default: 10.0, choices: [10.0]}
+  min_obs_len: {type: int, default: -1}
+  min_pred_len: {type: int, default: -1}
   sliding_window: {type: int, default: 1}
   sample_fraction: {type: float, default: 1.0}
   sample_seed: {type: int, default: 42}
-  scenario_ids: {type: list, default: null}
   max_scenarios: {type: any, default: null}
+  map_radius: {type: float, default: 150.0}
+  max_map_polylines: {type: int, default: 900}
   load_map: {type: bool, default: false}
 
 metadata:

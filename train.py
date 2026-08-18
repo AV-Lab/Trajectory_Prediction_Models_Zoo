@@ -85,8 +85,16 @@ def build_parser():
     parser.add_argument("--train_fraction", type=float, default=1.0)
     parser.add_argument("--val_fraction", type=float, default=1.0)
     parser.add_argument("--dataset_seed", type=int, default=42)
-    parser.add_argument("--obs_len", type=int, default=10)
-    parser.add_argument("--pred_len", type=int, default=20)
+    parser.add_argument(
+        "--obs_len",
+        default=10,
+        help="Observation length as points (8) or duration (3.2s).",
+    )
+    parser.add_argument(
+        "--pred_len",
+        default=20,
+        help="Prediction length as points (12) or duration (4.8s).",
+    )
 
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--eval_every", type=int, default=1)

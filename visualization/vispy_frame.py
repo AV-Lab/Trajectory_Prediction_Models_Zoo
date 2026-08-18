@@ -75,7 +75,7 @@ class FrameDataBuilder:
 
     def build(self, result, lidar_range, point_size):
         self.mode = self._mode_from_result(result)
-        image_info = _preload_image(result.get("image_path"))
+        image_info = _preload_image(result.get("image"))
         self.active_image_size = (
             (float(image_info["w"]), float(image_info["h"]))
             if image_info is not None else None

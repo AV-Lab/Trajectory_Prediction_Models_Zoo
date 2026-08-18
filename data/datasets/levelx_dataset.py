@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""Unified reader for the map-equipped inD, rounD, uniD, and exiD data."""
+"""Recording-based readers for the LevelX, highD, and hetroD datasets."""
 
 import csv
 import math
@@ -13,7 +13,9 @@ from pathlib import Path
 import numpy as np
 
 from .base_dataset import BaseTrajectoryDataset
-from .categories import CANONICAL_CLASSES
+from utils.cache import get_lru, put_lru
+from utils.categories import to_canonical
+from utils.map_geometry import resample_polyline
 
 
 class LevelXDataset(BaseTrajectoryDataset):
@@ -29,8 +31,6 @@ class LevelXDataset(BaseTrajectoryDataset):
     loading is requested.
     """
 
-    DATASET_NAME = "levelx"
-    MAPPING_FILENAME = "levelx.xml"
     VARIANTS = {
         "ind": "ind",
         "round": "roundd",
@@ -38,44 +38,6 @@ class LevelXDataset(BaseTrajectoryDataset):
         "unid": "unid",
         "exid": "exid",
     }
-
-    def _load_class_mapping(self):
-        """Load and validate the unified LevelX native-category mapping.
-
-        Args:
-            None.
-
-        Returns:
-            Dictionary mapping exact LevelX labels to canonical labels.
-        """
-        mapping_path = Path(__file__).with_name("mappings") / self.MAPPING_FILENAME
-        try:
-            root = ET.parse(mapping_path).getroot()
-        except ET.ParseError as exc:
-            raise ValueError(
-                f"Could not parse category mapping XML: {mapping_path}"
-            ) from exc
-        mapping = {}
-        for element in root.findall(".//class"):
-            raw_class = element.get("raw")
-            canonical_class = element.get("canonical")
-            if raw_class is None or canonical_class is None:
-                raise ValueError(
-                    f"Every class in {mapping_path} needs raw and canonical attributes."
-                )
-            if canonical_class not in CANONICAL_CLASSES:
-                raise ValueError(
-                    f"Unsupported canonical category {canonical_class!r} in "
-                    f"{mapping_path}."
-                )
-            if raw_class in mapping and mapping[raw_class] != canonical_class:
-                raise ValueError(
-                    f"Conflicting mapping for {raw_class!r} in {mapping_path}."
-                )
-            mapping[raw_class] = canonical_class
-        if not mapping:
-            raise ValueError(f"Category mapping contains no classes: {mapping_path}")
-        return mapping
 
     def _canonical_class(self, raw_class):
         """Map one exact native LevelX category through ``levelx.xml``.
@@ -86,80 +48,188 @@ class LevelXDataset(BaseTrajectoryDataset):
         Returns:
             Canonical TrajZoo category string.
         """
-        try:
-            return self.class_mapping[str(raw_class)]
-        except KeyError as exc:
-            raise ValueError(
-                f"{self.variant} category mapping does not cover {raw_class!r}."
-            ) from exc
+        return to_canonical(raw_class, self.category_mapping)
 
     def __init__(
         self,
         root,
+        category_mapping,
         split,
         obs_len,
         pred_len,
-        frame_step,
+        native_fps,
+        sample_fps,
         split_seed,
-        train_ratio,
-        val_ratio,
+        split_ratios,
         recording_cache_size,
         map_connection_tolerance,
         scene_origins,
-        focal_agent_samples,
-        neighbor_radius,
-        max_neighbors,
+        min_obs_len,
+        min_pred_len,
+        sliding_window,
+        sample_fraction,
+        sample_seed,
         load_map,
-        **kwargs,
     ):
         """Index recordings, split them, and build lazy sample references.
 
         Args:
             root: Dataset directory containing ``data`` and optional ``maps``.
+            category_mapping: XML category-mapping filename stem.
             split: Recording-level partition name.
             obs_len: Full observation length including the current state.
             pred_len: Number of sampled future states.
-            frame_step: Raw-frame interval between model trajectory states.
+            native_fps: Native trajectory frequency, or None when read from
+                recording metadata.
+            sample_fps: Frequency returned by the dataset.
             split_seed: Seed for deterministic recording-level partitioning.
-            train_ratio: Fraction of recordings assigned to training.
-            val_ratio: Fraction of recordings assigned to validation.
+            split_ratios: Train, validation, and test recording fractions.
             recording_cache_size: Number of parsed recording CSVs retained.
             map_connection_tolerance: Maximum endpoint distance in metres when
                 inferring Lanelet2 predecessor/successor connectivity.
             scene_origins: Dataset/recording-specific coordinate origins.
-            focal_agent_samples: Whether each indexed item is one focal graph.
-            neighbor_radius: Focal-neighbor distance limit in metres.
-            max_neighbors: Maximum neighbors retained around each focal agent.
+            min_obs_len: Minimum accepted observation length.
+            min_pred_len: Minimum accepted future length.
+            sliding_window: Stride between consecutive sample anchors.
+            sample_fraction: Deterministic fraction of selected recordings.
+            sample_seed: Seed used for deterministic recording subsampling.
             load_map: Whether samples include converted Lanelet2 geometry.
-            **kwargs: Shared windowing and sampling parameters.
+
+        Returns:
+            None.
+        """
+        root = Path(root)
+        self._initialize_recording_dataset(
+            root=root,
+            category_mapping=category_mapping,
+            variant=self._detect_variant(root),
+            split=split,
+            obs_len=obs_len,
+            pred_len=pred_len,
+            native_fps=native_fps,
+            sample_fps=sample_fps,
+            min_obs_len=min_obs_len,
+            min_pred_len=min_pred_len,
+            sliding_window=sliding_window,
+            sample_fraction=sample_fraction,
+            sample_seed=sample_seed,
+            split_seed=split_seed,
+            split_ratios=split_ratios,
+            recording_cache_size=recording_cache_size,
+            load_map=load_map,
+        )
+        self.map_connection_tolerance = float(map_connection_tolerance)
+        self.scene_origins = list(scene_origins or [])
+        self._validate_parameters()
+        self._prepare_map_sources()
+        self._index_recordings(self.root / "data")
+
+    def _initialize_recording_dataset(
+        self,
+        root,
+        category_mapping,
+        variant,
+        split,
+        obs_len,
+        pred_len,
+        native_fps,
+        sample_fps,
+        min_obs_len,
+        min_pred_len,
+        sliding_window,
+        sample_fraction,
+        sample_seed,
+        split_seed,
+        split_ratios,
+        recording_cache_size,
+        load_map,
+    ):
+        """Initialize fields shared by LevelX-family recording datasets.
+
+        Args:
+            root: Native dataset root.
+            category_mapping: XML category-mapping filename stem.
+            variant: Normalized dataset variant name.
+            split: Recording-level partition name.
+            obs_len: Full observation length including the current state.
+            pred_len: Maximum future length.
+            native_fps: Fixed native frequency, or None for per-recording FPS.
+            sample_fps: Frequency returned by the dataset.
+            min_obs_len: Minimum accepted observation length.
+            min_pred_len: Minimum accepted future length.
+            sliding_window: Stride between consecutive sample anchors.
+            sample_fraction: Deterministic fraction of selected recordings.
+            sample_seed: Seed used for recording subsampling.
+            split_seed: Seed used for recording-level partitioning.
+            split_ratios: Train, validation, and test recording fractions.
+            recording_cache_size: Number of parsed recordings retained.
+            load_map: Whether map geometry may be loaded.
 
         Returns:
             None.
         """
         self.root = Path(root)
-        self.variant = self._detect_variant(self.root)
-        super().__init__(obs_len=obs_len, pred_len=pred_len, **kwargs)
+        self.category_mapping = str(category_mapping)
+        self.variant = str(variant)
+        BaseTrajectoryDataset.__init__(
+            self,
+            obs_len=obs_len,
+            pred_len=pred_len,
+            native_fps=native_fps,
+            sample_fps=sample_fps,
+            min_obs_len=min_obs_len,
+            min_pred_len=min_pred_len,
+            sliding_window=sliding_window,
+            sample_fraction=sample_fraction,
+            sample_seed=sample_seed,
+        )
         self.split = str(split)
-        self.frame_step = int(frame_step)
         self.split_seed = int(split_seed)
-        self.train_ratio = float(train_ratio)
-        self.val_ratio = float(val_ratio)
+        self.split_ratios = tuple(float(value) for value in split_ratios)
         self.recording_cache_size = int(recording_cache_size)
-        self.map_connection_tolerance = float(map_connection_tolerance)
-        self.scene_origins = list(scene_origins or [])
-        self.focal_agent_samples = bool(focal_agent_samples)
-        self.neighbor_radius = float(neighbor_radius)
-        self.max_neighbors = int(max_neighbors)
         self.load_map = bool(load_map)
         self.has_future = True
-        self.class_mapping = self._load_class_mapping()
         self._recording_cache = OrderedDict()
         self._map_cache = {}
-        self._validate_parameters()
 
-        self.data_path = self.root / "data"
+    def _prepare_map_sources(self):
+        """Index configured scene origins and available map files once.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        self.scene_origin_by_recording = {}
+        for entry in self.scene_origins:
+            variants = {str(value).lower() for value in entry["variants"]}
+            if self.variant not in variants:
+                continue
+            origin = [float(value) for value in entry["origin"]]
+            for recording_id in entry["recordings"]:
+                self.scene_origin_by_recording[int(recording_id)] = origin
+
+        self._available_map_paths = (
+            tuple(sorted((self.root / "maps").glob("**/*.osm")))
+            if self.load_map
+            else ()
+        )
+
+    def _index_recordings(self, data_path):
+        """Discover, partition, subsample, and index native recordings.
+
+        Args:
+            data_path: Directory containing recording CSV files.
+
+        Returns:
+            None.
+        """
+        self.data_path = Path(data_path)
         if not self.data_path.is_dir():
-            raise FileNotFoundError(f"LevelX data directory not found: {self.data_path}")
+            raise FileNotFoundError(
+                f"{self.variant} recording directory not found: {self.data_path}"
+            )
         recordings = self._discover_recordings()
         recordings = self._partition_recordings(recordings)
         recordings = self.select_fraction(recordings)
@@ -185,8 +255,8 @@ class LevelXDataset(BaseTrajectoryDataset):
                 f"{root!s}. Expected inD, round/rounD, uniD, or exiD."
             ) from exc
 
-    def _validate_parameters(self):
-        """Validate numeric loader parameters and map availability.
+    def _validate_recording_parameters(self):
+        """Validate parameters shared by recording-based datasets.
 
         Args:
             None.
@@ -194,21 +264,30 @@ class LevelXDataset(BaseTrajectoryDataset):
         Returns:
             None.
         """
-        super()._validate_parameters()
-        if self.frame_step <= 0:
-            raise ValueError("frame_step must be positive.")
-        if self.train_ratio <= 0.0 or self.val_ratio <= 0.0:
-            raise ValueError("train_ratio and val_ratio must be positive.")
-        if self.train_ratio + self.val_ratio >= 1.0:
-            raise ValueError("train_ratio + val_ratio must be less than one.")
+        BaseTrajectoryDataset._validate_parameters(self)
+        if self.split not in {"train", "val", "test"}:
+            raise ValueError("split must be train, val, or test.")
+        if len(self.split_ratios) != 3:
+            raise ValueError("split_ratios must contain train, val, and test ratios.")
+        if any(ratio <= 0.0 for ratio in self.split_ratios):
+            raise ValueError("split_ratios values must be positive.")
+        if not math.isclose(sum(self.split_ratios), 1.0):
+            raise ValueError("split_ratios must sum to one.")
         if self.recording_cache_size <= 0:
             raise ValueError("recording_cache_size must be positive.")
+
+    def _validate_parameters(self):
+        """Validate shared recording and LevelX map parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        self._validate_recording_parameters()
         if self.map_connection_tolerance <= 0.0:
             raise ValueError("map_connection_tolerance must be positive.")
-        if getattr(self, "neighbor_radius", 1.0) <= 0.0:
-            raise ValueError("neighbor_radius must be positive.")
-        if getattr(self, "max_neighbors", 1) <= 0:
-            raise ValueError("max_neighbors must be positive.")
         for entry in getattr(self, "scene_origins", []):
             if not isinstance(entry, dict):
                 raise ValueError("scene_origins entries must be dictionaries.")
@@ -231,12 +310,10 @@ class LevelXDataset(BaseTrajectoryDataset):
             Two-coordinate origin list, or ``None`` when no fixed origin is
             configured for this dataset variant and recording.
         """
-        for entry in getattr(self, "scene_origins", []):
-            variants = {str(value).lower() for value in entry["variants"]}
-            recordings = {int(value) for value in entry["recordings"]}
-            if self.variant in variants and int(recording_id) in recordings:
-                return [float(value) for value in entry["origin"]]
-        return None
+        origin = getattr(self, "scene_origin_by_recording", {}).get(
+            int(recording_id)
+        )
+        return None if origin is None else list(origin)
 
     @staticmethod
     def _read_single_row(path):
@@ -288,19 +365,19 @@ class LevelXDataset(BaseTrajectoryDataset):
             recording_meta = self._read_single_row(metadata_path)
             track_meta = self._parse_track_metadata(tracks_meta_path)
             raw_classes = {item["raw_class"] for item in track_meta}
-            missing = sorted(raw_classes.difference(self.class_mapping))
-            if missing:
-                raise ValueError(
-                    f"{self.variant} XML mapping is missing classes {missing}."
-                )
+            for raw_class in sorted(raw_classes):
+                self._canonical_class(raw_class)
             recording_id = int(recording_meta.get("recordingId", recording_meta.get("id")))
-            recordings.append({
+            recording = {
                 "recording_id": recording_id,
                 "prefix": prefix,
                 "tracks_path": tracks_path,
                 "recording_meta": recording_meta,
                 "track_meta": track_meta,
-            })
+            }
+            if self.load_map:
+                recording["map_path"] = self._find_map_path(recording)
+            recordings.append(recording)
         if not recordings:
             raise FileNotFoundError(
                 f"No LevelX recording metadata found under {self.data_path}."
@@ -340,8 +417,9 @@ class LevelXDataset(BaseTrajectoryDataset):
         shuffled = list(recordings)
         random.Random(self.split_seed).shuffle(shuffled)
         count = len(shuffled)
-        train_stop = max(1, int(count * self.train_ratio))
-        val_count = max(1, int(count * self.val_ratio))
+        train_ratio, val_ratio, _ = self.split_ratios
+        train_stop = max(1, int(count * train_ratio))
+        val_count = max(1, int(count * val_ratio))
         val_stop = min(count, train_stop + val_count)
         partitions = {
             "train": shuffled[:train_stop],
@@ -365,89 +443,65 @@ class LevelXDataset(BaseTrajectoryDataset):
             Scene-index dictionaries containing the recording and frame IDs.
         """
         references = []
-        required_future = (
-            self.min_future_len if self.allow_partial_future else self.pred_len
-        )
+        required_past = self.required_obs_len - 1
         for recording in recordings:
             tracks = recording["track_meta"]
-            first_frame = min(item["initial_frame"] for item in tracks)
-            final_frame = max(item["final_frame"] for item in tracks)
-            first_current = first_frame + self.num_past * self.frame_step
-            final_current = final_frame - required_future * self.frame_step
-            anchor_step = self.frame_step * self.sliding_window
-            for current_frame in range(
-                first_current,
-                final_current + 1,
-                anchor_step,
-            ):
-                past_start = current_frame - self.num_past * self.frame_step
-                required_end = current_frame + required_future * self.frame_step
+            native_fps, _ = self._recording_fps(recording)
+            sample_times = self._recording_sample_times(recording)
+            for current_index in self.current_scene_indices(len(sample_times)):
+                current_time = float(sample_times[current_index])
+                past_start = float(sample_times[current_index - required_past])
+                required_end = float(
+                    sample_times[current_index + self.required_pred_len]
+                )
                 eligible = [
                     item for item in tracks
-                    if item["initial_frame"] <= past_start
-                    and item["final_frame"] >= required_end
+                    if item["initial_frame"] / native_fps <= past_start + 1e-9
+                    and item["final_frame"] / native_fps >= required_end - 1e-9
                 ]
                 recording_id = recording["recording_id"]
-                if getattr(self, "focal_agent_samples", False):
-                    for item in eligible:
-                        references.append({
-                            "scenario_id": f"{self.variant}_{recording_id}",
-                            "scene_id": str(current_frame),
-                            "recording_id": recording_id,
-                            "current_frame": current_frame,
-                            "focal_track_id": item["track_id"],
-                        })
-                elif eligible:
+                if eligible:
                     references.append({
                         "scenario_id": f"{self.variant}_{recording_id}",
-                        "scene_id": str(current_frame),
+                        "scene_id": str(current_index),
                         "recording_id": recording_id,
-                        "current_frame": current_frame,
+                        "current_index": current_index,
+                        "current_time": current_time,
                     })
         return references
 
-    def _focal_neighborhood(self, objects, focal_track_id):
-        """Select the official focal agent and its nearest valid neighbors.
+    def _recording_fps(self, recording):
+        """Resolve native and sampled frequencies for one recording.
 
         Args:
-            objects: Complete current-frame object list.
-            focal_track_id: Track identifier selected while indexing.
+            recording: Recording dictionary containing `frameRate` metadata.
 
         Returns:
-            Ordered object list with the focal agent first.
+            tuple[float, float]: Resolved native and sampled frequencies.
         """
-        focal_index = next(
-            (
-                index for index, obj in enumerate(objects)
-                if int(obj["track_id"]) == int(focal_track_id)
-            ),
-            None,
+        return self._resolve_fps(
+            float(recording["recording_meta"]["frameRate"])
         )
-        if focal_index is None:
-            raise ValueError(f"Focal track {focal_track_id} is absent from its scene.")
-        focal = objects[focal_index]
-        focal_center = np.asarray(focal["current_state"]["center"][:2], dtype=float)
-        candidates = []
-        for index, obj in enumerate(objects):
-            if index == focal_index or not bool(obj.get("use_as_past", True)):
-                continue
-            center = np.asarray(obj["current_state"]["center"][:2], dtype=float)
-            distance = float(np.linalg.norm(center - focal_center))
-            if np.isfinite(distance) and distance < self.neighbor_radius:
-                candidates.append((distance, index, obj))
-        candidates.sort(key=lambda item: (item[0], item[1]))
 
-        focal_copy = dict(focal)
-        focal_copy["target_agent"] = True
-        focal_copy["evaluation_target_agent"] = True
-        focal_copy["source_object_index"] = focal_index
-        neighborhood = [focal_copy]
-        for _, index, obj in candidates[: self.max_neighbors]:
-            neighbor = dict(obj)
-            neighbor["evaluation_target_agent"] = False
-            neighbor["source_object_index"] = index
-            neighborhood.append(neighbor)
-        return neighborhood
+    def _recording_sample_times(self, recording):
+        """Build the exact sampled timeline spanning one recording.
+
+        Args:
+            recording: Recording dictionary with track and frame-rate metadata.
+
+        Returns:
+            np.ndarray: Uniform sample timestamps in seconds.
+        """
+        native_fps, _ = self._recording_fps(recording)
+        tracks = recording["track_meta"]
+        first_frame = min(item["initial_frame"] for item in tracks)
+        final_frame = max(item["final_frame"] for item in tracks)
+        native_times = np.arange(
+            first_frame,
+            final_frame + 1,
+            dtype=float,
+        ) / native_fps
+        return self._resampled_timestamps(native_times, native_fps=native_fps)
 
     def _load_recording_tracks(self, recording):
         """Load one large tracks CSV into compact per-track NumPy arrays.
@@ -459,9 +513,8 @@ class LevelXDataset(BaseTrajectoryDataset):
             Dictionary keyed by integer track identifier.
         """
         recording_id = recording["recording_id"]
-        cached = self._recording_cache.get(recording_id)
+        cached = get_lru(self._recording_cache, recording_id)
         if cached is not None:
-            self._recording_cache.move_to_end(recording_id)
             return cached
 
         columns = {}
@@ -484,7 +537,7 @@ class LevelXDataset(BaseTrajectoryDataset):
                 track["centers"].append(state["center"])
                 track["headings"].append(state["heading"])
                 track["velocities"].append(state["velocity"])
-                track["accelerations"].append(state["acceleration"])
+                track["accelerations"].append(state.get("acceleration"))
 
         parsed = {}
         for track_id, track in columns.items():
@@ -494,14 +547,16 @@ class LevelXDataset(BaseTrajectoryDataset):
                 "centers": np.asarray(track["centers"], dtype=np.float64)[order],
                 "headings": np.asarray(track["headings"], dtype=np.float64)[order],
                 "velocities": np.asarray(track["velocities"], dtype=np.float64)[order],
-                "accelerations": np.asarray(
-                    track["accelerations"], dtype=np.float64
-                )[order],
+                "accelerations": [
+                    track["accelerations"][index] for index in order
+                ],
             }
-        self._recording_cache[recording_id] = parsed
-        self._recording_cache.move_to_end(recording_id)
-        while len(self._recording_cache) > self.recording_cache_size:
-            self._recording_cache.popitem(last=False)
+        put_lru(
+            self._recording_cache,
+            recording_id,
+            parsed,
+            self.recording_cache_size,
+        )
         return parsed
 
     def _parse_track_state(self, row):
@@ -529,63 +584,116 @@ class LevelXDataset(BaseTrajectoryDataset):
             ],
         }
 
-    @staticmethod
-    def _state_at(track, frame):
-        """Look up one exact sampled frame in a parsed track.
+    def _states_at(self, track, sample_times, native_fps):
+        """Interpolate a track at requested sampled timestamps.
 
         Args:
-            track: Parsed per-track arrays.
-            frame: Requested raw frame identifier.
+            track: Parsed native trajectory arrays.
+            sample_times: Requested timestamps in seconds.
+            native_fps: Native frequency of the recording.
 
         Returns:
-            State dictionary, or ``None`` when the frame is absent.
+            list[dict or None]: Interpolated states. Times outside the track's
+                lifetime return None and are never extrapolated.
         """
-        index = int(np.searchsorted(track["frames"], frame))
-        if index >= len(track["frames"]) or int(track["frames"][index]) != frame:
-            return None
-        return {
-            "center": track["centers"][index].tolist(),
-            "heading": float(track["headings"][index]),
-            "velocity": track["velocities"][index].tolist(),
-            "acceleration": track["accelerations"][index].tolist(),
-        }
+        sample_times = np.asarray(sample_times, dtype=float)
+        states = [None for _ in sample_times]
+        source_times = track["frames"].astype(float) / native_fps
+        valid_indices = [
+            index for index, sample_time in enumerate(sample_times)
+            if source_times[0] - 1e-9 <= sample_time <= source_times[-1] + 1e-9
+        ]
+        if not valid_indices:
+            return states
 
-    def _build_object(self, metadata, track, current_frame):
+        valid_times = sample_times[valid_indices]
+        centers = self._resample_positions(
+            source_times,
+            track["centers"],
+            valid_times,
+        )
+        headings = self._resample_headings(
+            source_times,
+            track["headings"],
+            valid_times,
+        )
+        velocities = self.resample_vector_features(
+            source_times,
+            track["velocities"],
+            valid_times,
+        )
+        accelerations = self.resample_vector_features(
+            source_times,
+            track["accelerations"],
+            valid_times,
+        )
+        for offset, output_index in enumerate(valid_indices):
+            states[output_index] = {
+                "center": centers[offset].tolist(),
+                "heading": headings[offset],
+                "velocity": velocities[offset],
+                "acceleration": accelerations[offset],
+            }
+        return states
+
+    def _build_object(
+        self,
+        metadata,
+        track,
+        current_time,
+        native_fps,
+        sample_fps,
+    ):
         """Build one unified agent with verified complete observation history.
 
         Args:
             metadata: Normalized track metadata.
             track: Parsed trajectory arrays.
-            current_frame: Sample anchor frame.
+            current_time: Sample anchor timestamp in seconds.
+            native_fps: Native frequency of the recording.
+            sample_fps: Frequency of the sampled trajectory.
 
         Returns:
-            Unified object dictionary, or ``None`` if observation data is
-            incomplete.
+            Unified object dictionary, or ``None`` if the required observation
+            or future data is incomplete.
         """
-        past_frames = [
-            current_frame - offset * self.frame_step
-            for offset in range(self.num_past, 0, -1)
+        past_times = [
+            current_time - offset / sample_fps
+            for offset in range(self.obs_len - 1, 0, -1)
         ]
-        past_states = [self._state_at(track, frame) for frame in past_frames]
-        current_state = self._state_at(track, current_frame)
-        if current_state is None or any(state is None for state in past_states):
+        future_times = [
+            current_time + offset / sample_fps
+            for offset in range(1, self.pred_len + 1)
+        ]
+        requested_times = [*past_times, current_time, *future_times]
+        states = self._states_at(track, requested_times, native_fps)
+        past_candidates = states[: self.obs_len - 1]
+        current_state = states[self.obs_len - 1]
+        if current_state is None:
+            return None
+
+        past_states = []
+        for state in reversed(past_candidates):
+            if state is None:
+                break
+            past_states.append(state)
+        past_states.reverse()
+        if len(past_states) + 1 < self.required_obs_len:
             return None
 
         future_states = []
-        for offset in range(1, self.pred_len + 1):
-            state = self._state_at(track, current_frame + offset * self.frame_step)
+        for state in states[self.obs_len:]:
             if state is None:
                 break
             future_states.append(state)
-        required_future = (
-            self.min_future_len if self.allow_partial_future else self.pred_len
-        )
-        target_agent = len(future_states) >= required_future
+        if len(future_states) < self.required_pred_len:
+            return None
+
         center = current_state["center"]
         return {
             "track_id": str(metadata["track_id"]),
             "agent_class": self._canonical_class(metadata["raw_class"]),
-            "target_agent": target_agent,
+            "target_agent": True,
             "use_as_context": True,
             "use_as_past": True,
             "past_traj": [state["center"] for state in past_states],
@@ -624,31 +732,32 @@ class LevelXDataset(BaseTrajectoryDataset):
         """
         reference = self.samples[index]
         recording_id = reference["recording_id"]
-        current_frame = reference["current_frame"]
+        current_index = reference["current_index"]
+        current_time = reference["current_time"]
         recording = self.recordings[recording_id]
+        native_fps, sample_fps = self._recording_fps(recording)
         tracks = self._load_recording_tracks(recording)
         objects = []
         for metadata in recording["track_meta"]:
-            if metadata["initial_frame"] > current_frame:
+            if metadata["initial_frame"] / native_fps > current_time + 1e-9:
                 continue
             track = tracks.get(metadata["track_id"])
             if track is None:
                 continue
-            obj = self._build_object(metadata, track, current_frame)
+            obj = self._build_object(
+                metadata,
+                track,
+                current_time,
+                native_fps,
+                sample_fps,
+            )
             if obj is not None:
                 objects.append(obj)
         objects.sort(key=lambda item: int(item["track_id"]))
-        focal_track_id = reference.get("focal_track_id")
-        if focal_track_id is not None:
-            objects = self._focal_neighborhood(objects, focal_track_id)
         sample = {
-            "sample_id": (
-                f"{self.variant}_{recording_id}_{current_frame}"
-                if focal_track_id is None
-                else f"{self.variant}_{recording_id}_{current_frame}_target_{focal_track_id}"
-            ),
+            "sample_id": f"{self.variant}_{recording_id}_{current_index}",
             "scenario_id": f"{self.variant}_{recording_id}",
-            "scene_id": str(current_frame),
+            "scene_id": str(current_index),
             "ego_state": None,
             "sensors_data": None,
             "map_data": self._map_data(recording) if self.load_map else None,
@@ -657,14 +766,15 @@ class LevelXDataset(BaseTrajectoryDataset):
                 "split": self.split,
                 "recording_id": recording_id,
                 "location_id": int(recording["recording_meta"]["locationId"]),
-                "frame_id": current_frame,
-                "frame_step": self.frame_step,
-                "frame_rate": float(recording["recording_meta"]["frameRate"]),
+                "sample_index": current_index,
+                "source_frame": current_time * native_fps,
+                "timestamp_seconds": current_time,
+                **self._sampling_metadata(native_fps),
                 "scene_origin": self._scene_origin(recording_id),
             },
             "objects": objects,
         }
-        return self._apply_trajectory_tags(sample)
+        return sample
 
     def _map_data(self, recording):
         """Load and cache the Lanelet2 map aligned to one recording origin.
@@ -675,7 +785,7 @@ class LevelXDataset(BaseTrajectoryDataset):
         Returns:
             Unified map dictionary.
         """
-        map_path = self._find_map_path(recording)
+        map_path = recording["map_path"]
         metadata = recording["recording_meta"]
         cache_key = (
             str(map_path),
@@ -700,7 +810,7 @@ class LevelXDataset(BaseTrajectoryDataset):
             Matching OSM map path.
         """
         location_id = int(recording["recording_meta"]["locationId"])
-        candidates = list((self.root / "maps").glob("**/*.osm"))
+        candidates = self._available_map_paths
         matching = []
         for path in candidates:
             parent_prefix = path.parent.name.split("_", 1)[0]
@@ -721,30 +831,6 @@ class LevelXDataset(BaseTrajectoryDataset):
                 f"{location_id}, found {matching}."
             )
         return matching[0]
-
-    @staticmethod
-    def _resample_polyline(points, count):
-        """Resample a polyline at uniform arc-length positions.
-
-        Args:
-            points: ``[P,2]`` coordinates.
-            count: Desired point count.
-
-        Returns:
-            Resampled ``[count,2]`` NumPy array.
-        """
-        points = np.asarray(points, dtype=np.float64)
-        if len(points) == count:
-            return points
-        distances = np.linalg.norm(np.diff(points, axis=0), axis=1)
-        cumulative = np.concatenate(([0.0], np.cumsum(distances)))
-        if cumulative[-1] <= 0.0:
-            return np.repeat(points[:1], count, axis=0)
-        targets = np.linspace(0.0, cumulative[-1], count)
-        return np.column_stack([
-            np.interp(targets, cumulative, points[:, dimension])
-            for dimension in range(2)
-        ])
 
     def _parse_lanelet_map(self, path, x_origin, y_origin):
         """Convert one geodetic Lanelet2 OSM file to the unified map contract.
@@ -841,8 +927,8 @@ class LevelXDataset(BaseTrajectoryDataset):
                 continue
             used_boundary_ways.update((left_id, right_id))
             count = max(len(left), len(right), 2)
-            left_points = self._resample_polyline(left, count)
-            right_points = self._resample_polyline(right, count)
+            left_points = resample_polyline(left, count)
+            right_points = resample_polyline(right, count)
             direct = np.linalg.norm(left_points[0] - right_points[0]) + np.linalg.norm(
                 left_points[-1] - right_points[-1]
             )
@@ -946,7 +1032,7 @@ class LevelXDataset(BaseTrajectoryDataset):
         return "none"
 
     def _connect_lanelets(self, lanes):
-        """Infer topology and lateral neighbours from Lanelet2 boundaries.
+        """Infer topology and lateral neighbours using temporary indices.
 
         Args:
             lanes: Mutable intermediate lane dictionaries.
@@ -954,20 +1040,317 @@ class LevelXDataset(BaseTrajectoryDataset):
         Returns:
             None.
         """
-        for lane in lanes:
-            for candidate in lanes:
-                if lane is candidate:
+        left_boundary_lanes = {}
+        right_boundary_lanes = {}
+        start_cells = {}
+        cell_size = self.map_connection_tolerance
+
+        for lane_index, lane in enumerate(lanes):
+            left_boundary_lanes.setdefault(lane["left_way"], []).append(lane_index)
+            right_boundary_lanes.setdefault(lane["right_way"], []).append(lane_index)
+            start = lane["centerline"][0]
+            cell = (
+                math.floor(float(start[0]) / cell_size),
+                math.floor(float(start[1]) / cell_size),
+            )
+            start_cells.setdefault(cell, []).append(lane_index)
+
+        for lane_index, lane in enumerate(lanes):
+            left_candidates = [
+                index
+                for index in right_boundary_lanes.get(lane["left_way"], [])
+                if index != lane_index
+            ]
+            if left_candidates:
+                lane["left_neighbor"] = lanes[left_candidates[-1]]["id"]
+
+            right_candidates = [
+                index
+                for index in left_boundary_lanes.get(lane["right_way"], [])
+                if index != lane_index
+            ]
+            if right_candidates:
+                lane["right_neighbor"] = lanes[right_candidates[-1]]["id"]
+
+            end = lane["centerline"][-1]
+            end_cell = (
+                math.floor(float(end[0]) / cell_size),
+                math.floor(float(end[1]) / cell_size),
+            )
+            candidate_indices = set()
+            for x_offset in (-1, 0, 1):
+                for y_offset in (-1, 0, 1):
+                    candidate_indices.update(
+                        start_cells.get(
+                            (end_cell[0] + x_offset, end_cell[1] + y_offset),
+                            (),
+                        )
+                    )
+            for candidate_index in sorted(candidate_indices):
+                if candidate_index == lane_index:
                     continue
-                if lane["left_way"] == candidate["right_way"]:
-                    lane["left_neighbor"] = candidate["id"]
-                if lane["right_way"] == candidate["left_way"]:
-                    lane["right_neighbor"] = candidate["id"]
+                candidate = lanes[candidate_index]
                 distance = np.linalg.norm(
-                    lane["centerline"][-1] - candidate["centerline"][0]
+                    end - candidate["centerline"][0]
                 )
                 if distance <= self.map_connection_tolerance:
                     lane["successors"].append(candidate["id"])
                     candidate["predecessors"].append(lane["id"])
+
         for lane in lanes:
             lane["predecessors"] = sorted(set(lane["predecessors"]))
             lane["successors"] = sorted(set(lane["successors"]))
+
+
+class HighDDataset(LevelXDataset):
+    """Lazy native reader for the trajectory-only highD highway dataset.
+
+    HighD shares LevelX recording discovery, partitioning, temporal sampling,
+    object construction, and bounded CSV caching. It overrides only the native
+    CSV schema and rejects map loading because highD provides no vector map.
+    """
+
+    def __init__(
+        self,
+        root,
+        category_mapping,
+        split,
+        obs_len,
+        pred_len,
+        native_fps,
+        sample_fps,
+        split_seed,
+        split_ratios,
+        recording_cache_size,
+        min_obs_len,
+        min_pred_len,
+        sliding_window,
+        sample_fraction,
+        sample_seed,
+        load_map,
+    ):
+        """Index highD recordings and construct lazy trajectory windows.
+
+        Args:
+            root: highD directory containing the native ``data`` folder.
+            category_mapping: XML category-mapping filename stem.
+            split: Recording-level ``train``, ``val``, or ``test`` partition.
+            obs_len: Full observation length including the current state.
+            pred_len: Number of sampled future states.
+            native_fps: Frequency of native trajectory states.
+            sample_fps: Frequency returned by the dataset.
+            split_seed: Seed for deterministic recording-level partitioning.
+            split_ratios: Train, validation, and test recording fractions.
+            recording_cache_size: Number of parsed recording CSVs retained.
+            min_obs_len: Minimum accepted observation length.
+            min_pred_len: Minimum accepted future length.
+            sliding_window: Stride between consecutive sample anchors.
+            sample_fraction: Deterministic fraction of selected recordings.
+            sample_seed: Seed used for deterministic recording subsampling.
+            load_map: Must be false because highD provides no vector map.
+
+        Returns:
+            None.
+        """
+        self._initialize_recording_dataset(
+            root=Path(root),
+            category_mapping=category_mapping,
+            variant="highd",
+            split=split,
+            obs_len=obs_len,
+            pred_len=pred_len,
+            native_fps=native_fps,
+            sample_fps=sample_fps,
+            min_obs_len=min_obs_len,
+            min_pred_len=min_pred_len,
+            sliding_window=sliding_window,
+            sample_fraction=sample_fraction,
+            sample_seed=sample_seed,
+            split_seed=split_seed,
+            split_ratios=split_ratios,
+            recording_cache_size=recording_cache_size,
+            load_map=load_map,
+        )
+        self._validate_parameters()
+        self._index_recordings(self.root / "data")
+
+    def _validate_parameters(self):
+        """Validate highD temporal, split, cache, and map parameters.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        self._validate_recording_parameters()
+        if self.load_map:
+            raise ValueError("highD does not provide a vector map.")
+
+    def _parse_track_metadata(self, path):
+        """Normalize one native highD track-metadata file.
+
+        Args:
+            path: Native ``tracksMeta.csv`` path.
+
+        Returns:
+            Track metadata dictionaries with the shared internal field names.
+        """
+        records = []
+        for row in self._read_rows(path):
+            records.append({
+                "track_id": int(row["id"]),
+                "initial_frame": int(row["initialFrame"]),
+                "final_frame": int(row["finalFrame"]),
+                "raw_class": row["class"].strip(),
+                "length": float(row["width"]),
+                "width": float(row["height"]),
+            })
+        return records
+
+    def _parse_track_state(self, row):
+        """Normalize one native highD trajectory row.
+
+        Args:
+            row: Raw highD CSV dictionary.
+
+        Returns:
+            State dictionary containing center, inferred heading, velocity,
+            and native acceleration in the shared trajectory format.
+        """
+        velocity = [float(row["xVelocity"]), float(row["yVelocity"])]
+        center = [
+            float(row["x"]) + 0.5 * float(row["width"]),
+            float(row["y"]) + 0.5 * float(row["height"]),
+        ]
+        speed = math.hypot(*velocity)
+        heading = math.atan2(velocity[1], velocity[0]) if speed > 0.0 else 0.0
+        return {
+            "track_id": int(row["id"]),
+            "frame": int(row["frame"]),
+            "center": center,
+            "heading": heading,
+            "velocity": velocity,
+            "acceleration": [
+                float(row["xAcceleration"]),
+                float(row["yAcceleration"]),
+            ],
+        }
+
+
+class HetroDDataset(LevelXDataset):
+    """Lazy native reader for the complete hetroD recording collection.
+
+    HetroD uses the automatically processed recording CSVs rather than the
+    challenge package of pre-cut ScenarioNet samples. It shares the LevelX
+    trajectory schema and converts its Lanelet2 maps into the canonical map
+    contract when map loading is enabled.
+    """
+
+    def __init__(
+        self,
+        root,
+        category_mapping,
+        split,
+        obs_len,
+        pred_len,
+        native_fps,
+        sample_fps,
+        split_seed,
+        split_ratios,
+        recording_cache_size,
+        map_connection_tolerance,
+        min_obs_len,
+        min_pred_len,
+        sliding_window,
+        sample_fraction,
+        sample_seed,
+        load_map,
+    ):
+        """Discover native recordings and construct lazy temporal windows.
+
+        Args:
+            root: Directory containing the native hetroD release, directly or
+                inside the downloaded top-level hetroD directory.
+            category_mapping: XML category-mapping filename stem.
+            split: Recording-level ``train``, ``val``, or ``test`` partition.
+            obs_len: Full observation length including the current state.
+            pred_len: Number of sampled future states.
+            native_fps: Native frequency, or None to use recording metadata.
+            sample_fps: Frequency returned by the dataset.
+            split_seed: Seed for deterministic recording-level partitioning.
+            split_ratios: Train, validation, and test recording fractions.
+            recording_cache_size: Number of parsed recording CSVs retained.
+            map_connection_tolerance: Maximum endpoint distance in metres when
+                inferring Lanelet2 predecessor/successor connectivity.
+            min_obs_len: Minimum accepted observation length.
+            min_pred_len: Minimum accepted future length.
+            sliding_window: Stride between consecutive sample anchors.
+            sample_fraction: Deterministic fraction of selected recordings.
+            sample_seed: Seed used for deterministic recording subsampling.
+            load_map: Whether samples include converted Lanelet2 geometry.
+
+        Returns:
+            None.
+        """
+        load_map = bool(load_map)
+        native_root = self._find_native_release(
+            Path(root),
+            require_map=load_map,
+        )
+        self._initialize_recording_dataset(
+            root=native_root,
+            category_mapping=category_mapping,
+            variant="hetrod",
+            split=split,
+            obs_len=obs_len,
+            pred_len=pred_len,
+            native_fps=native_fps,
+            sample_fps=sample_fps,
+            min_obs_len=min_obs_len,
+            min_pred_len=min_pred_len,
+            sliding_window=sliding_window,
+            sample_fraction=sample_fraction,
+            sample_seed=sample_seed,
+            split_seed=split_seed,
+            split_ratios=split_ratios,
+            recording_cache_size=recording_cache_size,
+            load_map=load_map,
+        )
+        self.map_connection_tolerance = float(map_connection_tolerance)
+        self.scene_origins = []
+        self._validate_parameters()
+        self._prepare_map_sources()
+        self._index_recordings(
+            self.root / "data" / "01_automated_processing"
+        )
+
+    @staticmethod
+    def _find_native_release(root, require_map):
+        """Resolve the directory containing native hetroD data and maps.
+
+        Args:
+            root: User-supplied dataset root.
+            require_map: Whether the release must include a maps directory.
+
+        Returns:
+            Native release directory containing the automated trajectory data
+            and, when requested, a maps directory.
+        """
+        release_name = "hetroD-dataset-v1.0-without-Loc2"
+        candidates = [root, root / release_name]
+        matches = [
+            candidate
+            for candidate in candidates
+            if (candidate / "data" / "01_automated_processing").is_dir()
+            and (not require_map or (candidate / "maps").is_dir())
+        ]
+        unique_matches = list(dict.fromkeys(matches))
+        if len(unique_matches) != 1:
+            map_requirement = " and maps" if require_map else ""
+            raise FileNotFoundError(
+                "Expected one native hetroD release containing "
+                f"data/01_automated_processing{map_requirement} under "
+                f"{root}, found {unique_matches}."
+            )
+        return unique_matches[0]

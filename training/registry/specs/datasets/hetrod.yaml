@@ -1,23 +1,23 @@
 component_type: dataset
 name: hetrod
 aliases: []
-class_path: data.datasets.HetroDDataset
+class_path: data.datasets.levelx_dataset.HetroDDataset
 description: Native 48-recording hetroD trajectory reader with aligned Lanelet2 maps.
 
 params:
   root: {type: str, required: true}
+  category_mapping: {type: str, default: hetrod}
   split: {type: str, required: true, choices: [train, val, test]}
   obs_len: {type: int, default: 8}
   pred_len: {type: int, default: 12}
-  frame_step: {type: int, default: 12}
+  native_fps: {type: any, default: null}
+  sample_fps: {type: float, default: 2.5}
   split_seed: {type: int, default: 42}
-  train_ratio: {type: float, default: 0.7}
-  val_ratio: {type: float, default: 0.15}
+  split_ratios: {type: list, default: [0.7, 0.15, 0.15]}
   recording_cache_size: {type: int, default: 2}
   map_connection_tolerance: {type: float, default: 1.0}
-  sample_obs_len: {type: any, default: null}
-  allow_partial_future: {type: bool, default: false}
-  min_future_len: {type: int, default: 1}
+  min_obs_len: {type: int, default: -1}
+  min_pred_len: {type: int, default: -1}
   sliding_window: {type: int, default: 1}
   sample_fraction: {type: float, default: 1.0}
   sample_seed: {type: int, default: 42}

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<class_mapping dataset="argoverse1">
+  <class raw="AGENT" canonical="vehicle"/>
+  <class raw="AV" canonical="vehicle"/>
+  <class raw="OTHERS" canonical="unknown"/>
+</class_mapping>

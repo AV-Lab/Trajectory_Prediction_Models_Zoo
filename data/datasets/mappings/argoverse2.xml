@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<class_mapping dataset="argoverse2">
+  <class raw="vehicle" canonical="vehicle"/>
+  <class raw="bus" canonical="vehicle"/>
+  <class raw="av" canonical="vehicle"/>
+  <class raw="pedestrian" canonical="pedestrian"/>
+  <class raw="cyclist" canonical="cyclist"/>
+  <class raw="motorcyclist" canonical="motorcyclist"/>
+  <class raw="riderless_bicycle" canonical="cyclist"/>
+  <class raw="static" canonical="unknown"/>
+  <class raw="background" canonical="unknown"/>
+  <class raw="construction" canonical="unknown"/>
+  <class raw="unknown" canonical="unknown"/>
+</class_mapping>

@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 from .base_dataset import BaseTrajectoryDataset
-from .categories import to_canonical
+from utils.categories import to_canonical
 
 
 class Argoverse1Dataset(BaseTrajectoryDataset):
@@ -77,16 +77,19 @@ class Argoverse1Dataset(BaseTrajectoryDataset):
     # Object types kept as agents in the output (AV is used only for ego state).
     AGENT_OBJECT_TYPES = ("AGENT", "OTHERS")
 
-    COARSE_MAP_RADIUS_METERS = 150.0
-    MAX_MAP_POLYLINES = 900
-
     def __init__(
         self,
         root,
+        category_mapping,
         split,
         obs_len,
         pred_len,
-        scenario_ids,
+        native_fps,
+        min_obs_len,
+        min_pred_len,
+        sliding_window,
+        sample_fraction,
+        sample_seed,
         max_scenarios,
         load_map,
         **kwargs,
@@ -97,18 +100,25 @@ class Argoverse1Dataset(BaseTrajectoryDataset):
         Args:
             root (str or Path): Dataset root containing the extracted split
                 directories and `hd_maps/`.
+            category_mapping (str): XML category-mapping filename stem.
             split (str): One of "train", "val", "test", "test_obs".
             obs_len (int): Full observation length in scenes (see base class).
             pred_len (int): Prediction horizon in scenes (see base class).
-            scenario_ids (Iterable[str] or None): If given, restrict to these
-                scenario ids (CSV stems); otherwise use all CSVs in the split.
+            native_fps (float): Frequency of native trajectory states.
+            min_obs_len (int): Minimum accepted observation length; `-1`
+                requires the full `obs_len`.
+            min_pred_len (int): Minimum accepted future length; `-1` requires
+                the full `pred_len`.
+            sliding_window (int): Stride between current-scene sample anchors.
+            sample_fraction (float): Deterministic fraction of scenarios kept.
+            sample_seed (int): Seed used for deterministic scenario sampling.
             max_scenarios (int or None): Optional cap on the number of scenarios
                 indexed (applied after subsampling).
             load_map (bool): If True, parse and attach the local vector map to
                 each sample; otherwise only map references are attached.
-            **kwargs: Forwarded to `BaseTrajectoryDataset` (e.g. sample_obs_len,
-                allow_partial_future, min_future_len, sliding_window,
-                sample_fraction, sample_seed).
+            **kwargs: Additional parameters. Argoverse 1 consumes `map_radius`
+                and `max_map_polylines`; remaining values are forwarded to the
+                base dataset.
 
         Returns:
             None
@@ -118,26 +128,42 @@ class Argoverse1Dataset(BaseTrajectoryDataset):
             FileNotFoundError: If the split directory or a requested CSV is
                 missing.
         """
-        super().__init__(obs_len=obs_len, pred_len=pred_len, **kwargs)
+        map_radius = kwargs.pop("map_radius")
+        max_map_polylines = kwargs.pop("max_map_polylines")
+        super().__init__(
+            obs_len=obs_len,
+            pred_len=pred_len,
+            min_obs_len=min_obs_len,
+            min_pred_len=min_pred_len,
+            sliding_window=sliding_window,
+            sample_fraction=sample_fraction,
+            sample_seed=sample_seed,
+            native_fps=native_fps,
+            sample_fps=native_fps,
+        )
 
         self.root = Path(root)
+        self.category_mapping = str(category_mapping)
         self.split = split.lower()
         self.load_map = bool(load_map)
         self.max_scenarios = (
             None if max_scenarios is None else int(max_scenarios)
         )
+        self.map_radius = float(map_radius)
+        self.max_map_polylines = int(max_map_polylines)
         self._validate_parameters()
 
         self.split_info = self.SPLIT_INFO[self.split]
         self.sequence_len = self.split_info["sequence_len"]
         self.has_future = self.split_info["has_future"]
+        self.data_dir = self.root / self.split_info["data_dir"]
         self.map_files_path = self.root / "hd_maps" / "map_files"
         self._vector_map_cache = {}
 
         # The sequence length is fixed for this dataset, so the window centers
         # are identical for every scenario and computed once here.
-        self.window_centers = self._scenario_window_centers()
-        self.samples = self._build_index(scenario_ids)
+        self.window_centers = self.current_scene_indices(self.sequence_len)
+        self.samples = self._build_index()
 
     def _validate_parameters(self):
         """Validate configured Argoverse 1 parameters.
@@ -153,68 +179,34 @@ class Argoverse1Dataset(BaseTrajectoryDataset):
             raise ValueError(f"Unknown Argoverse 1 split: {self.split}")
         if self.max_scenarios is not None and self.max_scenarios <= 0:
             raise ValueError("max_scenarios must be positive.")
+        if self.map_radius <= 0.0:
+            raise ValueError("map_radius must be positive.")
+        if self.max_map_polylines <= 0:
+            raise ValueError("max_map_polylines must be positive.")
 
     # ------------------------------------------------------------------ #
     # Indexing (lazy: paths + window references only)                    #
     # ------------------------------------------------------------------ #
 
-    def _scenario_window_centers(self):
-        """
-        Compute the window-center scene indices for one scenario.
-
-        For splits with a future, this uses the base windowing rule. For the
-        test split (observation only, no future), every observed scene from the
-        first valid observation point to the last scene is a center.
-
-        Args:
-            None
-
-        Returns:
-            list[int]: Current-scene indices, identical for every scenario
-                because the sequence length is fixed.
-        """
-        if self.has_future:
-            return self.window_current_indices(self.sequence_len)
-
-        # Observation-only split: no future required; predict from each scene
-        # once a full observation history is available.
-        if self.sequence_len < self.sample_obs_len:
-            return []
-        return list(range(self.num_past, self.sequence_len, self.sliding_window))
-
-    def _data_dir(self):
-        """
-        Return the split's CSV directory.
-
-        Args:
-            None
-
-        Returns:
-            Path: Directory containing the split's scenario CSV files.
-        """
-        return self.root / self.split_info["data_dir"]
-
-    def _build_index(self, scenario_ids):
+    def _build_index(self):
         """
         Build the lazy sample index: one reference per (scenario, window).
 
         Args:
-            scenario_ids (Iterable[str] or None): Restrict to these scenario ids
-                (CSV stems), or None to use all CSVs in the split.
+            None.
 
         Returns:
             list[dict]: Sample references, each with keys "path",
                 "scenario_id", and "current_index".
 
         Raises:
-            FileNotFoundError: If the split directory or a requested CSV is
-                missing.
+            FileNotFoundError: If the split directory is missing.
         """
-        data_dir = self._data_dir()
+        data_dir = self.data_dir
         if not data_dir.is_dir():
             raise FileNotFoundError(f"Missing Argoverse 1 split directory: {data_dir}")
 
-        csv_paths = self._scenario_csv_paths(data_dir, scenario_ids)
+        csv_paths = sorted(data_dir.glob("*.csv"))
         csv_paths = self.select_fraction(csv_paths)
         if self.max_scenarios is not None:
             csv_paths = csv_paths[: self.max_scenarios]
@@ -229,32 +221,6 @@ class Argoverse1Dataset(BaseTrajectoryDataset):
                     "current_index": current_index,
                 })
         return samples
-
-    def _scenario_csv_paths(self, data_dir, scenario_ids):
-        """
-        Resolve the ordered list of scenario CSV paths for the split.
-
-        Args:
-            data_dir (Path): The split's CSV directory.
-            scenario_ids (Iterable[str] or None): Restrict to these scenario ids
-                (CSV stems), or None to use all CSVs.
-
-        Returns:
-            list[Path]: Sorted CSV paths.
-
-        Raises:
-            FileNotFoundError: If a requested scenario CSV is missing.
-        """
-        if scenario_ids is None:
-            return sorted(data_dir.glob("*.csv"))
-
-        paths = []
-        for scenario_id in sorted({str(sid) for sid in scenario_ids}):
-            csv_path = data_dir / f"{scenario_id}.csv"
-            if not csv_path.is_file():
-                raise FileNotFoundError(f"Missing Argoverse 1 scenario CSV: {csv_path}")
-            paths.append(csv_path)
-        return paths
 
     # ------------------------------------------------------------------ #
     # Raw CSV reading                                                    #
@@ -330,8 +296,8 @@ class Argoverse1Dataset(BaseTrajectoryDataset):
         tracks, timestamps, city_name = self._build_tracks(rows)
 
         current_index = sample_ref["current_index"]
-        past_idx = self.past_indices(current_index)
-        future_idx = self.future_indices(len(timestamps), current_index) if self.has_future else []
+        past_idx = self.past_scene_indices(current_index)
+        future_idx = self.future_scene_indices(len(timestamps), current_index) if self.has_future else []
         if self.has_future and future_idx is None:
             future_idx = []
 
@@ -364,6 +330,7 @@ class Argoverse1Dataset(BaseTrajectoryDataset):
             "metadata": {
                 "dataset": "argoverse1",
                 "city_name": city_name,
+                **self._sampling_metadata(),
             },
             "objects": objects,
         }
@@ -381,13 +348,23 @@ class Argoverse1Dataset(BaseTrajectoryDataset):
 
         Returns:
             dict or None: The output object, or None if the track is missing a
-                required past/current position. Future positions are truncated
-                at the first missing timestamp.
+                current position or sufficient consecutive history. Future
+                positions are truncated at the first missing timestamp.
         """
         positions = track["positions"]
 
-        # Past and current presence are mandatory.
-        if any(timestamp not in positions for timestamp in past_times + [current_time]):
+        if current_time not in positions:
+            return None
+
+        available_past_times = []
+        for timestamp in reversed(past_times):
+            if timestamp not in positions:
+                break
+            available_past_times.append(timestamp)
+        available_past_times.reverse()
+
+        observation_length = len(available_past_times) + 1
+        if observation_length < self.required_obs_len:
             return None
 
         # Keep future positions only up to the first missing timestamp.
@@ -397,17 +374,23 @@ class Argoverse1Dataset(BaseTrajectoryDataset):
                 break
             kept_future.append(timestamp)
 
-        target_agent = track["object_type"] == "AGENT"
+        target_agent = (
+            track["object_type"] == "AGENT"
+            and (
+                not self.has_future
+                or len(kept_future) >= self.required_pred_len
+            )
+        )
         raw_class = track["object_type"]
         return {
             "track_id": track_id,
-            "agent_class": to_canonical(raw_class, "argoverse1"),
+            "agent_class": to_canonical(raw_class, self.category_mapping),
             "target_agent": target_agent,
             "use_as_context": True,        # every agent is usable as context
             "use_as_past": target_agent,   # only target history is trusted as model past
-            "past_traj": [positions[t] for t in past_times],
-            "past_heading": [None for _ in past_times],
-            "past_velocity": [None for _ in past_times],
+            "past_traj": [positions[t] for t in available_past_times],
+            "past_heading": [None for _ in available_past_times],
+            "past_velocity": [None for _ in available_past_times],
             "current_state": {
                 "center": positions[current_time],
                 "heading": None,
@@ -548,9 +531,9 @@ class Argoverse1Dataset(BaseTrajectoryDataset):
             center (list[float] or None): The [x, y] center to prune around.
 
         Returns:
-            dict or None: Unified map geometry with lanes within the coarse
-                scenario bound around `center` (capped at
-                `MAX_MAP_POLYLINES`), or None if no center / file is available.
+            dict or None: Unified map geometry with lanes within `map_radius`
+                of `center`, capped at `max_map_polylines`, or None if no
+                center or map file is available.
         """
         if center is None:
             return None
@@ -565,7 +548,7 @@ class Argoverse1Dataset(BaseTrajectoryDataset):
             if polyline.shape[0] < 2:
                 continue
             distances = np.linalg.norm(polyline[:, :2] - center[None, :], axis=1)
-            if np.min(distances) <= self.COARSE_MAP_RADIUS_METERS:
+            if np.min(distances) <= self.map_radius:
                 lanes.append({
                     "id": lane["id"],
                     "centerline": polyline[:, :2].tolist(),
@@ -577,7 +560,7 @@ class Argoverse1Dataset(BaseTrajectoryDataset):
                     "has_traffic_control": lane["has_traffic_control"],
                     "turn_direction": lane["turn_direction"],
                 })
-                if len(lanes) >= self.MAX_MAP_POLYLINES:
+                if len(lanes) >= self.max_map_polylines:
                     break
 
         return {"lanes": lanes, "polygons": [], "polylines": []}
@@ -715,4 +698,4 @@ class Argoverse1Dataset(BaseTrajectoryDataset):
             dict: The unified output sample.
         """
         sample = self._build_sample(self.samples[index])
-        return self._apply_trajectory_tags(sample)
+        return sample

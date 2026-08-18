@@ -6,7 +6,7 @@ import math
 import numpy as np
 import torch
 
-from data.datasets.categories import CANONICAL_CLASSES, UNKNOWN
+from utils.categories import CANONICAL_CLASSES, UNKNOWN
 
 from ..base import BaseMapFeaturePreprocessor, MAP_LAYER_KEYS, as_xy_array
 

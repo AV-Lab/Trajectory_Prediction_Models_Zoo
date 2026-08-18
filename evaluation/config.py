@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-from training.config import coerce_component_params
+from data.datasets.base_dataset import BaseTrajectoryDataset
+from training.config import coerce_component_params, resolve_dataset_sample_fps
 from training.registry import (
     fetch_component,
     resolve_component_config,
@@ -36,10 +37,23 @@ def build_config_evaluation(
         "dataloader", dataloader_name, component_params.get("dataloader", {})
     )
 
-    _set_shared_param(model_params, "obs_len", int(obs_len), "model")
-    _set_shared_param(model_params, "pred_len", int(pred_len), "model")
-    _set_shared_param(dataset_params, "obs_len", int(obs_len), "dataset")
-    _set_shared_param(dataset_params, "pred_len", int(pred_len), "dataset")
+    dataset_spec = fetch_component("dataset", dataset_name)
+    sample_fps = resolve_dataset_sample_fps(dataset_spec, dataset_params)
+    obs_len = BaseTrajectoryDataset.resolve_sequence_length(
+        obs_len,
+        sample_fps,
+        "obs_len",
+    )
+    pred_len = BaseTrajectoryDataset.resolve_sequence_length(
+        pred_len,
+        sample_fps,
+        "pred_len",
+    )
+
+    _set_shared_param(model_params, "obs_len", obs_len, "model")
+    _set_shared_param(model_params, "pred_len", pred_len, "model")
+    _set_shared_param(dataset_params, "obs_len", obs_len, "dataset")
+    _set_shared_param(dataset_params, "pred_len", pred_len, "dataset")
     _set_shared_param(dataset_params, "root", str(data_path), "dataset")
     _set_shared_param(dataset_params, "split", str(split), "dataset")
 
@@ -60,8 +74,8 @@ def build_config_evaluation(
         "dataloader": resolve_component_config(
             "dataloader", {"name": dataloader_name, "params": dataloader_params}
         ),
-        "obs_len": int(obs_len),
-        "pred_len": int(pred_len),
+        "obs_len": obs_len,
+        "pred_len": pred_len,
         "output_representation": str(output_representation),
         "model_source": "config",
         "checkpoint": None,

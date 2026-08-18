@@ -4,7 +4,7 @@
 from collections import OrderedDict
 
 from .ego import ego_state_from_sample
-from .image import resolve_image_path
+from .image import resolve_image
 from .lidar import load_lidar_points
 from .map_vector import MAP_LAYER_KEYS, map_layers_from_data
 
@@ -27,7 +27,7 @@ def build_visualization_context(sample, mode="trajectory", no_lidar=False):
     mode = _resolve_mode(sample, mode=mode, no_lidar=no_lidar)
     ego_state = ego_state_from_sample(sample)
 
-    image_path = resolve_image_path(sensors_data) if mode == "image" else None
+    image = resolve_image(sensors_data) if mode == "image" else None
 
     context = {
         "mode": mode,
@@ -35,7 +35,7 @@ def build_visualization_context(sample, mode="trajectory", no_lidar=False):
         "map_layers": {},
         "map_polylines": [],
         "map_data": map_data,
-        "image_path": image_path,
+        "image": image,
         "ego_state": ego_state,
         "messages": [],
     }
@@ -43,7 +43,7 @@ def build_visualization_context(sample, mode="trajectory", no_lidar=False):
     if _uses_lidar(mode) and no_lidar:
         context["messages"].append("Lidar rendering disabled by --no_lidar.")
     elif _uses_lidar(mode):
-        context["point_cloud"] = load_lidar_points(sensors_data, ego_state=ego_state)
+        context["point_cloud"] = load_lidar_points(sensors_data)
         if context["point_cloud"] is None:
             context["messages"].append("No lidar point cloud available.")
 
@@ -52,7 +52,7 @@ def build_visualization_context(sample, mode="trajectory", no_lidar=False):
         if not context["map_polylines"]:
             context["messages"].append("No local HD vector map available.")
 
-    if mode == "image" and context["image_path"] is None:
+    if mode == "image" and context["image"] is None:
         context["messages"].append("No image frame available.")
 
     return context

@@ -1,114 +1,110 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import math
 import random
 
-from torch.utils.data import Dataset
+import numpy as np
 
-from data.taggers import TrajectoryTagger
+from torch.utils.data import Dataset
 
 
 class BaseTrajectoryDataset(Dataset):
     """
-    Shared base class for all TrajZoo trajectory-prediction datasets.
+    Base class that defines shared sampling parameters and scene-index logic.
+    Concrete datasets store lazy sample references and build samples on demand.
 
-    Every dataset (the native readers for SOTA datasets and the generic
-    `TrajZooDataset` that reads converted data) follows the same four-level
-    structure:
-
-        dataset  ->  scenarios  ->  scenes  ->  objects
-
-    A scenario is an ordered collection of scenes (one scene = one timestep).
-    A prediction "sample" is produced by sliding a window over the scenes of a
-    single scenario. For a window centered on the current scene, the sample
-    splits the agent trajectory into three parts:
-
-        past     : the `sample_obs_len - 1` scenes strictly BEFORE the current
-                   scene (stored as `past_traj`).
-        current  : the current scene itself. It is kept SEPARATE from the past
-                   and lives under `current_state` in the output sample, never
-                   inside `past_traj`.
-        future   : up to `pred_len` scenes strictly AFTER the current scene
-                   (stored as `future_traj`).
-
-    This class owns everything that is identical across datasets: the common
-    constructor arguments and their validation, dataset subsampling, the
-    windowing index math, and the partial-future selection rule. Subclasses
-    only implement how to read their raw data and how to turn it into the
-    unified sample dict.
-
-    Observation modes
-    -----------------
-    * Offline / standard evaluation: a window is kept only if it has the full
-      observation (`sample_obs_len == obs_len`) and the full future
-      (`pred_len`). This is the setting used for training and benchmark eval.
-    * Online evaluation (tracker mimicry): `sample_obs_len` can be smaller than
-      `obs_len` (the minimum history a tracker needs before it can predict),
-      and `allow_partial_future` keeps agents whose future is cut short by the
-      end of the scenario, as long as at least `min_future_len` future scenes
-      remain to score the prediction against.
+    Functions:
+        __init__: Store and resolve the shared dataset parameters.
+        _validate_parameters: Validate the shared parameter values.
+        select_fraction: Select a deterministic fraction of indexed data.
+        resolve_sequence_length: Convert points or seconds to integer points.
+        _resolve_fps: Resolve fixed or recording-specific sampling rates.
+        _resampled_timestamps: Build a uniform output timeline.
+        _resample_positions: Interpolate required position vectors.
+        resample_vector_features: Interpolate optional vector features.
+        _resample_headings: Interpolate optional angular fields.
+        _sampling_metadata: Return resolved sampling-rate metadata.
+        current_scene_indices: Return valid current-scene sample anchors.
+        past_scene_indices: Return past-scene indices for one anchor.
+        future_scene_indices: Return future-scene indices for one anchor.
+        __len__: Return the number of indexed sample references.
+        __getitem__: Require subclasses to construct one canonical sample.
     """
 
     def __init__(
         self,
         obs_len,
         pred_len,
-        sample_obs_len,
-        allow_partial_future,
-        min_future_len,
+        min_obs_len,
+        min_pred_len,
         sliding_window,
         sample_fraction,
         sample_seed,
+        native_fps,
+        sample_fps,
     ):
         """
         Initialize the shared dataset configuration.
 
         Args:
-            obs_len (int): Full observation length in scenes used for offline
-                training and evaluation.
-            pred_len (int): Prediction horizon in scenes (number of future
-                scenes a sample targets).
-            sample_obs_len (int or None): Number of observed scenes a sample
-                must have. Defaults to `obs_len` (offline mode). A smaller value
-                (>= 2) enables online tracker-style evaluation. Must not exceed
-                `obs_len`.
-            allow_partial_future (bool): If True, keep windows whose future is
-                shorter than `pred_len` (down to `min_future_len`). Used for
-                online evaluation near the end of a scenario.
-            min_future_len (int): Minimum number of future scenes a window must
-                have when `allow_partial_future` is True. Must be in
-                [1, pred_len].
+            obs_len (int or str): Full observation length as a point count, or
+                a duration such as `"3.2s"` resolved using `sample_fps`.
+            pred_len (int or str): Prediction horizon as a point count, or a
+                duration such as `"4.8s"` resolved using `sample_fps`.
+            min_obs_len (int): Minimum accepted observation length, including
+                the current scene. `-1` requires the full `obs_len`.
+            min_pred_len (int): Minimum accepted future length. `-1` requires
+                the full `pred_len`.
             sliding_window (int): Stride between consecutive window centers
                 within a scenario. Must be positive.
             sample_fraction (float or None): Fraction of the data to keep, in
                 (0, 1]. None or 1.0 keeps everything.
             sample_seed (int): Seed for the deterministic subsampling RNG.
+            native_fps (float or None): Frequency of native trajectory states.
+                None means the child dataset must resolve it per recording.
+            sample_fps (float or None): Frequency of returned trajectory
+                states. None preserves the resolved native frequency.
 
         Returns:
             None
         """
-        self.obs_len = int(obs_len)
-        self.pred_len = int(pred_len)
-        self.sample_obs_len = (
-            self.obs_len
-            if sample_obs_len is None
-            else int(sample_obs_len)
+        self.native_fps = (
+            None if native_fps is None else float(native_fps)
         )
-
-        # Number of PAST scenes (current scene excluded). The current scene is
-        # the observation point, so past length is one less than the number of
-        # observed scenes.
-        self.num_past = self.sample_obs_len - 1
-
-        self.allow_partial_future = bool(allow_partial_future)
-        self.min_future_len = int(min_future_len)
+        self.sample_fps = (
+            None if sample_fps is None else float(sample_fps)
+        )
+        sequence_fps = (
+            self.sample_fps if self.sample_fps is not None else self.native_fps
+        )
+        self.obs_len = self.resolve_sequence_length(
+            obs_len,
+            sequence_fps,
+            "obs_len",
+        )
+        self.pred_len = self.resolve_sequence_length(
+            pred_len,
+            sequence_fps,
+            "pred_len",
+        )
+        self.min_obs_len = int(min_obs_len)
+        self.min_pred_len = int(min_pred_len)
+        self.required_obs_len = (
+            self.obs_len if self.min_obs_len == -1 else self.min_obs_len
+        )
+        self.required_pred_len = (
+            self.pred_len if self.min_pred_len == -1 else self.min_pred_len
+        )
         self.sliding_window = int(sliding_window)
         self.sample_fraction = (
             1.0 if sample_fraction is None else float(sample_fraction)
         )
         self.sample_seed = int(sample_seed)
+        # Most dataset splits include future ground truth. Readers for
+        # observation-only test splits override this after resolving the split.
+        self.has_future = True
         BaseTrajectoryDataset._validate_parameters(self)
-        self._trajectory_tagger = TrajectoryTagger()
 
     # ------------------------------------------------------------------ #
     # Argument validation                                                #
@@ -123,50 +119,429 @@ class BaseTrajectoryDataset(Dataset):
         Returns:
             None.
         """
-        if self.sample_obs_len < 2:
-            raise ValueError("sample_obs_len must be at least 2.")
-        if self.sample_obs_len > self.obs_len:
-            raise ValueError("sample_obs_len cannot be greater than obs_len.")
-        if self.min_future_len < 1:
-            raise ValueError("min_future_len must be at least 1.")
-        if self.min_future_len > self.pred_len:
-            raise ValueError("min_future_len cannot be greater than pred_len.")
+        if self.obs_len < 2:
+            raise ValueError("obs_len must be at least 2.")
+        if self.pred_len < 1:
+            raise ValueError("pred_len must be at least 1.")
+        if self.min_obs_len != -1 and not 2 <= self.min_obs_len <= self.obs_len:
+            raise ValueError("min_obs_len must be -1 or between 2 and obs_len.")
+        if self.min_pred_len != -1 and not (
+            1 <= self.min_pred_len <= self.pred_len
+        ):
+            raise ValueError("min_pred_len must be -1 or between 1 and pred_len.")
         if self.sliding_window <= 0:
             raise ValueError("sliding_window must be positive.")
         if self.sample_fraction <= 0.0 or self.sample_fraction > 1.0:
             raise ValueError("sample_fraction must be in the interval (0, 1].")
+        if self.native_fps is not None and self.native_fps <= 0.0:
+            raise ValueError("native_fps must be positive when specified.")
+        if self.sample_fps is not None and self.sample_fps <= 0.0:
+            raise ValueError("sample_fps must be positive when specified.")
+        if (
+            self.native_fps is not None
+            and self.sample_fps is not None
+            and self.sample_fps > self.native_fps
+        ):
+            raise ValueError("sample_fps must not exceed native_fps.")
+
+    # ------------------------------------------------------------------ #
+    # Temporal sampling                                                  #
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def resolve_sequence_length(value, sample_fps, name="sequence_length"):
+        """Resolve a user-facing point count or duration to integer points.
+
+        Args:
+            value (int or str): Integer point count, an integer string, or a
+                duration string ending in `s`, such as `"3.2s"`.
+            sample_fps (float or None): Frequency of returned trajectory
+                points. Required when `value` is a duration.
+            name (str): Parameter name used in validation errors.
+
+        Returns:
+            int: Positive number of trajectory points.
+
+        Raises:
+            TypeError: If `value` is neither an integer nor a string.
+            ValueError: If the value is malformed, non-positive, or the
+                duration does not map to an integer number of points.
+        """
+        if isinstance(value, bool):
+            raise TypeError(f"{name} must be an integer or duration string.")
+
+        if isinstance(value, int):
+            points = value
+        elif isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized.endswith("s"):
+                if sample_fps is None:
+                    raise ValueError(
+                        f"{name} uses seconds, so sample_fps must be specified."
+                    )
+                try:
+                    seconds = float(normalized[:-1].strip())
+                except ValueError as exc:
+                    raise ValueError(
+                        f"{name} must be an integer or a duration such as '3.2s'."
+                    ) from exc
+                if not math.isfinite(seconds) or seconds <= 0.0:
+                    raise ValueError(f"{name} duration must be positive and finite.")
+                exact_points = seconds * float(sample_fps)
+                points = int(round(exact_points))
+                if not math.isclose(exact_points, points, abs_tol=1e-9):
+                    raise ValueError(
+                        f"{name}={value!r} at sample_fps={sample_fps} produces "
+                        f"{exact_points:g} points; the result must be an integer."
+                    )
+            else:
+                try:
+                    points = int(normalized)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"{name} must be an integer or a duration such as '3.2s'."
+                    ) from exc
+                if str(points) != normalized and normalized != f"+{points}":
+                    raise ValueError(
+                        f"{name} must be an integer or a duration such as '3.2s'."
+                    )
+        else:
+            raise TypeError(f"{name} must be an integer or duration string.")
+
+        if points <= 0:
+            raise ValueError(f"{name} must resolve to a positive number of points.")
+        return points
+
+    def _resolve_fps(self, native_fps=None):
+        """Resolve the native and returned trajectory frequencies.
+
+        Args:
+            native_fps (float or None): Recording-specific native frequency.
+                Required when the dataset-level `native_fps` is None. When
+                both are present, their values must agree.
+
+        Returns:
+            tuple[float, float]: Resolved `(native_fps, sample_fps)`. A null
+                `sample_fps` resolves to the native frequency.
+
+        Raises:
+            ValueError: If a frequency is unavailable, non-positive,
+                inconsistent, or requests upsampling.
+        """
+        recording_fps = None if native_fps is None else float(native_fps)
+        if recording_fps is not None and recording_fps <= 0.0:
+            raise ValueError("Recording native_fps must be positive.")
+        if (
+            recording_fps is not None
+            and self.native_fps is not None
+            and not math.isclose(recording_fps, self.native_fps)
+        ):
+            raise ValueError(
+                "Recording native_fps does not match the configured native_fps."
+            )
+
+        resolved_native = (
+            self.native_fps if recording_fps is None else recording_fps
+        )
+        if resolved_native is None:
+            raise ValueError(
+                "native_fps must be configured or supplied by the recording."
+            )
+
+        resolved_sample = (
+            resolved_native if self.sample_fps is None else self.sample_fps
+        )
+        if resolved_sample > resolved_native and not math.isclose(
+            resolved_sample,
+            resolved_native,
+        ):
+            raise ValueError("sample_fps must not exceed native_fps.")
+        return float(resolved_native), float(resolved_sample)
+
+    def _resampled_timestamps(self, timestamps, native_fps=None):
+        """Generate the exact uniform timeline requested by `sample_fps`.
+
+        Args:
+            timestamps (Sequence[float]): Strictly increasing native times in
+                seconds.
+            native_fps (float or None): Optional recording-specific frequency.
+
+        Returns:
+            np.ndarray: Uniform sample timestamps spanning the available
+                interval. Native timestamps are preserved when no rate change
+                is requested.
+        """
+        source_times = self._validated_timestamps(timestamps, "timestamps")
+        resolved_native, resolved_sample = self._resolve_fps(native_fps)
+        if source_times.size <= 1 or math.isclose(
+            resolved_native,
+            resolved_sample,
+        ):
+            return source_times.copy()
+
+        duration = source_times[-1] - source_times[0]
+        num_intervals = int(math.floor(duration * resolved_sample + 1e-9))
+        return source_times[0] + (
+            np.arange(num_intervals + 1, dtype=float) / resolved_sample
+        )
+
+    @staticmethod
+    def _resample_positions(source_times, positions, sample_times):
+        """Linearly interpolate required positions onto a sampled timeline.
+
+        Args:
+            source_times (Sequence[float]): Strictly increasing source times.
+            positions (array-like): Finite coordinates with shape `[N, D]`.
+            sample_times (Sequence[float]): Requested times inside the source
+                interval.
+
+        Returns:
+            np.ndarray: Interpolated coordinates with shape `[M, D]`.
+
+        Raises:
+            ValueError: If timestamps, shapes, values, or bounds are invalid.
+        """
+        source_times = BaseTrajectoryDataset._validated_timestamps(
+            source_times,
+            "source_times",
+        )
+        sample_times = BaseTrajectoryDataset._validated_timestamps(
+            sample_times,
+            "sample_times",
+            allow_empty=True,
+        )
+        positions = np.asarray(positions, dtype=float)
+        if positions.ndim != 2 or positions.shape[0] != source_times.size:
+            raise ValueError("positions must have shape [N, D].")
+        if not np.all(np.isfinite(positions)):
+            raise ValueError("positions must contain only finite values.")
+        BaseTrajectoryDataset._validate_sample_bounds(
+            source_times,
+            sample_times,
+        )
+        if sample_times.size == 0:
+            return np.empty((0, positions.shape[1]), dtype=float)
+        return np.column_stack([
+            np.interp(sample_times, source_times, positions[:, dimension])
+            for dimension in range(positions.shape[1])
+        ])
+
+    @staticmethod
+    def resample_vector_features(source_times, values, sample_times):
+        """Interpolate optional vector features without bridging missing data.
+
+        This method is intended for optional trajectory attributes such as
+        velocity `[vx, vy]`, acceleration `[ax, ay]`, or another vector-valued
+        feature. Unlike positions, these attributes may legitimately be
+        unavailable at some source timestamps.
+
+        Args:
+            source_times (Sequence[float]): Strictly increasing source times.
+            values (Sequence[Sequence[float] or None]): Optional source feature
+                vectors aligned with `source_times`, such as velocities or
+                accelerations.
+            sample_times (Sequence[float]): Requested times inside the source
+                interval.
+
+        Returns:
+            list[list[float] or None]: Interpolated vectors. A value is None
+                unless an exact source value exists or both interpolation
+                endpoints are finite vectors of the same shape.
+
+        Raises:
+            ValueError: If timestamps, lengths, dimensions, or bounds differ.
+        """
+        source_times = BaseTrajectoryDataset._validated_timestamps(
+            source_times,
+            "source_times",
+        )
+        sample_times = BaseTrajectoryDataset._validated_timestamps(
+            sample_times,
+            "sample_times",
+            allow_empty=True,
+        )
+        values = list(values)
+        if len(values) != source_times.size:
+            raise ValueError("values must align one-to-one with source_times.")
+        BaseTrajectoryDataset._validate_sample_bounds(
+            source_times,
+            sample_times,
+        )
+
+        output = []
+        for sample_time in sample_times:
+            right = int(np.searchsorted(source_times, sample_time, side="left"))
+            if right == source_times.size:
+                right -= 1
+            if right < source_times.size and math.isclose(
+                source_times[right],
+                sample_time,
+                abs_tol=1e-9,
+            ):
+                value = values[right]
+                output.append(None if value is None else list(map(float, value)))
+                continue
+
+            left = right - 1
+            left_value = values[left]
+            right_value = values[right]
+            if left_value is None or right_value is None:
+                output.append(None)
+                continue
+            left_array = np.asarray(left_value, dtype=float)
+            right_array = np.asarray(right_value, dtype=float)
+            if (
+                left_array.ndim != 1
+                or right_array.shape != left_array.shape
+                or not np.all(np.isfinite(left_array))
+                or not np.all(np.isfinite(right_array))
+            ):
+                raise ValueError("Optional vectors must be finite and equally shaped.")
+            weight = (
+                (sample_time - source_times[left])
+                / (source_times[right] - source_times[left])
+            )
+            output.append(
+                (left_array + weight * (right_array - left_array)).tolist()
+            )
+        return output
+
+    @staticmethod
+    def _resample_headings(source_times, headings, sample_times):
+        """Interpolate optional headings along the shortest angular path.
+
+        Args:
+            source_times (Sequence[float]): Strictly increasing source times.
+            headings (Sequence[float or None]): Source headings in radians.
+            sample_times (Sequence[float]): Requested times inside the source
+                interval.
+
+        Returns:
+            list[float or None]: Interpolated headings wrapped to `[-pi, pi]`.
+                Missing endpoints produce None.
+
+        Raises:
+            ValueError: If timestamps, lengths, values, or bounds are invalid.
+        """
+        source_times = BaseTrajectoryDataset._validated_timestamps(
+            source_times,
+            "source_times",
+        )
+        sample_times = BaseTrajectoryDataset._validated_timestamps(
+            sample_times,
+            "sample_times",
+            allow_empty=True,
+        )
+        headings = list(headings)
+        if len(headings) != source_times.size:
+            raise ValueError("headings must align one-to-one with source_times.")
+        BaseTrajectoryDataset._validate_sample_bounds(
+            source_times,
+            sample_times,
+        )
+
+        output = []
+        for sample_time in sample_times:
+            right = int(np.searchsorted(source_times, sample_time, side="left"))
+            if right == source_times.size:
+                right -= 1
+            if right < source_times.size and math.isclose(
+                source_times[right],
+                sample_time,
+                abs_tol=1e-9,
+            ):
+                heading = headings[right]
+                output.append(None if heading is None else float(heading))
+                continue
+
+            left = right - 1
+            left_heading = headings[left]
+            right_heading = headings[right]
+            if left_heading is None or right_heading is None:
+                output.append(None)
+                continue
+            left_heading = float(left_heading)
+            right_heading = float(right_heading)
+            if not math.isfinite(left_heading) or not math.isfinite(right_heading):
+                raise ValueError("Headings must be finite when provided.")
+            weight = (
+                (sample_time - source_times[left])
+                / (source_times[right] - source_times[left])
+            )
+            difference = math.atan2(
+                math.sin(right_heading - left_heading),
+                math.cos(right_heading - left_heading),
+            )
+            heading = left_heading + weight * difference
+            output.append(math.atan2(math.sin(heading), math.cos(heading)))
+        return output
+
+    def _sampling_metadata(self, native_fps=None):
+        """Return resolved sampling frequencies for canonical sample metadata.
+
+        Args:
+            native_fps (float or None): Optional recording-specific frequency.
+
+        Returns:
+            dict[str, float]: Numeric `native_fps` and `sample_fps` values.
+        """
+        resolved_native, resolved_sample = self._resolve_fps(native_fps)
+        return {
+            "native_fps": resolved_native,
+            "sample_fps": resolved_sample,
+        }
+
+    @staticmethod
+    def _validated_timestamps(timestamps, name, allow_empty=False):
+        """Validate and return a one-dimensional timestamp array.
+
+        Args:
+            timestamps (Sequence[float]): Timestamp values to validate.
+            name (str): Field name used in validation errors.
+            allow_empty (bool): Whether an empty sequence is accepted.
+
+        Returns:
+            np.ndarray: Finite, strictly increasing float timestamps.
+
+        Raises:
+            ValueError: If the timestamp sequence violates the contract.
+        """
+        timestamps = np.asarray(timestamps, dtype=float)
+        if timestamps.ndim != 1:
+            raise ValueError(f"{name} must have shape [N].")
+        if timestamps.size == 0 and not allow_empty:
+            raise ValueError(f"{name} must not be empty.")
+        if not np.all(np.isfinite(timestamps)):
+            raise ValueError(f"{name} must contain only finite values.")
+        if timestamps.size > 1 and np.any(np.diff(timestamps) <= 0.0):
+            raise ValueError(f"{name} must be strictly increasing.")
+        return timestamps
+
+    @staticmethod
+    def _validate_sample_bounds(source_times, sample_times):
+        """Validate that requested samples do not require extrapolation.
+
+        Args:
+            source_times (np.ndarray): Non-empty source timestamp array.
+            sample_times (np.ndarray): Requested sample timestamp array.
+
+        Returns:
+            None.
+
+        Raises:
+            ValueError: If a requested timestamp lies outside the source span.
+        """
+        if sample_times.size == 0:
+            return
+        if (
+            sample_times[0] < source_times[0] - 1e-9
+            or sample_times[-1] > source_times[-1] + 1e-9
+        ):
+            raise ValueError("sample_times must lie inside the source interval.")
 
     # ------------------------------------------------------------------ #
     # Dataset subsampling                                                #
     # ------------------------------------------------------------------ #
-
-    def _apply_trajectory_tags(self, sample):
-        """
-        Tag every object's future trajectory with a motion pattern, in place.
-
-        Writes obj["tags"]["motion_pattern"] for each object in the sample using
-        TrajectoryTagger on obj["future_traj"]. Objects with an empty or
-        too-short future are tagged "stationary" by the tagger. The sample is
-        returned for convenience.
-
-        Args:
-            sample (dict): A built sample with an "objects" list, each object
-                having a "future_traj".
-
-        Returns:
-            dict: The same sample, with obj["tags"] populated on each object.
-        """
-        for obj in sample.get("objects", []):
-            future_traj = obj.get("future_traj")
-            if future_traj is None:
-                future_traj = []
-            label = self._trajectory_tagger.tag_trajectory(future_traj)
-            tags = obj.get("tags")
-            if not isinstance(tags, dict):
-                tags = {}
-                obj["tags"] = tags
-            tags["motion_pattern"] = label
-        return sample
 
     def select_fraction(self, items):
         """
@@ -199,15 +574,14 @@ class BaseTrajectoryDataset(Dataset):
     # Windowing                                                          #
     # ------------------------------------------------------------------ #
 
-    def window_current_indices(self, num_scenes):
+    def current_scene_indices(self, num_scenes):
         """
         Return the list of current-scene indices for a scenario of
         `num_scenes` scenes.
 
-        Each returned index `c` is a valid observation point: it has enough
-        scenes before it for the past (`num_past`) and enough scenes after it
-        for the future. The minimum required future length is `pred_len` in
-        offline mode, or `min_future_len` when partial futures are allowed.
+        Each returned index `c` has enough scenes before it for
+        `required_obs_len`. Splits with future ground truth also require
+        `required_pred_len` scenes after it; observation-only splits do not.
 
         Args:
             num_scenes (int): Number of scenes in the scenario.
@@ -216,26 +590,31 @@ class BaseTrajectoryDataset(Dataset):
             list[int]: Current-scene indices (one per window), strided by
                 `sliding_window`. Empty if the scenario is too short to yield
                 any valid window.
-        """
-        required_future = self.min_future_len if self.allow_partial_future else self.pred_len
 
-        # Need num_past scenes before the current one and required_future after.
-        if num_scenes < self.num_past + 1 + required_future:
+        Example:
+            With `num_scenes=20`, `obs_len=5`, `pred_len=3`, and both minimum
+            lengths set to `-1`, this returns `[4, 5, ..., 16]`. With
+            `min_obs_len=2` and `min_pred_len=1`, it returns `[1, 2, ..., 18]`
+            when `sliding_window=1`. When `has_future=False`, every anchor from
+            the first valid observation through the final scene is returned.
+        """
+        required_past = self.required_obs_len - 1
+        required_future = self.required_pred_len if self.has_future else 0
+        if num_scenes < required_past + 1 + required_future:
             return []
 
-        first_current = self.num_past
+        first_current = required_past
         last_current = num_scenes - required_future - 1
         return list(range(first_current, last_current + 1, self.sliding_window))
 
-    def future_indices(self, num_scenes, current_index):
+    def future_scene_indices(self, num_scenes, current_index):
         """
         Return the future-scene indices for a window centered on
         `current_index`, or None if the window cannot satisfy the future-length
         requirement.
 
-        Offline mode requires exactly `pred_len` future scenes. Partial-future
-        mode accepts as few as `min_future_len` (capped at `pred_len`),
-        allowing windows near the end of a scenario to be kept.
+        The returned future contains as many scenes as available, capped at
+        `pred_len`, and must contain at least `required_pred_len` scenes.
 
         Args:
             num_scenes (int): Number of scenes in the scenario.
@@ -243,18 +622,21 @@ class BaseTrajectoryDataset(Dataset):
 
         Returns:
             list[int] or None: Future-scene indices (length in
-                [min_future_len, pred_len] for partial mode, exactly `pred_len`
-                for offline mode), or None if the requirement is not met.
+                [required_pred_len, pred_len]), or None if the requirement is
+                not met.
+
+        Example:
+            With `num_scenes=20`, `current_index=10`, and `pred_len=3`, this
+            returns `[11, 12, 13]`. With `current_index=18` and
+            `min_pred_len=1`, it returns `[19]`; with `min_pred_len=-1`, it
+            returns None because the full three-scene future is unavailable.
         """
         stop = min(num_scenes, current_index + 1 + self.pred_len)
         indices = list(range(current_index + 1, stop))
 
-        if not self.allow_partial_future:
-            return indices if len(indices) == self.pred_len else None
+        return indices if len(indices) >= self.required_pred_len else None
 
-        return indices if len(indices) >= self.min_future_len else None
-
-    def past_indices(self, current_index):
+    def past_scene_indices(self, current_index):
         """
         Return the past-scene indices (current scene excluded).
 
@@ -262,10 +644,21 @@ class BaseTrajectoryDataset(Dataset):
             current_index (int): Index of the current (observation) scene.
 
         Returns:
-            list[int]: The `num_past` scene indices immediately before
-                `current_index`, in chronological order.
+            list[int] or None: Up to `obs_len - 1` scene indices immediately
+                before `current_index`, in chronological order, or None when
+                the minimum observation length is unavailable.
+
+        Example:
+            With `obs_len=5`, `current_index=10`, this returns `[6, 7, 8, 9]`.
+            With `current_index=1` and `min_obs_len=2`, it returns `[0]`; with
+            `min_obs_len=-1`, it returns None because the full five-scene
+            observation is unavailable.
         """
-        return list(range(current_index - self.num_past, current_index))
+        first_index = max(0, current_index - (self.obs_len - 1))
+        indices = list(range(first_index, current_index))
+        if len(indices) + 1 < self.required_obs_len:
+            return None
+        return indices
 
     # ------------------------------------------------------------------ #
     # Dataset protocol                                                   #
@@ -273,13 +666,13 @@ class BaseTrajectoryDataset(Dataset):
 
     def __len__(self):
         """
-        Return the number of built samples.
+        Return the number of indexed sample references.
 
         Args:
             None
 
         Returns:
-            int: Number of samples produced by windowing.
+            int: Number of samples available through the dataset.
         """
         return len(self.samples)
 

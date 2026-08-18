@@ -68,7 +68,6 @@ class SceneProvider:
             "ego_center": ego_state.get("center") if ego_state else None,
             "agent_center": items[0]["current"] if items else None,
             "viz_mode": viz_context["mode"],
-            "image_path": viz_context["image_path"],
             "map_info": map_info_from_data(viz_context["map_data"]),
             "messages": viz_context["messages"],
         }
@@ -81,7 +80,7 @@ class SceneProvider:
             "map_layers": viz_context["map_layers"],
             "map_polylines": viz_context["map_polylines"],
             "map_data": viz_context["map_data"],
-            "image_path": viz_context["image_path"],
+            "image": viz_context["image"],
             "ego_state": viz_context["ego_state"],
             "stats": stats,
         }

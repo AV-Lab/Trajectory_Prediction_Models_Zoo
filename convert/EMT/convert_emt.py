@@ -195,7 +195,7 @@ def build_objects_by_frame(annotation):
     return objects_by_frame, track_count
 
 
-def build_scenario(video_name, frames_dir, annotation, frame_size):
+def build_scenario(video_name, frames_dir, annotation, frame_size, fps):
     """
     Build one trajzoo_v1 scenario from an EMT video.
 
@@ -204,6 +204,7 @@ def build_scenario(video_name, frames_dir, annotation, frame_size):
         frames_dir (Path): The video's frames directory.
         annotation (dict): The video's track annotations.
         frame_size (tuple[int, int]): (width, height) of the video.
+        fps (float): Frequency represented by consecutive converted scenes.
 
     Returns:
         dict or None: A trajzoo_v1 scenario, or None if it has no frames.
@@ -219,8 +220,13 @@ def build_scenario(video_name, frames_dir, annotation, frame_size):
         image_path = resolve_frame_image(frames_dir, frame_id)
         scenes.append({
             "scene_id": str(frame_id),
+            "timestamp_seconds": scene_index / float(fps),
             "ego_state": None,   # fixed camera; no ego vehicle
-            "sensors_data": {"image": image_path},
+            "sensors_data": {
+                "images": [image_path],
+                "lidar": None,
+                "calibration": None,
+            },
             "map_data": None,
             "metadata": {
                 "scene_index": scene_index,
@@ -233,7 +239,7 @@ def build_scenario(video_name, frames_dir, annotation, frame_size):
     return {"scenario_id": str(video_name), "scenes": scenes}
 
 
-def convert_video(dataset_root, split, video_name, frame_size):
+def convert_video(dataset_root, split, video_name, frame_size, fps):
     """
     Build a scenario for one EMT video, or None if its files are missing/empty.
 
@@ -242,6 +248,7 @@ def convert_video(dataset_root, split, video_name, frame_size):
         split (str): The split name (for logging).
         video_name (str): The video name.
         frame_size (tuple[int, int]): (width, height).
+        fps (float): Frequency represented by consecutive converted scenes.
 
     Returns:
         dict or None: The trajzoo_v1 scenario, or None.
@@ -256,7 +263,13 @@ def convert_video(dataset_root, split, video_name, frame_size):
         print(f"[skip] Missing frames directory for {split}/{video_name}: {frames_dir}")
         return None
 
-    scenario = build_scenario(video_name, frames_dir, read_json(annotation_path), frame_size)
+    scenario = build_scenario(
+        video_name,
+        frames_dir,
+        read_json(annotation_path),
+        frame_size,
+        fps,
+    )
     if scenario is None:
         print(f"[skip] Empty annotation for {split}/{video_name}")
         return None
@@ -282,7 +295,13 @@ def convert_split(dataset_root, output_dir, split, fps=DEFAULT_FPS):
 
     scenarios = []
     for video_name, frame_size in sorted(split_to_videos[split].items()):
-        scenario = convert_video(dataset_root, split, video_name, frame_size)
+        scenario = convert_video(
+            dataset_root,
+            split,
+            video_name,
+            frame_size,
+            fps,
+        )
         if scenario is not None:
             scenarios.append(scenario)
 

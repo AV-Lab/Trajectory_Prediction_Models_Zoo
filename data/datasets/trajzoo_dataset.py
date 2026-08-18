@@ -3,11 +3,10 @@
 
 import math
 import pickle
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from .base_dataset import BaseTrajectoryDataset
-from .categories import CANONICAL_CLASSES, to_canonical
+from utils.categories import CANONICAL_CLASSES
 
 
 class TrajZooDataset(BaseTrajectoryDataset):
@@ -28,12 +27,14 @@ class TrajZooDataset(BaseTrajectoryDataset):
         {
           "format": "trajzoo_v1",          # required
           "dataset": <str>,                # required
+          "fps": <float>,                  # required, written by converter
           "scenarios": [                   # required
             {
               "scenario_id": <str>,        # required
               "scenes": [                  # required, ALREADY in chronological order
                 {
                   "scene_id":     <str>,   # required
+                  "timestamp_seconds": <float>, # required, strictly increasing
                   "ego_state":    <dict|None>,   # required key
                   "sensors_data": <dict|None>,   # required key
                   "map_data":     <dict|None>,   # required key
@@ -45,6 +46,10 @@ class TrajZooDataset(BaseTrajectoryDataset):
                       "target_agent":   <bool>,   # required
                       "use_as_context": <bool>,   # required
                       "use_as_past":    <bool>,   # required
+                      "metadata": {               # required
+                        "raw_class": <str>,       # required, native category
+                        ...                        # other optional object metadata
+                      },
                       "state": {                  # required
                         "center":   [x, y],       # required
                         "heading":  <float|None>, # optional (may be absent)
@@ -90,13 +95,14 @@ class TrajZooDataset(BaseTrajectoryDataset):
               "target_agent":    <bool>,
               "use_as_context":  <bool>,
               "use_as_past":     <bool>,
-              "past_traj":       [[x, y], ...],     # num_past entries
+              "past_traj":       [[x, y], ...],     # up to obs_len - 1 entries
               "past_heading":    [...],
               "past_velocity":   [...],
               "current_state":   {"center", "heading", "velocity", "bbox"},
               "future_traj":     [[x, y], ...],     # up to pred_len entries
               "future_heading":  [...],
               "future_velocity": [...],
+              "metadata":        {"raw_class": <str>, ...},
             },
             ...
           ]
@@ -134,6 +140,8 @@ class TrajZooDataset(BaseTrajectoryDataset):
         split,
         obs_len,
         pred_len,
+        native_fps,
+        sample_fps,
         scenario_ids,
         max_scenarios,
         load_map,
@@ -148,20 +156,51 @@ class TrajZooDataset(BaseTrajectoryDataset):
                 sample ids.
             obs_len (int): Full observation length in scenes (see base class).
             pred_len (int): Prediction horizon in scenes (see base class).
+            native_fps (float or None): Native trajectory frequency, or None
+                when it will be read from converted data.
+            sample_fps (float or None): Requested output frequency; None
+                preserves the native frequency.
             scenario_ids (Iterable[str] or None): Optional scenario id filter.
             max_scenarios (int or None): Optional cap on non-empty scenarios
                 after filtering/fraction.
             load_map (bool): Whether output samples should include stored map_data.
-            **kwargs: Forwarded to `BaseTrajectoryDataset` (e.g. sample_obs_len,
-                allow_partial_future, min_future_len, sliding_window,
+            **kwargs: Forwarded to `BaseTrajectoryDataset` (e.g. min_obs_len,
+                min_pred_len, sliding_window,
                 sample_fraction, sample_seed).
 
         Returns:
             None
         """
-        super().__init__(obs_len=obs_len, pred_len=pred_len, **kwargs)
         self.root = Path(root)
-        self.split = split
+        self.split = str(split)
+        self.data = self._load_file()
+
+        converted_fps = float(self.data["fps"])
+        if native_fps is not None and not math.isclose(
+            float(native_fps),
+            converted_fps,
+        ):
+            raise ValueError(
+                f"Configured native_fps={native_fps} does not match "
+                f"converter fps={converted_fps} in {self.split}.pkl."
+            )
+        if sample_fps is not None and not math.isclose(
+            float(sample_fps),
+            converted_fps,
+        ):
+            raise ValueError(
+                "TrajZooDataset does not resample converted trajectories; "
+                f"sample_fps={sample_fps} must match converter "
+                f"fps={converted_fps}."
+            )
+
+        super().__init__(
+            obs_len=obs_len,
+            pred_len=pred_len,
+            native_fps=converted_fps,
+            sample_fps=converted_fps,
+            **kwargs,
+        )
         self.scenario_ids = {str(s) for s in scenario_ids} if scenario_ids is not None else None
         self.max_scenarios = (
             None if max_scenarios is None else int(max_scenarios)
@@ -169,14 +208,7 @@ class TrajZooDataset(BaseTrajectoryDataset):
         self.load_map = bool(load_map)
         self._validate_parameters()
 
-        self.data = self._load_file()
         self.dataset_name = self.data["dataset"]
-        self.class_mapping_path = (
-            Path(__file__).with_name("mappings")
-            / f"{str(self.dataset_name).strip().lower()}.xml"
-        )
-        self.class_mapping = self._load_class_mapping()
-        self._validate_class_mapping_coverage(self.data)
         self.samples = self._build_samples()
 
     def _validate_parameters(self):
@@ -216,83 +248,6 @@ class TrajZooDataset(BaseTrajectoryDataset):
         self._validate(data, path)
         return data
 
-    def _load_class_mapping(self):
-        """
-        Load an optional dataset mapping from ``data/datasets/mappings``.
-
-        Returns:
-            dict[str, str] or None: Mapping when the XML exists, else None.
-
-        Raises:
-            ValueError: If the dataset XML is malformed or maps to an
-                unsupported canonical class.
-        """
-        path = self.class_mapping_path
-        if not path.is_file():
-            return None
-
-        try:
-            tree = ET.parse(path)
-        except ET.ParseError as exc:
-            raise ValueError(f"Could not parse class mapping XML: {path}") from exc
-
-        mapping = {}
-        for elem in tree.getroot().findall(".//class"):
-            raw_class = elem.get("raw")
-            canonical_class = elem.get("canonical")
-            if raw_class is None or canonical_class is None:
-                raise ValueError(
-                    f"Each <class> in {path} must define raw and canonical attributes."
-                )
-            raw_class = str(raw_class).strip()
-            canonical_class = str(canonical_class).strip()
-            if not raw_class:
-                raise ValueError(f"Class mapping in {path} contains an empty raw class.")
-            if canonical_class not in CANONICAL_CLASSES:
-                raise ValueError(
-                    f"Unsupported canonical class '{canonical_class}' in {path}. "
-                    f"Allowed values: {list(CANONICAL_CLASSES)}."
-                )
-            previous = mapping.get(raw_class)
-            if previous is not None and previous != canonical_class:
-                raise ValueError(
-                    f"Conflicting mapping for raw class '{raw_class}' in {path}: "
-                    f"'{previous}' and '{canonical_class}'."
-                )
-            mapping[raw_class] = canonical_class
-
-        if not mapping:
-            raise ValueError(f"Class mapping XML contains no <class> entries: {path}")
-        return mapping
-
-    def _validate_class_mapping_coverage(self, data):
-        """
-        Ensure the dataset XML covers every raw class in converted data.
-
-        Args:
-            data (dict): Validated raw data dictionary.
-
-        Returns:
-            None
-
-        Raises:
-            ValueError: If the dataset XML exists but omits a raw class.
-        """
-        if self.class_mapping is None:
-            return
-
-        raw_classes = set()
-        for scenario in data["scenarios"]:
-            for scene in scenario["scenes"]:
-                for obj in scene["objects"]:
-                    raw_classes.add(obj["agent_class"])
-
-        missing = sorted(raw_class for raw_class in raw_classes if raw_class not in self.class_mapping)
-        if missing:
-            raise ValueError(
-                f"Class mapping {self.class_mapping_path} is missing raw class(es): {missing}"
-            )
-
     def _resolve_split_path(self):
         """
         Locate the `<split>.pkl` file under the dataset root.
@@ -327,16 +282,32 @@ class TrajZooDataset(BaseTrajectoryDataset):
         Raises:
             KeyError, TypeError, ValueError: On the first contract violation.
         """
-        self._require_keys(data, ("format", "dataset", "scenarios"), where="top level")
+        self._require_keys(
+            data,
+            ("format", "dataset", "fps", "scenarios"),
+            where="top level",
+        )
         if data["format"] != self.FORMAT:
             raise ValueError(
                 f"Unsupported TrajZoo format in {path}: "
                 f"expected '{self.FORMAT}', got '{data['format']}'."
             )
-        self._require_type(data["dataset"], str, where="'dataset'")
+        self._validate_non_empty_string(data["dataset"], field="dataset", where="top level")
+        self._validate_positive_number(data["fps"], field="fps", where="top level")
         self._require_type(data["scenarios"], list, where="'scenarios'")
 
+        scenario_ids = set()
         for scenario in data["scenarios"]:
+            self._require_keys(scenario, ("scenario_id",), where="scenario")
+            scenario_id = scenario["scenario_id"]
+            self._validate_non_empty_string(
+                scenario_id,
+                field="scenario_id",
+                where="scenario",
+            )
+            if scenario_id in scenario_ids:
+                raise ValueError(f"Duplicate scenario_id {scenario_id!r}.")
+            scenario_ids.add(scenario_id)
             self._validate_scenario(scenario)
 
     def _validate_scenario(self, scenario):
@@ -354,11 +325,41 @@ class TrajZooDataset(BaseTrajectoryDataset):
         """
         self._require_keys(scenario, ("scenario_id", "scenes"), where="scenario")
         scenario_id = scenario["scenario_id"]
-        self._require_type(scenario_id, str, where="'scenario_id'")
+        self._validate_non_empty_string(
+            scenario_id,
+            field="scenario_id",
+            where="scenario",
+        )
         self._require_type(scenario["scenes"], list, where=f"scenario '{scenario_id}' scenes")
 
+        scene_ids = set()
+        previous_timestamp = None
         for scene in scenario["scenes"]:
+            self._require_keys(scene, ("scene_id",), where=f"scenario '{scenario_id}' scene")
+            scene_id = scene["scene_id"]
+            self._validate_non_empty_string(
+                scene_id,
+                field="scene_id",
+                where=f"scenario {scenario_id!r}",
+            )
+            if scene_id in scene_ids:
+                raise ValueError(
+                    f"Duplicate scene_id {scene_id!r} in scenario "
+                    f"{scenario_id!r}."
+                )
+            scene_ids.add(scene_id)
             self._validate_scene(scene, scenario_id)
+            timestamp = float(scene["timestamp_seconds"])
+            if (
+                previous_timestamp is not None
+                and timestamp <= previous_timestamp
+            ):
+                raise ValueError(
+                    f"Scenes in scenario {scenario_id!r} must have strictly "
+                    "increasing timestamp_seconds values; got "
+                    f"{timestamp} after {previous_timestamp}."
+                )
+            previous_timestamp = timestamp
 
     def _validate_scene(self, scene, scenario_id):
         """
@@ -377,15 +378,212 @@ class TrajZooDataset(BaseTrajectoryDataset):
         where = f"scene in scenario '{scenario_id}'"
         self._require_keys(
             scene,
-            ("scene_id", "ego_state", "sensors_data", "map_data", "metadata", "objects"),
+            (
+                "scene_id",
+                "timestamp_seconds",
+                "ego_state",
+                "sensors_data",
+                "map_data",
+                "metadata",
+                "objects",
+            ),
             where=where,
         )
-        self._require_type(scene["scene_id"], str, where=f"'scene_id' in {where}")
+        self._validate_non_empty_string(
+            scene["scene_id"],
+            field="scene_id",
+            where=where,
+        )
         self._require_type(scene["objects"], list, where=f"'objects' in {where}")
+        self._validate_finite_number(
+            scene["timestamp_seconds"],
+            field="timestamp_seconds",
+            where=where,
+        )
+        if scene["metadata"] is not None:
+            self._require_type(
+                scene["metadata"],
+                dict,
+                where=f"'metadata' in {where}",
+            )
+        self._validate_ego_state(scene["ego_state"], scene["scene_id"], scenario_id)
+        self._validate_sensors_data(
+            scene["sensors_data"], scene["scene_id"], scenario_id
+        )
         self._validate_map_data(scene["map_data"], scene["scene_id"], scenario_id)
 
+        track_ids = set()
         for obj in scene["objects"]:
+            self._require_keys(obj, ("track_id",), where=f"object in {where}")
+            track_id = obj["track_id"]
+            self._validate_non_empty_string(
+                track_id,
+                field="track_id",
+                where=where,
+            )
+            if track_id in track_ids:
+                raise ValueError(
+                    f"Duplicate track_id {track_id!r} in scene "
+                    f"{scene['scene_id']!r} (scenario {scenario_id!r})."
+                )
+            track_ids.add(track_id)
             self._validate_object(obj, scene["scene_id"], scenario_id)
+
+    def _validate_ego_state(self, ego_state, scene_id, scenario_id):
+        """
+        Validate the optional ego vehicle state.
+
+        An absent ego vehicle is represented by None. When present,
+        `ego_state` must contain a `state` dict with a finite two-dimensional
+        `center`. The optional `heading`, `velocity`, and `z` fields are also
+        validated when present and not None.
+
+        Args:
+            ego_state (dict or None): Ego state payload to validate.
+            scene_id (str): Owning scene id, used in error messages.
+            scenario_id (str): Owning scenario id, used in error messages.
+
+        Returns:
+            None
+
+        Raises:
+            KeyError, TypeError, ValueError: On the first ego-state contract
+                violation.
+        """
+        if ego_state is None:
+            return
+
+        where = f"ego_state in scene '{scene_id}' (scenario '{scenario_id}')"
+        self._require_type(ego_state, dict, where=where)
+        self._require_keys(ego_state, ("state",), where=where)
+
+        self._validate_state(ego_state["state"], where=f"'state' in {where}")
+
+    def _validate_sensors_data(self, sensors_data, scene_id, scenario_id):
+        """
+        Validate sensor paths and their optional calibration matrices.
+
+        Args:
+            sensors_data (dict or None): Sensor payload to validate.
+            scene_id (str): Owning scene id, used in error messages.
+            scenario_id (str): Owning scenario id, used in error messages.
+
+        Returns:
+            None
+
+        Raises:
+            KeyError, TypeError, ValueError: On the first sensor contract
+                violation.
+        """
+        if sensors_data is None:
+            return
+
+        where = f"sensors_data in scene '{scene_id}' (scenario '{scenario_id}')"
+        self._require_type(sensors_data, dict, where=where)
+        self._require_keys(
+            sensors_data,
+            ("images", "lidar", "calibration"),
+            where=where,
+        )
+
+        images = sensors_data["images"]
+        self._require_type(images, list, where=f"'images' in {where}")
+        for index, path in enumerate(images):
+            self._validate_non_empty_string(
+                path,
+                field=f"images[{index}]",
+                where=where,
+            )
+
+        lidar = sensors_data["lidar"]
+        if lidar is not None:
+            self._validate_non_empty_string(lidar, field="lidar", where=where)
+
+        calibration = sensors_data["calibration"]
+        if calibration is None:
+            return
+
+        calibration_where = f"'calibration' in {where}"
+        self._require_type(calibration, dict, where=calibration_where)
+        self._require_keys(
+            calibration,
+            ("lidar_to_world", "camera_to_lidar", "camera_intrinsics"),
+            where=calibration_where,
+        )
+        self._validate_matrix(
+            calibration["lidar_to_world"],
+            rows=4,
+            columns=4,
+            field="lidar_to_world",
+            where=calibration_where,
+            optional=True,
+        )
+
+        for field, rows, columns in (
+            ("camera_to_lidar", 4, 4),
+            ("camera_intrinsics", 3, 3),
+        ):
+            matrices = calibration[field]
+            self._require_type(matrices, list, where=f"'{field}' in {calibration_where}")
+            if len(matrices) != len(images):
+                raise ValueError(
+                    f"Expected '{field}' in {calibration_where} to contain one "
+                    f"entry per image ({len(images)}), got {len(matrices)}."
+                )
+            for index, matrix in enumerate(matrices):
+                self._validate_matrix(
+                    matrix,
+                    rows=rows,
+                    columns=columns,
+                    field=f"{field}[{index}]",
+                    where=calibration_where,
+                    optional=True,
+                )
+
+    @staticmethod
+    def _validate_matrix(matrix, rows, columns, field, where, optional=False):
+        """
+        Validate one finite nested-list matrix with an exact shape.
+
+        Args:
+            matrix (list or None): Matrix value to validate.
+            rows (int): Required number of rows.
+            columns (int): Required number of columns.
+            field (str): Field name used in error messages.
+            where (str): Human-readable location used in error messages.
+            optional (bool): Whether None is accepted.
+
+        Returns:
+            None
+
+        Raises:
+            TypeError, ValueError: If the matrix has the wrong shape, contains
+                non-numeric values, or contains non-finite values.
+        """
+        if matrix is None and optional:
+            return
+        if not isinstance(matrix, list) or len(matrix) != rows:
+            raise ValueError(
+                f"Expected '{field}' in {where} to have shape "
+                f"[{rows}, {columns}]."
+            )
+        for row_index, row in enumerate(matrix):
+            if not isinstance(row, list) or len(row) != columns:
+                raise ValueError(
+                    f"Expected row {row_index} of '{field}' in {where} to "
+                    f"contain {columns} values."
+                )
+            for column_index, value in enumerate(row):
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise TypeError(
+                        f"Expected numeric value at [{row_index}, {column_index}] "
+                        f"of '{field}' in {where}, got {type(value).__name__}."
+                    )
+                if not math.isfinite(float(value)):
+                    raise ValueError(
+                        f"Expected finite value at [{row_index}, {column_index}] "
+                        f"of '{field}' in {where}, got {value}."
+                    )
 
     def _validate_map_data(self, map_data, scene_id, scenario_id):
         """
@@ -433,6 +631,11 @@ class TrajZooDataset(BaseTrajectoryDataset):
             str,
             where=f"'coordinate_frame' in {where}",
         )
+        self._validate_non_empty_string(
+            map_data["coordinate_frame"],
+            field="coordinate_frame",
+            where=where,
+        )
         self._require_type(map_data["lanes"], list, where=f"'lanes' in {where}")
         self._require_type(map_data["polygons"], list, where=f"'polygons' in {where}")
         self._require_type(map_data["polylines"], list, where=f"'polylines' in {where}")
@@ -452,10 +655,15 @@ class TrajZooDataset(BaseTrajectoryDataset):
         for idx, polyline in enumerate(map_data["polylines"]):
             self._validate_map_polyline(polyline, where=f"polyline {idx} in {where}")
 
+        self._validate_unique_map_ids(map_data["lanes"], "lane", where)
+        self._validate_unique_map_ids(map_data["polygons"], "polygon", where)
+        self._validate_unique_map_ids(map_data["polylines"], "polyline", where)
+        self._validate_lane_references(map_data["lanes"], where)
+
     def _validate_map_lane(self, lane, where):
         self._require_type(lane, dict, where=where)
         self._require_keys(lane, self.MAP_LANE_KEYS, where=where)
-        self._require_type(lane["id"], str, where=f"'id' in {where}")
+        self._validate_non_empty_string(lane["id"], field="id", where=where)
         self._validate_xy_points(lane["centerline"], min_points=2, field="centerline", where=where)
         self._validate_map_id_list(lane["predecessors"], field="predecessors", where=where)
         self._validate_map_id_list(lane["successors"], field="successors", where=where)
@@ -472,7 +680,7 @@ class TrajZooDataset(BaseTrajectoryDataset):
     def _validate_map_polygon(self, polygon, where):
         self._require_type(polygon, dict, where=where)
         self._require_keys(polygon, ("id", "type", "polygon"), where=where)
-        self._require_type(polygon["id"], str, where=f"'id' in {where}")
+        self._validate_non_empty_string(polygon["id"], field="id", where=where)
         self._validate_map_type(
             polygon["type"],
             allowed=self.MAP_POLYGON_TYPES,
@@ -484,7 +692,7 @@ class TrajZooDataset(BaseTrajectoryDataset):
     def _validate_map_polyline(self, polyline, where):
         self._require_type(polyline, dict, where=where)
         self._require_keys(polyline, ("id", "type", "polyline"), where=where)
-        self._require_type(polyline["id"], str, where=f"'id' in {where}")
+        self._validate_non_empty_string(polyline["id"], field="id", where=where)
         self._validate_map_type(
             polyline["type"],
             allowed=self.MAP_POLYLINE_TYPES,
@@ -496,12 +704,16 @@ class TrajZooDataset(BaseTrajectoryDataset):
     def _validate_map_id_list(self, values, field, where):
         self._require_type(values, list, where=f"'{field}' in {where}")
         for idx, value in enumerate(values):
-            self._require_type(value, str, where=f"'{field}[{idx}]' in {where}")
+            self._validate_non_empty_string(
+                value,
+                field=f"{field}[{idx}]",
+                where=where,
+            )
 
     def _validate_optional_str(self, value, field, where):
         if value is None:
             return
-        self._require_type(value, str, where=f"'{field}' in {where}")
+        self._validate_non_empty_string(value, field=field, where=where)
 
     def _validate_optional_bool(self, value, field, where):
         if value is None:
@@ -525,6 +737,59 @@ class TrajZooDataset(BaseTrajectoryDataset):
                 f"Unsupported map '{field}' value '{value}' in {where}. "
                 f"Allowed values: {sorted(allowed)}."
             )
+
+    def _validate_unique_map_ids(self, features, feature_name, where):
+        """Require unique identifiers within one map-feature collection.
+
+        Args:
+            features (list[dict]): Map features containing validated `id` keys.
+            feature_name (str): Feature label used in validation errors.
+            where (str): Human-readable map location used in errors.
+
+        Returns:
+            None.
+
+        Raises:
+            ValueError: If an identifier occurs more than once.
+        """
+        identifiers = set()
+        for feature in features:
+            identifier = feature["id"]
+            if identifier in identifiers:
+                raise ValueError(
+                    f"Duplicate {feature_name} id {identifier!r} in {where}."
+                )
+            identifiers.add(identifier)
+
+    def _validate_lane_references(self, lanes, where):
+        """Require lane-topology references to identify retained lanes.
+
+        Args:
+            lanes (list[dict]): Validated lane dictionaries.
+            where (str): Human-readable map location used in errors.
+
+        Returns:
+            None.
+
+        Raises:
+            ValueError: If a predecessor, successor, or neighbor is missing.
+        """
+        lane_ids = {lane["id"] for lane in lanes}
+        for lane in lanes:
+            references = [
+                *lane["predecessors"],
+                *lane["successors"],
+            ]
+            for neighbor_field in ("left_neighbor", "right_neighbor"):
+                neighbor = lane[neighbor_field]
+                if neighbor is not None:
+                    references.append(neighbor)
+            missing = sorted(set(references) - lane_ids)
+            if missing:
+                raise ValueError(
+                    f"Lane {lane['id']!r} in {where} references missing "
+                    f"lane id(s) {missing}."
+                )
 
     def _validate_xy_points(self, points, min_points, field, where):
         if not isinstance(points, list):
@@ -560,6 +825,53 @@ class TrajZooDataset(BaseTrajectoryDataset):
                         f"for '{field}' in {where}, got {coord}."
                     )
 
+    def _validate_state(self, state, where):
+        """Validate the shared object/ego kinematic state contract.
+
+        Args:
+            state (dict): State containing required `center` and optional
+                `heading`, `velocity`, `z`, and `bbox` fields.
+            where (str): Human-readable state location used in errors.
+
+        Returns:
+            None.
+
+        Raises:
+            KeyError, TypeError, ValueError: If a required field is absent or
+                a validated kinematic value has the wrong shape or value.
+        """
+        self._require_type(state, dict, where=where)
+        self._require_keys(state, ("center",), where=where)
+        self._validate_xy_points(
+            [state["center"]],
+            min_points=1,
+            field="center",
+            where=where,
+        )
+
+        velocity = state.get("velocity")
+        if velocity is not None:
+            self._validate_xy_points(
+                [velocity],
+                min_points=1,
+                field="velocity",
+                where=where,
+            )
+
+        for field in ("heading", "z"):
+            value = state.get(field)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise TypeError(
+                    f"Expected numeric '{field}' in {where}, got "
+                    f"{type(value).__name__}."
+                )
+            if not math.isfinite(float(value)):
+                raise ValueError(
+                    f"Expected finite '{field}' in {where}, got {value}."
+                )
+
     def _validate_object(self, obj, scene_id, scenario_id):
         """
         Validate one object's required identity, flags, and state.
@@ -578,17 +890,123 @@ class TrajZooDataset(BaseTrajectoryDataset):
         where = f"object in scene '{scene_id}' (scenario '{scenario_id}')"
         self._require_keys(
             obj,
-            ("track_id", "agent_class", "target_agent", "use_as_context", "use_as_past", "state"),
+            (
+                "track_id",
+                "agent_class",
+                "target_agent",
+                "use_as_context",
+                "use_as_past",
+                "state",
+                "metadata",
+            ),
             where=where,
         )
-        self._require_type(obj["track_id"], str, where=f"'track_id' in {where}")
-        self._require_type(obj["agent_class"], str, where=f"'agent_class' in {where}")
+        self._validate_non_empty_string(
+            obj["track_id"],
+            field="track_id",
+            where=where,
+        )
+        self._validate_non_empty_string(
+            obj["agent_class"],
+            field="agent_class",
+            where=where,
+        )
+        if obj["agent_class"] not in CANONICAL_CLASSES:
+            raise ValueError(
+                f"Unsupported canonical agent_class {obj['agent_class']!r} "
+                f"in {where}. Allowed values: {list(CANONICAL_CLASSES)}."
+            )
+
+        metadata_where = f"'metadata' in {where}"
+        self._require_type(obj["metadata"], dict, where=metadata_where)
+        self._require_keys(
+            obj["metadata"],
+            ("raw_class",),
+            where=metadata_where,
+        )
+        self._validate_non_empty_string(
+            obj["metadata"]["raw_class"],
+            field="raw_class",
+            where=metadata_where,
+        )
         for flag in ("target_agent", "use_as_context", "use_as_past"):
             self._require_type(obj[flag], bool, where=f"'{flag}' in {where}")
 
-        state = obj["state"]
-        self._require_type(state, dict, where=f"'state' in {where}")
-        self._require_keys(state, ("center",), where=f"'state' in {where}")
+        self._validate_state(obj["state"], where=f"'state' in {where}")
+
+    @staticmethod
+    def _validate_non_empty_string(value, field, where):
+        """Validate a required non-empty string field.
+
+        Args:
+            value: Candidate string value.
+            field (str): Field name used in validation errors.
+            where (str): Human-readable location used in errors.
+
+        Returns:
+            None.
+
+        Raises:
+            TypeError: If the value is not a string.
+            ValueError: If the string is empty or whitespace only.
+        """
+        if not isinstance(value, str):
+            raise TypeError(
+                f"Expected string '{field}' in {where}, got "
+                f"{type(value).__name__}."
+            )
+        if not value.strip():
+            raise ValueError(f"'{field}' in {where} must not be empty.")
+
+    @staticmethod
+    def _validate_positive_number(value, field, where):
+        """Validate a required positive finite numeric field.
+
+        Args:
+            value: Candidate numeric value.
+            field (str): Field name used in validation errors.
+            where (str): Human-readable location used in errors.
+
+        Returns:
+            None.
+
+        Raises:
+            TypeError: If the value is not numeric.
+            ValueError: If the value is non-finite or not positive.
+        """
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError(
+                f"Expected numeric '{field}' in {where}, got "
+                f"{type(value).__name__}."
+            )
+        if not math.isfinite(float(value)) or float(value) <= 0.0:
+            raise ValueError(
+                f"'{field}' in {where} must be positive and finite."
+            )
+
+    @staticmethod
+    def _validate_finite_number(value, field, where):
+        """Validate a required finite numeric field.
+
+        Args:
+            value: Candidate numeric value.
+            field (str): Field name used in validation errors.
+            where (str): Human-readable location used in errors.
+
+        Returns:
+            None.
+
+        Raises:
+            TypeError: If the value is not numeric.
+            ValueError: If the value is not finite.
+        """
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError(
+                f"Expected numeric '{field}' in {where}, got "
+                f"{type(value).__name__}."
+            )
+        if not math.isfinite(float(value)):
+            raise ValueError(f"'{field}' in {where} must be finite.")
 
     @staticmethod
     def _require_keys(mapping, keys, where):
@@ -679,7 +1097,7 @@ class TrajZooDataset(BaseTrajectoryDataset):
             dict: The unified output sample dict.
         """
         sample = self.samples[int(index)]
-        return self._apply_trajectory_tags(sample)
+        return sample
 
     def _build_scenario_samples(self, scenario):
         """
@@ -697,7 +1115,7 @@ class TrajZooDataset(BaseTrajectoryDataset):
             for scene in scenes
         ]
         samples = []
-        for current_index in self.window_current_indices(len(scenes)):
+        for current_index in self.current_scene_indices(len(scenes)):
             sample = self._build_sample(scenario, scenes, scene_objects_by_track, current_index)
             if sample is not None:
                 samples.append(sample)
@@ -721,8 +1139,8 @@ class TrajZooDataset(BaseTrajectoryDataset):
             dict or None: The output sample, or None if no object survives the
                 presence requirement (or the future requirement is unmet).
         """
-        past_idx = self.past_indices(current_index)
-        future_idx = self.future_indices(len(scenes), current_index)
+        past_idx = self.past_scene_indices(current_index)
+        future_idx = self.future_scene_indices(len(scenes), current_index)
         if future_idx is None:
             return None
 
@@ -752,6 +1170,7 @@ class TrajZooDataset(BaseTrajectoryDataset):
             "map_data": current_scene["map_data"] if self.load_map else None,
             "metadata": {
                 "dataset": self.dataset_name,
+                "timestamp_seconds": current_scene["timestamp_seconds"],
                 **(current_scene["metadata"] or {}),
             },
             "objects": objects,
@@ -776,8 +1195,8 @@ class TrajZooDataset(BaseTrajectoryDataset):
 
         Returns:
             dict or None: The windowed object dict, or None if the object fails
-                the past/current presence requirement or, under partial-future
-                mode, has fewer than `min_future_len` future points.
+                the observation requirement or has fewer than
+                `required_pred_len` future points.
         """
         # Past and current presence are mandatory.
         required_idx = past_idx + [current_index]
@@ -796,16 +1215,12 @@ class TrajZooDataset(BaseTrajectoryDataset):
                 break
             future_objects.append(by_track[track_id])
 
-        if self.allow_partial_future:
-            if len(future_objects) < self.min_future_len:
-                return None
-        elif len(future_objects) != self.pred_len:
+        if len(future_objects) < self.required_pred_len:
             return None
 
-        raw_class = current_obj["agent_class"]
         return {
             "track_id": current_obj["track_id"],
-            "agent_class": self._canonical_class(raw_class),
+            "agent_class": current_obj["agent_class"],
             "target_agent": current_obj["target_agent"],
             "use_as_context": current_obj["use_as_context"],
             "use_as_past": current_obj["use_as_past"],
@@ -821,15 +1236,8 @@ class TrajZooDataset(BaseTrajectoryDataset):
             "future_traj": [self._center(obj) for obj in future_objects],
             "future_heading": [self._heading(obj) for obj in future_objects],
             "future_velocity": [self._velocity(obj) for obj in future_objects],
-            "metadata": {
-                "raw_class": raw_class,
-            },
+            "metadata": dict(current_obj["metadata"]),
         }
-
-    def _canonical_class(self, raw_class):
-        if self.class_mapping is None:
-            return to_canonical(raw_class, "trajzoo")
-        return self.class_mapping[raw_class]
 
     # ------------------------------------------------------------------ #
     # Field access (kinematics live under `state`, like ego)             #

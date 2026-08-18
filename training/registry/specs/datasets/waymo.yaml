@@ -1,21 +1,21 @@
 component_type: dataset
 name: waymo
-aliases: [waymo_motion, waymo_motion_dataset]
 class_path: data.datasets.waymo_dataset.WaymoMotionDataset
 description: Waymo Open Motion dataset reader.
 
 params:
   root: {type: str, required: true}
-  split: {type: str, required: true}
+  category_mapping: {type: str, default: waymo}
+  split: {type: str, required: true, choices: [train_9s, train_20s, val, test]}
   obs_len: {type: int, default: 10}
   pred_len: {type: int, default: 20}
-  sample_obs_len: {type: any, default: null}
-  allow_partial_future: {type: bool, default: false}
-  min_future_len: {type: int, default: 1}
+  # Fixed native benchmark frequency; do not change.
+  native_fps: {type: float, default: 10.0, choices: [10.0]}
+  min_obs_len: {type: int, default: -1}
+  min_pred_len: {type: int, default: -1}
   sliding_window: {type: int, default: 1}
   sample_fraction: {type: float, default: 1.0}
   sample_seed: {type: int, default: 42}
-  scenario_ids: {type: list, default: null}
   max_scenarios: {type: any, default: null}
   load_map: {type: bool, default: false}
   scenario_cache_size: {type: int, default: 8}

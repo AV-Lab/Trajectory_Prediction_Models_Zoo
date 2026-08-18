@@ -1,18 +1,19 @@
 component_type: dataset
 name: levelx
-aliases: [levelx_mtp_go]
-class_path: data.datasets.LevelXDataset
+aliases: []
+class_path: data.datasets.levelx_dataset.LevelXDataset
 description: Unified native LevelX CSV reader for inD, rounD, uniD, and exiD.
 
 params:
   root: {type: str, required: true}
+  category_mapping: {type: str, default: levelx}
   split: {type: str, required: true, choices: [train, val, test]}
   obs_len: {type: int, default: 8}
   pred_len: {type: int, default: 12}
-  frame_step: {type: int, default: 10}
+  native_fps: {type: any, default: null}
+  sample_fps: {type: float, default: 2.5}
   split_seed: {type: int, default: 42}
-  train_ratio: {type: float, default: 0.7}
-  val_ratio: {type: float, default: 0.15}
+  split_ratios: {type: list, default: [0.7, 0.15, 0.15]}
   recording_cache_size: {type: int, default: 2}
   map_connection_tolerance: {type: float, default: 1.0}
   scene_origins:
@@ -42,12 +43,8 @@ params:
       - variants: [ind]
         recordings: [30, 31, 32]
         origin: [40.080060675120016, -25.416623842759034]
-  focal_agent_samples: {type: bool, default: false}
-  neighbor_radius: {type: float, default: 50.0}
-  max_neighbors: {type: int, default: 10}
-  sample_obs_len: {type: any, default: null}
-  allow_partial_future: {type: bool, default: false}
-  min_future_len: {type: int, default: 1}
+  min_obs_len: {type: int, default: -1}
+  min_pred_len: {type: int, default: -1}
   sliding_window: {type: int, default: 1}
   sample_fraction: {type: float, default: 1.0}
   sample_seed: {type: int, default: 42}
@@ -58,8 +55,3 @@ metadata:
   storage: native_levelx_csv
   coordinate_unit: meters
   split_unit: recording
-  alias_params:
-    levelx_mtp_go:
-      focal_agent_samples: true
-      neighbor_radius: 50.0
-      max_neighbors: 10

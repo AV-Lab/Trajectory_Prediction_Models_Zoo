@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<class_mapping dataset="waymo">
+  <class raw="VEHICLE" canonical="vehicle"/>
+  <class raw="PEDESTRIAN" canonical="pedestrian"/>
+  <class raw="CYCLIST" canonical="cyclist"/>
+  <class raw="OTHER" canonical="unknown"/>
+  <class raw="UNSET" canonical="unknown"/>
+</class_mapping>

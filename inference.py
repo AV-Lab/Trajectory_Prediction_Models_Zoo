@@ -38,8 +38,14 @@ def add_common_inference_args(parser):
     )
     parser.add_argument("--data_path", type=str, required=True)
     parser.add_argument("--split", type=str, default="test")
-    parser.add_argument("--obs_len", type=int)
-    parser.add_argument("--pred_len", type=int)
+    parser.add_argument(
+        "--obs_len",
+        help="Observation length as points (8) or duration (3.2s).",
+    )
+    parser.add_argument(
+        "--pred_len",
+        help="Prediction length as points (12) or duration (4.8s).",
+    )
     parser.add_argument(
         "--num_modes",
         type=int,
@@ -56,8 +62,8 @@ def build_args(argv=None):
     metrics = subparsers.add_parser("metrics", help="Stream evaluation metrics without saving predictions.")
     add_common_inference_args(metrics)
     metrics.add_argument("--eval_protocol", type=str, default="standard", choices=["standard", "online"])
-    metrics.add_argument("--online_obs_len", type=int, default=2)
-    metrics.add_argument("--min_future_len", type=int, default=1)
+    metrics.add_argument("--min_obs_len", type=int, default=-1)
+    metrics.add_argument("--min_pred_len", type=int, default=-1)
     metrics.add_argument("--sliding_window", type=int, default=1)
     metrics.add_argument("--output_dir", type=str, default="outputs/evaluation")
     metrics.add_argument("--batch_size", type=int, default=32)
@@ -128,6 +134,10 @@ def print_metrics_summary(results):
     calibration = results.get("calibration")
     if calibration is not None:
         print(f"  ECE:      {format_metric(calibration['ece'])}")
+        print(
+            "  MSNE:     "
+            f"{format_metric(calibration['mean_normalized_mahalanobis'])}"
+        )
 
     print(f"  saved:    {results['metrics_path']}")
 
@@ -181,8 +191,8 @@ def main(argv=None):
         batch_size=args.batch_size,
         num_workers=args.num_workers,
         eval_protocol=args.eval_protocol,
-        online_obs_len=args.online_obs_len,
-        min_future_len=args.min_future_len,
+        min_obs_len=args.min_obs_len,
+        min_pred_len=args.min_pred_len,
         sliding_window=args.sliding_window,
         sample_fraction=args.sample_fraction,
     )
