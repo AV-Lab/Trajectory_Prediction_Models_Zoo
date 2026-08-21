@@ -12,7 +12,7 @@ from visualization.vispy_camera import CameraController
 from visualization.vispy_frame import FrameDataBuilder
 from visualization.vispy_overlay import OverlayController
 from visualization.vispy_scene import SceneVisualLayer
-from visualization.vispy_support import (
+from visualization.vispy_utils import (
     DEFAULT_CAMERA_DISTANCE,
     DEFAULT_CAMERA_ELEVATION,
     DROPDOWN_VISIBLE_ITEMS,
@@ -65,9 +65,9 @@ class VispyInspectionWindow:
         self.app, self.scene, self.STTransform = require_vispy(backend)
 
         self.inspector = inspector
-        self.scene_names = list(inspector.scene_names)
-        self.scene_idx = 0
-        self.selected_scene = self.scene_names[0] if self.scene_names else None
+        self.scenario_ids = list(inspector.scenario_ids)
+        self.scenario_idx = 0
+        self.selected_scenario = self.scenario_ids[0] if self.scenario_ids else None
         self.frame_offset = 0
         self.video_loaded = False
         self.is_playing = False
@@ -215,7 +215,7 @@ class VispyInspectionWindow:
         self._sync_inspector_state()
         if self.is_dataset_loading():
             return
-        if self.selected_scene is None:
+        if self.selected_scenario is None:
             return
         self.overlay.dropdown_open = False
         self._cancel_inflight_draw(clear_busy=True)
@@ -243,27 +243,27 @@ class VispyInspectionWindow:
 
     def toggle_dropdown(self):
         self._sync_inspector_state()
-        if not self.scene_names:
+        if not self.scenario_ids:
             return
         self.overlay.dropdown_open = not self.overlay.dropdown_open
         if self.overlay.dropdown_open:
-            visible = min(DROPDOWN_VISIBLE_ITEMS, len(self.scene_names))
+            visible = min(DROPDOWN_VISIBLE_ITEMS, len(self.scenario_ids))
             self.overlay.dropdown_start = max(
                 0,
-                min(self.scene_idx - visible // 2, max(0, len(self.scene_names) - visible)),
+                min(self.scenario_idx - visible // 2, max(0, len(self.scenario_ids) - visible)),
             )
         self.overlay.layout()
 
-    def select_scene_from_dropdown(self, idx):
+    def select_scenario_from_dropdown(self, idx):
         self.overlay.dropdown_open = False
-        self.select_scene(idx)
+        self.select_scenario(idx)
 
-    def select_scene(self, idx):
-        if not self.scene_names:
+    def select_scenario(self, idx):
+        if not self.scenario_ids:
             return
         self._cancel_inflight_draw(clear_busy=True)
-        self.scene_idx = max(0, min(len(self.scene_names) - 1, int(idx)))
-        self.selected_scene = self.scene_names[self.scene_idx]
+        self.scenario_idx = max(0, min(len(self.scenario_ids) - 1, int(idx)))
+        self.selected_scenario = self.scenario_ids[self.scenario_idx]
         self.is_playing = False
         self.playback_buffering = False
         self.autoplay_generation = None
@@ -380,7 +380,7 @@ class VispyInspectionWindow:
             if self.playback_finished:
                 self.frame_offset = 0
                 self.playback_finished = False
-            self.is_playing = len(self.scene_indices()) > 1
+            self.is_playing = len(self.scenario_indices()) > 1
             self.playback_buffering = False
             self.next_playback_time = time.monotonic()
             if not self.busy:
@@ -397,7 +397,7 @@ class VispyInspectionWindow:
     def next_frame(self):
         if not self.video_loaded or self.is_playing or self.busy:
             return
-        count = len(self.scene_indices())
+        count = len(self.scenario_indices())
         self.playback_finished = False
         self.frame_offset = min(max(0, count - 1), self.frame_offset + 1)
         self._request_draw_current(reset_camera=False)
@@ -467,7 +467,7 @@ class VispyInspectionWindow:
         now = time.monotonic()
         if self.next_playback_time is not None and now < self.next_playback_time:
             return
-        count = len(self.scene_indices())
+        count = len(self.scenario_indices())
         if count <= 1:
             self.is_playing = False
             self.update_overlay()
@@ -486,18 +486,18 @@ class VispyInspectionWindow:
         self._request_draw_current(reset_camera=False, autoplay=True)
 
     def _request_draw_current(self, reset_camera=False, autoplay=False, agent_only=False):
-        if self.closed or self.selected_scene is None or self.busy:
+        if self.closed or self.selected_scenario is None or self.busy:
             return
         self.draw_generation += 1
         generation = self.draw_generation
         self.autoplay_generation = generation if autoplay else None
-        scene_name = self.selected_scene
+        scenario_id = self.selected_scenario
         frame_offset = self.frame_offset
         self.busy = True
         self.busy_started_at = time.monotonic()
         self.update_overlay(status="Rendering...")
 
-        cached = self._cached_draw_payload(scene_name, frame_offset)
+        cached = self._cached_draw_payload(scenario_id, frame_offset)
         if cached is not None:
             payload = {
                 "generation": generation,
@@ -515,7 +515,7 @@ class VispyInspectionWindow:
 
         self.worker = threading.Thread(
             target=self._prepare_frame_worker,
-            args=(generation, scene_name, frame_offset, reset_camera, autoplay, agent_only),
+            args=(generation, scenario_id, frame_offset, reset_camera, autoplay, agent_only),
             daemon=True,
         )
         self.worker.start()
@@ -527,11 +527,11 @@ class VispyInspectionWindow:
             except queue.Empty:
                 return
 
-    def _draw_cache_key(self, scene_name, frame_offset, show_context=None):
+    def _draw_cache_key(self, scenario_id, frame_offset, show_context=None):
         if show_context is None:
             show_context = self.show_context_agents
         return (
-            str(scene_name),
+            str(scenario_id),
             int(frame_offset),
             bool(show_context),
             self._filter_signature(),
@@ -540,27 +540,27 @@ class VispyInspectionWindow:
             round(float(self.point_size), 3),
         )
 
-    def _cached_draw_payload(self, scene_name, frame_offset, show_context=None):
-        cache_key = self._draw_cache_key(scene_name, frame_offset, show_context=show_context)
+    def _cached_draw_payload(self, scenario_id, frame_offset, show_context=None):
+        cache_key = self._draw_cache_key(scenario_id, frame_offset, show_context=show_context)
         with self.draw_cache_lock:
             cached = self.draw_payload_cache.get(cache_key)
             if cached is not None:
                 self.draw_payload_cache.move_to_end(cache_key)
             return cached
 
-    def _store_draw_payload(self, scene_name, frame_offset, payload, show_context=None):
-        cache_key = self._draw_cache_key(scene_name, frame_offset, show_context=show_context)
+    def _store_draw_payload(self, scenario_id, frame_offset, payload, show_context=None):
+        cache_key = self._draw_cache_key(scenario_id, frame_offset, show_context=show_context)
         with self.draw_cache_lock:
             self.draw_payload_cache[cache_key] = payload
             self.draw_payload_cache.move_to_end(cache_key)
             while len(self.draw_payload_cache) > self.DRAW_PAYLOAD_CACHE_SIZE:
                 self.draw_payload_cache.popitem(last=False)
 
-    def _build_draw_payload(self, scene_name, frame_offset, builder=None, show_context=None):
-        result = self._cached_frame_result(scene_name, frame_offset)
+    def _build_draw_payload(self, scenario_id, frame_offset, builder=None, show_context=None):
+        result = self._cached_frame_result(scenario_id, frame_offset)
         if result is None:
-            result = self.inspector.inspect_scene(scene_name, frame_offset)
-            self._store_frame_result(scene_name, frame_offset, result)
+            result = self.inspector.inspect_scenario(scenario_id, frame_offset)
+            self._store_frame_result(scenario_id, frame_offset, result)
 
         filtered = self._filter_result(result, show_context=show_context)
         if builder is None:
@@ -574,23 +574,23 @@ class VispyInspectionWindow:
             "arrays": arrays,
         }
 
-    def _ensure_draw_payload(self, scene_name, frame_offset, builder, show_context):
-        if self._cached_draw_payload(scene_name, frame_offset, show_context=show_context) is not None:
+    def _ensure_draw_payload(self, scenario_id, frame_offset, builder, show_context):
+        if self._cached_draw_payload(scenario_id, frame_offset, show_context=show_context) is not None:
             return
         payload = self._build_draw_payload(
-            scene_name,
+            scenario_id,
             frame_offset,
             builder=builder,
             show_context=show_context,
         )
-        self._store_draw_payload(scene_name, frame_offset, payload, show_context=show_context)
+        self._store_draw_payload(scenario_id, frame_offset, payload, show_context=show_context)
 
-    def _ensure_draw_payload_variants(self, scene_name, frame_offset, builder, primary_context):
+    def _ensure_draw_payload_variants(self, scenario_id, frame_offset, builder, primary_context):
         variants = [bool(primary_context), not bool(primary_context)]
         for show_context in variants:
-            self._ensure_draw_payload(scene_name, frame_offset, builder, show_context)
+            self._ensure_draw_payload(scenario_id, frame_offset, builder, show_context)
 
-    def _prepare_frame_worker(self, generation, scene_name, frame_offset, reset_camera, autoplay, agent_only):
+    def _prepare_frame_worker(self, generation, scenario_id, frame_offset, reset_camera, autoplay, agent_only):
         try:
             import torch
             if torch.get_num_threads() > 1:
@@ -598,10 +598,10 @@ class VispyInspectionWindow:
         except Exception:
             pass
         try:
-            cached = self._cached_draw_payload(scene_name, frame_offset)
+            cached = self._cached_draw_payload(scenario_id, frame_offset)
             if cached is None:
-                cached = self._build_draw_payload(scene_name, frame_offset)
-                self._store_draw_payload(scene_name, frame_offset, cached)
+                cached = self._build_draw_payload(scenario_id, frame_offset)
+                self._store_draw_payload(scenario_id, frame_offset, cached)
             payload = {
                 "generation": generation,
                 "reset_camera": reset_camera,
@@ -669,7 +669,7 @@ class VispyInspectionWindow:
 
     def _should_buffer_before_next_frame(self):
         next_offset = int(self.frame_offset) + 1
-        indices = self.scene_indices()
+        indices = self.scenario_indices()
         if next_offset >= len(indices):
             return False
         remaining = len(indices) - next_offset
@@ -682,7 +682,7 @@ class VispyInspectionWindow:
 
     def _playback_buffer_ready(self):
         next_offset = int(self.frame_offset) + 1
-        indices = self.scene_indices()
+        indices = self.scenario_indices()
         if next_offset >= len(indices):
             return True
         remaining = len(indices) - next_offset
@@ -691,44 +691,44 @@ class VispyInspectionWindow:
         return ready >= target
 
     def _cached_contiguous_frames_ahead(self, start_offset, show_context):
-        indices = self.scene_indices()
+        indices = self.scenario_indices()
         ready = 0
         for frame_offset in range(max(0, int(start_offset)), len(indices)):
-            if self._cached_draw_payload(self.selected_scene, frame_offset, show_context=show_context) is None:
+            if self._cached_draw_payload(self.selected_scenario, frame_offset, show_context=show_context) is None:
                 break
             ready += 1
         return ready
 
     def _sync_inspector_state(self):
-        scene_names = list(getattr(self.inspector, "scene_names", []) or [])
+        scenario_ids = list(getattr(self.inspector, "scenario_ids", []) or [])
         loading_error = getattr(self.inspector, "loading_error", None)
         loader_state = (
             bool(getattr(self.inspector, "is_loading", False)),
             str(loading_error or ""),
-            len(scene_names),
+            len(scenario_ids),
         )
         loader_state_changed = loader_state != self.last_loader_state
         self.last_loader_state = loader_state
 
-        scene_names_changed = scene_names != self.scene_names
-        if scene_names_changed:
-            previous = self.selected_scene
-            self.scene_names = scene_names
-            if previous in self.scene_names:
-                self.scene_idx = self.scene_names.index(previous)
-                self.selected_scene = previous
-            elif self.scene_names:
-                self.scene_idx = 0
-                self.selected_scene = self.scene_names[0]
+        scenario_ids_changed = scenario_ids != self.scenario_ids
+        if scenario_ids_changed:
+            previous = self.selected_scenario
+            self.scenario_ids = scenario_ids
+            if previous in self.scenario_ids:
+                self.scenario_idx = self.scenario_ids.index(previous)
+                self.selected_scenario = previous
+            elif self.scenario_ids:
+                self.scenario_idx = 0
+                self.selected_scenario = self.scenario_ids[0]
             else:
-                self.scene_idx = 0
-                self.selected_scene = None
+                self.scenario_idx = 0
+                self.selected_scenario = None
             self.overlay.dropdown_open = False
 
-        if loading_error and not self.scene_names:
+        if loading_error and not self.scenario_ids:
             self.last_stats = {"message": str(loading_error)}
 
-        if scene_names_changed or loader_state_changed:
+        if scenario_ids_changed or loader_state_changed:
             self.overlay.layout()
 
     def is_dataset_loading(self):
@@ -808,26 +808,26 @@ class VispyInspectionWindow:
         self.busy_started_at = None
         generation = int(payload["generation"])
         if payload.get("autoplay") and self.autoplay_generation == generation:
-            self.is_playing = len(self.scene_indices()) > 1
+            self.is_playing = len(self.scenario_indices()) > 1
             self.autoplay_generation = None
             self.next_playback_time = time.monotonic() + self.PLAYBACK_INTERVAL_SECONDS
         self.update_overlay()
         if schedule_prefetch:
             self._schedule_prefetch()
 
-    def _frame_cache_key(self, scene_name, frame_offset):
-        return str(scene_name), int(frame_offset)
+    def _frame_cache_key(self, scenario_id, frame_offset):
+        return str(scenario_id), int(frame_offset)
 
-    def _cached_frame_result(self, scene_name, frame_offset):
-        cache_key = self._frame_cache_key(scene_name, frame_offset)
+    def _cached_frame_result(self, scenario_id, frame_offset):
+        cache_key = self._frame_cache_key(scenario_id, frame_offset)
         with self.frame_cache_lock:
             cached = self.frame_result_cache.get(cache_key)
             if cached is not None:
                 self.frame_result_cache.move_to_end(cache_key)
             return cached
 
-    def _store_frame_result(self, scene_name, frame_offset, result):
-        cache_key = self._frame_cache_key(scene_name, frame_offset)
+    def _store_frame_result(self, scenario_id, frame_offset, result):
+        cache_key = self._frame_cache_key(scenario_id, frame_offset)
         with self.frame_cache_lock:
             self.frame_result_cache[cache_key] = result
             self.frame_result_cache.move_to_end(cache_key)
@@ -835,12 +835,12 @@ class VispyInspectionWindow:
                 self.frame_result_cache.popitem(last=False)
 
     def _schedule_prefetch(self):
-        if self.closed or self.selected_scene is None:
+        if self.closed or self.selected_scenario is None:
             return
         worker = getattr(self, "prefetch_worker", None)
         if worker is not None and worker.is_alive():
             return
-        scene_name = self.selected_scene
+        scenario_id = self.selected_scenario
         start_offset = int(self.frame_offset)
         generation = int(self.buffer_generation)
         with self.frame_builder_lock:
@@ -848,19 +848,19 @@ class VispyInspectionWindow:
         show_context = bool(self.show_context_agents)
         self.prefetch_worker = threading.Thread(
             target=self._prefetch_frames_worker,
-            args=(generation, scene_name, start_offset, builder, show_context),
+            args=(generation, scenario_id, start_offset, builder, show_context),
             daemon=True,
         )
         self.prefetch_worker.start()
 
-    def _prefetch_frames_worker(self, generation, scene_name, start_offset, builder, show_context):
+    def _prefetch_frames_worker(self, generation, scenario_id, start_offset, builder, show_context):
         try:
             import torch
             if torch.get_num_threads() > 1:
                 torch.set_num_threads(1)
         except Exception:
             pass
-        indices = self.inspector.scene_to_indices.get(scene_name, [])
+        indices = self.inspector.scenario_to_indices.get(scenario_id, [])
         if not indices:
             return
         end_offset = min(len(indices), int(start_offset) + max(self.PREFETCH_FRAMES, self.PLAYBACK_BUFFER_HIGH_WATERMARK) + 1)
@@ -869,7 +869,7 @@ class VispyInspectionWindow:
                 return
             try:
                 self._ensure_draw_payload_variants(
-                    scene_name,
+                    scenario_id,
                     frame_offset,
                     builder,
                     primary_context=show_context,
@@ -892,10 +892,10 @@ class VispyInspectionWindow:
         if show_context:
             items = [
                 item for item in items
-                if bool(item.get("target_agent", True)) or bool(item.get("use_as_context", True))
+                if bool(item["target_agent"]) or bool(item["use_as_context"])
             ]
         else:
-            items = [item for item in items if bool(item.get("target_agent", True))]
+            items = [item for item in items if bool(item["target_agent"])]
         items = [
             item for item in items
             if self._category_filter_matches(item) and self._motion_filter_matches(item)
@@ -1097,7 +1097,7 @@ class VispyInspectionWindow:
         return "Play"
 
     def uses_lidar_controls(self):
-        if bool(getattr(self.inspector, "no_lidar", False)):
+        if not bool(getattr(self.inspector, "load_lidar", True)):
             return False
         return self.is_lidar_mode()
 
@@ -1110,10 +1110,10 @@ class VispyInspectionWindow:
     def is_image_mode(self):
         return is_image_mode(self.current_viz_mode())
 
-    def scene_indices(self):
-        if self.selected_scene is None:
+    def scenario_indices(self):
+        if self.selected_scenario is None:
             return []
-        return self.inspector.scene_to_indices.get(self.selected_scene, [])
+        return self.inspector.scenario_to_indices.get(self.selected_scenario, [])
 
     def update_overlay(self, status=None):
         self.overlay.update(status=status)

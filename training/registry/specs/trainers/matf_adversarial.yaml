@@ -1,7 +1,7 @@
 component_type: trainer
 name: matf_adversarial
 aliases: []
-class_path: training.trainers.matf_adversarial_trainer.MATFAdversarialTrainer
+class_path: training.trainers.model_specific.matf_adversarial_trainer.MATFAdversarialTrainer
 description: Unified deterministic MATF pretraining followed by contextual adversarial fine-tuning.
 
 params:

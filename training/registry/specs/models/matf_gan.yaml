@@ -37,7 +37,7 @@ compatibility:
 
 metadata:
   allow_extra_params: false
-  requires_checkpoint: true
+  trainable: true
   default_trajectory_encoder: matf_lstm
   default_interaction_preprocessor: matf_spatial
   default_interaction_encoder: matf_fusion

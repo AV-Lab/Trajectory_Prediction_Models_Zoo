@@ -215,9 +215,10 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
 
     Agent flags follow the same convention as the other datasets. When Waymo
     provides official targets, they are used by the 9-second training,
-    validation, and test splits. The 20-second training split instead uses all
-    valid non-SDC agents. Every emitted agent has verified past and is usable as
-    context; ``target_agent`` independently controls future supervision:
+    validation, and test splits. The 20-second training split instead has no
+    native roles, so it emits only non-SDC agents satisfying both configured
+    observation and future requirements. Official-split context tracks remain
+    available independently of target supervision:
 
         target agent         : target_agent=True,  use_as_context=True,  use_as_past=True
         non-target agent     : target_agent=False, use_as_context=True,  use_as_past=True
@@ -557,15 +558,10 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
         if not self._state_valid(track, current_index):
             return None
 
-        kept_past = []
-        for index in reversed(past_idx):
-            if not self._state_valid(track, index):
-                break
-            kept_past.append(index)
-        kept_past.reverse()
-        if len(kept_past) + 1 < self.required_obs_len:
-            return None
-        return kept_past
+        return self.consecutive_agent_past_indices(
+            past_idx,
+            lambda index: self._state_valid(track, index),
+        )
 
     def _valid_target_indices(
         self,
@@ -597,10 +593,13 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
                 current_index,
             ) is None:
                 continue
-            if self.has_future and not any(
-                self._state_valid(track, index) for index in future_idx
-            ):
-                continue
+            if self.has_future:
+                kept_future = self.consecutive_agent_future_indices(
+                    future_idx,
+                    lambda index: self._state_valid(track, index),
+                )
+                if len(kept_future) < self.required_pred_len:
+                    continue
             target_indices.add(track_index)
         return target_indices
 
@@ -732,9 +731,10 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
 
         Returns:
             dict or None: The output object, or None if the track lacks a valid
-                current state or does not satisfy `required_obs_len`. Past
-                retains the consecutive suffix immediately before current;
-                future is truncated at the first invalid state.
+                current state, does not satisfy `required_obs_len`, or is not an
+                eligible target in the role-free 20-second split. Annotated
+                splits also require `required_pred_len` consecutive future
+                states. Observation-only test tracks do not require future.
         """
         kept_past = self._consecutive_past_indices(
             track,
@@ -744,21 +744,21 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
         if kept_past is None:
             return None
 
-        # Keep future up to the first invalid state.
-        kept_future = []
-        for index in future_idx:
-            if not self._state_valid(track, index):
-                break
-            kept_future.append(index)
+        if (
+            self.split_info["indexing"] == "windowed"
+            and track_index not in target_indices
+        ):
+            return None
+
+        kept_future = self.consecutive_agent_future_indices(
+            future_idx,
+            lambda index: self._state_valid(track, index),
+        )
+        if self.has_future and len(kept_future) < self.required_pred_len:
+            return None
 
         raw_class = self._agent_type_name(track.object_type)
-        target_agent = (
-            track_index in target_indices
-            and (
-                not self.has_future
-                or len(kept_future) >= self.required_pred_len
-            )
-        )
+        target_agent = track_index in target_indices
         current_state = track.states[current_index]
 
         return {
@@ -827,6 +827,14 @@ class WaymoMotionDataset(BaseTrajectoryDataset):
                 "center": self._state_center(state),
                 "heading": float(getattr(state, "heading", 0.0)),
                 "velocity": object_velocity(state),
+                "bbox": [
+                    float(getattr(state, "center_x", 0.0)),
+                    float(getattr(state, "center_y", 0.0)),
+                    float(getattr(state, "center_z", 0.0)),
+                    float(getattr(state, "length", 0.0)),
+                    float(getattr(state, "width", 0.0)),
+                    float(getattr(state, "height", 0.0)),
+                ],
             }
         }
 

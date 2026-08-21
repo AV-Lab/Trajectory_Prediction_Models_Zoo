@@ -672,20 +672,20 @@ class LevelXDataset(BaseTrajectoryDataset):
         if current_state is None:
             return None
 
-        past_states = []
-        for state in reversed(past_candidates):
-            if state is None:
-                break
-            past_states.append(state)
-        past_states.reverse()
-        if len(past_states) + 1 < self.required_obs_len:
+        kept_past = self.consecutive_agent_past_indices(
+            range(len(past_candidates)),
+            lambda index: past_candidates[index] is not None,
+        )
+        if kept_past is None:
             return None
+        past_states = [past_candidates[index] for index in kept_past]
 
-        future_states = []
-        for state in states[self.obs_len:]:
-            if state is None:
-                break
-            future_states.append(state)
+        future_candidates = states[self.obs_len:]
+        kept_future = self.consecutive_agent_future_indices(
+            range(len(future_candidates)),
+            lambda index: future_candidates[index] is not None,
+        )
+        future_states = [future_candidates[index] for index in kept_future]
         if len(future_states) < self.required_pred_len:
             return None
 

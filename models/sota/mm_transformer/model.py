@@ -299,7 +299,7 @@ class MMTransformer(BaseModel):
 
         for batch_index, scene in enumerate(scenes):
             for target_index, target in enumerate(scene):
-                if not bool(target.get("target_agent", True)):
+                if not bool(target["target_agent"]):
                     continue
                 processed = self.preprocessor.process(
                     past_traj=target.get("past_traj", []),
@@ -412,7 +412,7 @@ class MMTransformer(BaseModel):
         sample_ids = batch.get("sample_ids", [None] * len(scenes))
         for batch_index, scene in enumerate(scenes):
             for target in scene:
-                if not bool(target.get("target_agent", True)):
+                if not bool(target["target_agent"]):
                     continue
                 center = self._center(target)
                 processed = self.preprocessor.process(

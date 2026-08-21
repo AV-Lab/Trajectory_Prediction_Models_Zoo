@@ -8,7 +8,7 @@ import torch
 
 from training.registry.builders import build_component, build_loss
 
-from .gradient_trainer import GradientTrainer
+from training.trainers.general.gradient_trainer import GradientTrainer
 
 
 class _FractionalLoader:

@@ -476,32 +476,32 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
             focal_track_id (str or None): The scenario's focal track id.
 
         Returns:
-            dict or None: The output object, or None if the track is missing a
-                required past/current sample. Future is truncated at the first
-                missing timestep.
+            dict or None: The output object, or None if the track is missing its
+                current sample or the required consecutive observation suffix.
+                Annotated splits also require the consecutive future prefix to
+                satisfy `required_pred_len`.
         """
         positions = track["positions"]
         states = track["states"]
 
-        # Past and current presence are mandatory (position and state).
-        for timestep in past_times + [current_time]:
-            if timestep not in positions or timestep not in states:
-                return None
+        if current_time not in positions or current_time not in states:
+            return None
 
-        # Keep future up to the first missing timestep.
-        kept_future = []
-        for timestep in future_times:
-            if timestep not in positions or timestep not in states:
-                break
-            kept_future.append(timestep)
-
-        target_agent = (
-            self._is_target_agent(track_id, track, focal_track_id)
-            and (
-                not self.has_future
-                or len(kept_future) >= self.required_pred_len
-            )
+        kept_past = self.consecutive_agent_past_indices(
+            past_times,
+            lambda timestep: timestep in positions and timestep in states,
         )
+        if kept_past is None:
+            return None
+
+        kept_future = self.consecutive_agent_future_indices(
+            future_times,
+            lambda timestep: timestep in positions and timestep in states,
+        )
+        if self.has_future and len(kept_future) < self.required_pred_len:
+            return None
+
+        target_agent = self._is_target_agent(track_id, track, focal_track_id)
         current_state = states[current_time]
         raw_class = track["object_type"]
         return {
@@ -510,9 +510,9 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
             "target_agent": target_agent,
             "use_as_context": True,        # static already dropped; every emitted agent is context
             "use_as_past": target_agent,   # only target history is trusted as model past
-            "past_traj": [positions[t] for t in past_times],
-            "past_heading": [states[t]["heading"] for t in past_times],
-            "past_velocity": [states[t]["velocity"] for t in past_times],
+            "past_traj": [positions[t] for t in kept_past],
+            "past_heading": [states[t]["heading"] for t in kept_past],
+            "past_velocity": [states[t]["velocity"] for t in kept_past],
             "current_state": {
                 "center": positions[current_time],
                 "heading": current_state["heading"],
@@ -577,6 +577,7 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
                     "center": center,
                     "heading": state.get("heading"),
                     "velocity": state.get("velocity"),
+                    "bbox": None,
                 }
             }
         return None
@@ -658,7 +659,7 @@ class Argoverse2Dataset(BaseTrajectoryDataset):
         centers = [
             obj["current_state"]["center"]
             for obj in objects
-            if obj.get("target_agent") and obj["current_state"].get("center") is not None
+            if obj["target_agent"] and obj["current_state"].get("center") is not None
         ]
         if not centers:
             centers = [

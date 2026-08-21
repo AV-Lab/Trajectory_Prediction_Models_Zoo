@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-from .base_loader import BaseTrajectoryLoader
+from torch.utils.data import DataLoader
+
+from data.sensors.sensor_io import load_sensors_data
 
 
-class SceneLoader(BaseTrajectoryLoader):
+class SceneLoader(DataLoader):
     """
     Preserve scene grouping and apply the configured agent-selection policy.
 
@@ -41,13 +43,77 @@ class SceneLoader(BaseTrajectoryLoader):
             None.
         """
         self.include_context_agents = bool(include_context_agents)
+        self.load_sensors = bool(load_sensors)
         super().__init__(
-            dataset=dataset,
+            dataset,
             batch_size=batch_size,
             shuffle=shuffle,
             num_workers=num_workers,
-            load_sensors=load_sensors,
+            collate_fn=self._collate_fn,
         )
+
+    def _collate_fn(self, samples):
+        """Load optional sensors and arrange complete scene samples.
+
+        Args:
+            samples: Scene samples selected by PyTorch's DataLoader.
+
+        Returns:
+            A model-facing batch preserving scene grouping.
+        """
+        samples = list(samples)
+        if self.load_sensors:
+            loaded_samples = []
+            for sample in samples:
+                sensors_data = sample.get("sensors_data")
+                if sensors_data is None:
+                    loaded_samples.append(sample)
+                    continue
+                loaded_sample = dict(sample)
+                loaded_sample["sensors_data"] = load_sensors_data(sensors_data)
+                loaded_samples.append(loaded_sample)
+            samples = loaded_samples
+        return self.arrange_samples(samples)
+
+    @staticmethod
+    def _sample_id(sample, batch_index):
+        """Return the best available identifier for one scene sample.
+
+        Args:
+            sample: Canonical scene sample.
+            batch_index: Position of the sample in the current batch.
+
+        Returns:
+            Stable sample or scenario identifier, with a generated fallback.
+        """
+        return (
+            sample.get("sample_id")
+            or sample.get("scenario_id")
+            or f"sample_{batch_index}"
+        )
+
+    def _batch_metadata(self, samples):
+        """Collect metadata aligned with the scene batch.
+
+        Args:
+            samples: Scene samples in current batch order.
+
+        Returns:
+            Dictionary containing raw samples and aligned scene metadata.
+        """
+        return {
+            "samples": samples,
+            "sample_ids": [
+                self._sample_id(sample, batch_index)
+                for batch_index, sample in enumerate(samples)
+            ],
+            "scenario_ids": [sample.get("scenario_id") for sample in samples],
+            "scene_ids": [sample.get("scene_id") for sample in samples],
+            "ego_states": [sample.get("ego_state") for sample in samples],
+            "sensors_data": [sample.get("sensors_data") for sample in samples],
+            "map_data": [sample.get("map_data") for sample in samples],
+            "metadata": [sample.get("metadata") for sample in samples],
+        }
 
     def arrange_samples(self, samples):
         """
@@ -72,12 +138,12 @@ class SceneLoader(BaseTrajectoryLoader):
             num_objects.append(len(raw_objects))
             for object_index, obj in enumerate(raw_objects):
                 include = (
-                    bool(obj.get("target_agent", True))
-                    and bool(obj.get("use_as_past", True))
+                    bool(obj["target_agent"])
+                    and bool(obj["use_as_past"])
                 )
                 if self.include_context_agents:
                     include = include or bool(
-                        obj.get("use_as_context", False)
+                        obj["use_as_context"]
                     )
                 if not include:
                     continue
@@ -110,15 +176,15 @@ class SceneLoader(BaseTrajectoryLoader):
                 for objects in scenes
             ],
             "target_agent": [
-                [bool(obj.get("target_agent", True)) for obj in objects]
+                [bool(obj["target_agent"]) for obj in objects]
                 for objects in scenes
             ],
             "use_as_context": [
-                [bool(obj.get("use_as_context", True)) for obj in objects]
+                [bool(obj["use_as_context"]) for obj in objects]
                 for objects in scenes
             ],
             "use_as_past": [
-                [bool(obj.get("use_as_past", True)) for obj in objects]
+                [bool(obj["use_as_past"]) for obj in objects]
                 for objects in scenes
             ],
         })

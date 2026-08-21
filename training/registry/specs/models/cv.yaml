@@ -13,6 +13,9 @@ params:
     default: last
     choices: [last, average]
     description: Use the final displacement or the mean observed displacement.
+    tuning:
+      distribution: categorical
+      choices: [last, average]
 
 contracts:
   training_input: "not trainable; preprocess accepts a track-layout loader batch"
@@ -33,7 +36,6 @@ compatibility:
 
 metadata:
   allow_extra_params: false
-  requires_checkpoint: false
   output_representation: point
   trainable: false
   composition: {}

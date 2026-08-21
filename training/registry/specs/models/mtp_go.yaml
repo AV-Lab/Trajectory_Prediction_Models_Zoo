@@ -47,7 +47,7 @@ compatibility:
 
 metadata:
   allow_extra_params: false
-  requires_checkpoint: true
+  trainable: true
   default_trainer: mtp_go
   default_loss: mtp_go
   default_head: gmm

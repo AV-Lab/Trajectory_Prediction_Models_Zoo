@@ -49,10 +49,10 @@ from utils.categories import to_canonical
 
 CAMERA_SENSORS = ("camera0", "camera1", "camera2", "camera3")
 DEFAULT_FPS = 10.0
-OUTPUT_DIR = Path(__file__).resolve().parent / "tmp"
+OUTPUT_DIR = Path(__file__).resolve().parent / "converted"
 FORMAT = "trajzoo_v1"
 DATASET_NAME = "opv2v"
-SUPPORTED_SPLITS = ("train", "validate", "test")
+SUPPORTED_SPLITS = ("train", "valid", "test")
 
 
 def read_yaml(path):
@@ -151,9 +151,10 @@ def build_object(obj_id, vehicle):
     center_offset = vehicle.get("center")
     if center_offset is not None:
         center_offset = np.asarray(center_offset, dtype=float).reshape(3)
-        # OPV2V stores the local vector from the bounding-box center to the
-        # vehicle's frontal-axis origin, so subtract it from the actor pose.
-        bbox_center -= rotation_matrix(
+        # OPV2V stores the bounding-box center relative to the vehicle origin.
+        # Rotate that local offset into the world frame and add it to the
+        # vehicle pose.
+        bbox_center += rotation_matrix(
             roll_deg,
             yaw_deg,
             pitch_deg,
@@ -188,7 +189,6 @@ def build_object(obj_id, vehicle):
                 speed_mps * math.sin(yaw),
             ],
             "bbox": bbox,
-            "z": float(bbox_center[2]),
         },
         "metadata": {
             "raw_class": raw_class,
@@ -212,7 +212,7 @@ def build_ego_state(frame_yaml):
                 speed_mps * math.cos(yaw),
                 speed_mps * math.sin(yaw),
             ],
-            "z": float(z),
+            "bbox": None,
         }
     }
 

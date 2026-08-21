@@ -36,7 +36,7 @@ compatibility:
 
 metadata:
   allow_extra_params: false
-  requires_checkpoint: true
+  trainable: true
   default_trainer: gradient
   default_loss: mae
   default_interaction_preprocessor: grip_graph

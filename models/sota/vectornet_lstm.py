@@ -392,7 +392,7 @@ class VectorNetLSTM(BaseModel):
                 ]
                 agent_mask[scene_index, agent_index] = True
                 target_agent[scene_index, agent_index] = bool(
-                    obj.get("target_agent", True)
+                    obj["target_agent"]
                 )
                 if "future_disp" in processed:
                     future_disp[scene_index, agent_index] = processed[

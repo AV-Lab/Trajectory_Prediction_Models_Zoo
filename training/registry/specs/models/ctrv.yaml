@@ -13,11 +13,17 @@ params:
     default: last
     choices: [last, mean]
     description: Use the final speed or mean valid displacement magnitude.
+    tuning:
+      distribution: categorical
+      choices: [last, mean]
   turn_rate_estimator:
     type: str
     default: last
     choices: [last, mean]
     description: Use the final or mean valid wrapped heading change.
+    tuning:
+      distribution: categorical
+      choices: [last, mean]
   turn_rate_epsilon: {type: float, default: 0.0001}
   speed_epsilon: {type: float, default: 0.000001}
 
@@ -40,7 +46,6 @@ compatibility:
 
 metadata:
   allow_extra_params: false
-  requires_checkpoint: false
   output_representation: point
   trainable: false
   composition: {}

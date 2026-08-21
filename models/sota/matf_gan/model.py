@@ -230,7 +230,7 @@ class MATFGAN(BaseModel):
                         tensors[key][scene_index, agent_index] = processed[key]
                 tensors["agent_mask"][scene_index, agent_index] = True
                 tensors["target_agent"][scene_index, agent_index] = bool(
-                    obj.get("target_agent", True)
+                    obj["target_agent"]
                 )
         return tensors
 
@@ -535,10 +535,10 @@ class MATFGAN(BaseModel):
         objects = [
             obj
             for obj in sample.get("objects", [])
-            if bool(obj.get("use_as_past", True))
+            if bool(obj["use_as_past"])
             and (
-                bool(obj.get("target_agent", True))
-                or bool(obj.get("use_as_context", False))
+                bool(obj["target_agent"])
+                or bool(obj["use_as_context"])
             )
         ]
         if not objects:

@@ -33,7 +33,7 @@ compatibility:
 
 metadata:
   allow_extra_params: false
-  requires_checkpoint: true
+  trainable: true
   default_trajectory_encoder: lstm
   composition:
     head:

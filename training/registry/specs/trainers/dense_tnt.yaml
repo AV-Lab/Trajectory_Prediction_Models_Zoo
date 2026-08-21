@@ -1,7 +1,7 @@
 component_type: trainer
 name: dense_tnt
 aliases: []
-class_path: training.trainers.dense_tnt_trainer.DenseTNTTrainer
+class_path: training.trainers.model_specific.dense_tnt_trainer.DenseTNTTrainer
 description: DenseTNT backbone training with optional frozen goal-set-predictor distillation.
 
 params:

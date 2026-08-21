@@ -1,40 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-from .prediction import PredictionExplorer
-from .runner import run_gui
-from .validate import ensure_scenarios_available
+from visualization.vispy_window import VispyInspectionWindow
 
 
-def run_inspection_gui(
-    checkpoint_path,
-    dataset_name,
-    data_path,
-    split,
-    device="cpu",
-    obs_len=None,
-    pred_len=None,
-    no_lidar=False,
-    max_objects=None,
-    viz_mode="trajectory",
-):
-    inspector = PredictionExplorer(
-        checkpoint_path=checkpoint_path,
-        dataset_name=dataset_name,
-        data_path=data_path,
-        split=split,
-        device=device,
-        obs_len=obs_len,
-        pred_len=pred_len,
-        no_lidar=no_lidar,
-        max_objects=max_objects,
-        viz_mode=viz_mode,
-    )
-    ensure_scenarios_available(
-        inspector,
-        dataset_name=dataset_name,
-        split=split,
-        obs_len=inspector.components["obs_len"],
-        pred_len=inspector.components["pred_len"],
-    )
-    run_gui(inspector)
+def run_gui(inspector):
+    """Open the shared VisPy inspection window for a GUI provider.
+
+    Args:
+        inspector: Dataset or prediction provider consumed by the window.
+
+    Returns:
+        None
+    """
+
+    window = VispyInspectionWindow(inspector)
+    window.run()

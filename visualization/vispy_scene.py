@@ -3,7 +3,7 @@
 
 import numpy as np
 
-from .vispy_support import (
+from .vispy_utils import (
     BOX_COLOR,
     COV_COLOR,
     CURRENT_COLOR,

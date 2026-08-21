@@ -3,7 +3,9 @@
 
 import torch
 
-from training.registry import build_model, fetch_component
+from training.registry import build_model, fetch_component, resolve_component_config
+from tuning.tuning_parameters import apply_tuned_params
+from utils.sequence_lengths import resolve_sequence_length
 
 
 class Predictor:
@@ -17,118 +19,122 @@ class Predictor:
     losses, or metrics.
     """
 
-    def __init__(
-        self,
-        checkpoint_path,
-        checkpoint,
-        config,
-        device,
-        model,
-        model_source=None,
-        output_representation=None,
-    ):
-        self.checkpoint_path = (
-            None if checkpoint_path is None else str(checkpoint_path)
-        )
-        self.checkpoint = checkpoint
-        self.config = config
-        self.device = torch.device(device)
-        self.model = model
-        self.model_source = model_source or (
-            "checkpoint" if checkpoint_path is not None else "config"
-        )
-        self.output_representation = output_representation
-        self._validate_parameters()
-
-    def _validate_parameters(self):
-        """Validate configured predictor parameters.
-
-        Args:
-            None.
-
-        Returns:
-            None.
-        """
-        if self.model is None:
-            raise ValueError("Predictor requires a model.")
-        if not isinstance(self.config, dict):
-            raise TypeError("Predictor config must be a dictionary.")
+    def __init__(self):
+        """Create an empty instance populated by a public factory method."""
+        pass
 
     @classmethod
-    def from_config(cls, config, device="cpu"):
-        """Construct an analytical model directly from resolved configuration."""
-        model_spec = cls._model_spec(config)
-        if model_spec.metadata["requires_checkpoint"]:
+    def from_config(
+        cls,
+        model_name,
+        obs_len,
+        pred_len,
+        params=None,
+        device="cpu",
+        fps=None,
+    ):
+        """Construct an analytical model from its registry configuration.
+
+        Args:
+            model_name (str): Registered model name or alias.
+            obs_len (int or str): Maximum observation length in points or
+                seconds.
+            pred_len (int or str): Prediction horizon in points or seconds.
+            params (dict or str or Path or None): Optional model overrides or
+                tuned-parameter YAML file.
+            device (str or torch.device): Runtime prediction device.
+            fps (float or None): Trajectory frequency required when either
+                sequence length is provided as a string.
+
+        Returns:
+            Predictor: Reconstructed predictor ready for ``predict()``.
+        """
+        try:
+            model_spec = fetch_component("model", model_name)
+        except ValueError as error:
+            raise ValueError(
+                f"Model configuration not found for {model_name!r}."
+            ) from error
+        if model_spec.metadata["trainable"]:
             raise ValueError(
                 f"model/{model_spec.name} requires a checkpoint for inference."
             )
 
-        output_representation = config.get(
-            "output_representation",
-            model_spec.metadata.get("output_representation"),
-        )
-        if not output_representation:
+        length_uses_string = isinstance(obs_len, str) or isinstance(pred_len, str)
+        if length_uses_string and fps is None:
             raise ValueError(
-                f"model/{model_spec.name} does not declare an output representation."
+                "fps is required when obs_len or pred_len is provided as a string."
             )
+        obs_len = resolve_sequence_length(obs_len, fps, "obs_len")
+        pred_len = resolve_sequence_length(pred_len, fps, "pred_len")
+        model_params = {"obs_len": obs_len, "pred_len": pred_len}
+        if isinstance(params, dict):
+            model_params.update(params)
+            model_params["obs_len"] = obs_len
+            model_params["pred_len"] = pred_len
+
+        config = {
+            "model": resolve_component_config(
+                "model",
+                {"name": model_spec.name, "params": model_params},
+            ),
+            "obs_len": obs_len,
+            "pred_len": pred_len,
+        }
+        if params is not None and not isinstance(params, dict):
+            config = apply_tuned_params(config, params)
+            config["obs_len"] = config["model"]["params"]["obs_len"]
+            config["pred_len"] = config["model"]["params"]["pred_len"]
 
         device = torch.device(device)
         model = build_model(config)
         model.to(device)
         model.eval()
-        return cls(
-            checkpoint_path=None,
-            checkpoint=None,
-            config=config,
-            device=device,
-            model=model,
-            model_source="config",
-            output_representation=str(output_representation),
-        )
+        predictor = cls()
+        predictor.model = model
+        predictor.config = config
+        predictor.device = device
+        return predictor
 
     @classmethod
-    def load_from_checkpoint(cls, checkpoint_path, device="cpu"):
+    def from_checkpoint(cls, checkpoint_path, device="cpu"):
+        """Reconstruct a trained model from a TrajZoo checkpoint.
+
+        Args:
+            checkpoint_path (str or Path): Checkpoint containing the resolved
+                configuration and model state.
+            device (str or torch.device): Runtime prediction device.
+
+        Returns:
+            Predictor: Reconstructed predictor ready for ``predict()``.
+        """
         device = torch.device(device)
-        checkpoint = torch.load(checkpoint_path, map_location=device)
+        try:
+            checkpoint = torch.load(checkpoint_path, map_location=device)
+        except Exception as error:
+            raise ValueError(
+                f"Could not load checkpoint {checkpoint_path!s}."
+            ) from error
+
+        if not isinstance(checkpoint, dict):
+            raise ValueError("Checkpoint must contain a dictionary.")
+
         config = checkpoint.get("config")
         if not isinstance(config, dict):
-            raise ValueError(
-                "Checkpoint does not contain a resolved config. "
-                "Retrain the model with the current checkpoint format."
-            )
-
-        model_spec = cls._model_spec(config)
-        if not model_spec.metadata["requires_checkpoint"]:
-            raise ValueError(
-                f"model/{model_spec.name} is constructed from configuration and "
-                "does not accept a checkpoint."
-            )
-
-        head_config = config.get("head")
-        output_representation = (
-            head_config.get("name") if isinstance(head_config, dict) else None
-        )
-        if not output_representation:
-            output_representation = model_spec.metadata.get("output_representation")
-        if not output_representation:
-            raise ValueError(
-                "Checkpoint config does not declare the model output representation."
-            )
+            raise ValueError("Checkpoint does not contain a resolved config.")
+        if "model_state_dict" not in checkpoint:
+            raise ValueError("Checkpoint does not contain model_state_dict.")
 
         model = build_model(config)
         model.load_state_dict(checkpoint["model_state_dict"])
         model.to(device)
         model.eval()
 
-        return cls(
-            checkpoint_path=checkpoint_path,
-            checkpoint=checkpoint,
-            config=config,
-            device=device,
-            model=model,
-            model_source="checkpoint",
-            output_representation=str(output_representation),
-        )
+        predictor = cls()
+        predictor.model = model
+        predictor.config = config
+        predictor.device = device
+        return predictor
 
     @staticmethod
     def _model_spec(config):

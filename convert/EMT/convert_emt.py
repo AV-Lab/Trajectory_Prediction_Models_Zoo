@@ -15,8 +15,8 @@ bounding boxes). This converter inverts them into per-frame objects.
 Coordinates are in the IMAGE PLANE (pixels), not metric world coordinates: an
 object's `center` is the pixel center of its bounding box. There is no ego
 vehicle (`ego_state` is None) and no heading/velocity (the raw data provides
-neither). Raw class labels are passed through as-is; the dataset maps them to
-the canonical vocabulary at read time.
+neither). The converter maps raw class labels to the canonical vocabulary and
+preserves the original label in `metadata.raw_class`.
 
 Output conforms to `trajzoo_v1`: dataset -> scenarios -> scenes -> objects, with
 geometry under `state`.
@@ -26,11 +26,16 @@ import argparse
 import json
 import pickle
 import re
+import sys
 from collections import defaultdict
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-DEFAULT_FPS = 10.0
+from utils.categories import to_canonical
+
+
+NATIVE_FPS = 10.0
 DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent / "converted"
 FORMAT = "trajzoo_v1"
 DATASET_NAME = "emt"
@@ -181,21 +186,25 @@ def build_objects_by_frame(annotation):
             w, h = box_size(bbox)
             objects_by_frame[frame_id].append({
                 "track_id": str(obj_id),
-                "agent_class": str(raw_class),   # raw label; dataset maps to canonical
+                "agent_class": to_canonical(raw_class, DATASET_NAME),
                 "target_agent": True,
                 "use_as_context": True,
                 "use_as_past": True,
+                "metadata": {
+                    "raw_class": str(raw_class),
+                    "image_bbox": [float(cx), float(cy), float(w), float(h)],
+                },
                 "state": {
                     "center": [cx, cy],           # pixel center
                     "heading": None,
                     "velocity": None,
-                    "bbox": [float(cx), float(cy), float(w), float(h)],
+                    "bbox": None,
                 },
             })
     return objects_by_frame, track_count
 
 
-def build_scenario(video_name, frames_dir, annotation, frame_size, fps):
+def build_scenario(video_name, frames_dir, annotation, frame_size):
     """
     Build one trajzoo_v1 scenario from an EMT video.
 
@@ -204,8 +213,6 @@ def build_scenario(video_name, frames_dir, annotation, frame_size, fps):
         frames_dir (Path): The video's frames directory.
         annotation (dict): The video's track annotations.
         frame_size (tuple[int, int]): (width, height) of the video.
-        fps (float): Frequency represented by consecutive converted scenes.
-
     Returns:
         dict or None: A trajzoo_v1 scenario, or None if it has no frames.
     """
@@ -214,13 +221,28 @@ def build_scenario(video_name, frames_dir, annotation, frame_size, fps):
     if not frame_ids:
         return None
 
+    try:
+        first_frame_id = int(frame_ids[0])
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"EMT frame ids must be numeric; got {frame_ids[0]!r}."
+        ) from exc
+
     width, height = frame_size
     scenes = []
     for scene_index, frame_id in enumerate(frame_ids):
+        try:
+            numeric_frame_id = int(frame_id)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"EMT frame ids must be numeric; got {frame_id!r}."
+            ) from exc
         image_path = resolve_frame_image(frames_dir, frame_id)
         scenes.append({
             "scene_id": str(frame_id),
-            "timestamp_seconds": scene_index / float(fps),
+            "timestamp_seconds": (
+                numeric_frame_id - first_frame_id
+            ) / NATIVE_FPS,
             "ego_state": None,   # fixed camera; no ego vehicle
             "sensors_data": {
                 "images": [image_path],
@@ -239,7 +261,7 @@ def build_scenario(video_name, frames_dir, annotation, frame_size, fps):
     return {"scenario_id": str(video_name), "scenes": scenes}
 
 
-def convert_video(dataset_root, split, video_name, frame_size, fps):
+def convert_video(dataset_root, split, video_name, frame_size):
     """
     Build a scenario for one EMT video, or None if its files are missing/empty.
 
@@ -248,8 +270,6 @@ def convert_video(dataset_root, split, video_name, frame_size, fps):
         split (str): The split name (for logging).
         video_name (str): The video name.
         frame_size (tuple[int, int]): (width, height).
-        fps (float): Frequency represented by consecutive converted scenes.
-
     Returns:
         dict or None: The trajzoo_v1 scenario, or None.
     """
@@ -268,7 +288,6 @@ def convert_video(dataset_root, split, video_name, frame_size, fps):
         frames_dir,
         read_json(annotation_path),
         frame_size,
-        fps,
     )
     if scenario is None:
         print(f"[skip] Empty annotation for {split}/{video_name}")
@@ -278,7 +297,7 @@ def convert_video(dataset_root, split, video_name, frame_size, fps):
     return scenario
 
 
-def convert_split(dataset_root, output_dir, split, fps=DEFAULT_FPS):
+def convert_split(dataset_root, output_dir, split):
     """Convert one EMT split to a `trajzoo_v1` pickle."""
     dataset_root = Path(dataset_root).expanduser().resolve()
     metadata_path = dataset_root / "metadata.txt"
@@ -300,7 +319,6 @@ def convert_split(dataset_root, output_dir, split, fps=DEFAULT_FPS):
             split,
             video_name,
             frame_size,
-            fps,
         )
         if scenario is not None:
             scenarios.append(scenario)
@@ -313,7 +331,7 @@ def convert_split(dataset_root, output_dir, split, fps=DEFAULT_FPS):
         "format": FORMAT,
         "dataset": DATASET_NAME,
         "split": split,
-        "fps": fps,
+        "fps": NATIVE_FPS,
         "scenarios": scenarios,
     }
     with open(output_path, "wb") as f:
@@ -328,7 +346,7 @@ def build_args():
     parser = argparse.ArgumentParser(description="Convert raw EMT to the TrajZoo trajzoo_v1 format.")
     parser.add_argument("dataset_root", type=str, help="Path to EMT dataset")
     parser.add_argument("--splits", nargs="+", default=["train", "test"])
-    parser.add_argument("--fps", type=float, default=DEFAULT_FPS)
+    parser.add_argument("--output_dir", type=str, default=str(DEFAULT_OUTPUT_DIR))
     return parser.parse_args()
 
 
@@ -337,7 +355,6 @@ if __name__ == "__main__":
     for split_name in args.splits:
         convert_split(
             dataset_root=args.dataset_root,
-            output_dir=DEFAULT_OUTPUT_DIR,
+            output_dir=args.output_dir,
             split=split_name,
-            fps=args.fps,
         )

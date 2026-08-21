@@ -1,5 +1,22 @@
 # Supported native datasets
 
+All readers follow the shared [agent-role and temporal-eligibility
+policy](data_contract.md#agent-roles-and-temporal-eligibility). Dataset-native
+roles are preserved. Readers without native roles mark every temporally
+eligible object as a target, past input, and context agent. On annotated
+splits, every emitted object must satisfy both the observation and future
+minimums; only native annotation-free test splits omit the future check.
+
+| Dataset | Native agent roles | Annotated splits | Annotation-free split | Role used when none is provided |
+| --- | --- | --- | --- | --- |
+| Argoverse 1 | `AGENT` target; `OTHERS` context | `train`, `val` | `test`, `test_obs` | Not applicable |
+| Argoverse 2 | Focal/scored targets; fragment/unscored context | `train`, `val` | `test` | Not applicable |
+| ETH/UCY | None | `train`, `val`, `test` | None | All retained pedestrians are targets, past inputs, and context agents. |
+| SDD | None | `train`, `val`, `test` | None | All retained tracks are targets, past inputs, and context agents. |
+| nuScenes | None | `train`, `val`, `mini_train`, `mini_val` | `test` | All retained dynamic agents are targets, past inputs, and context agents. |
+| Waymo Motion | `tracks_to_predict` on `train_9s`, `val`, and `test`; none on `train_20s` | `train_9s`, `train_20s`, `val` | `test` | All retained non-SDC `train_20s` agents are targets, past inputs, and context agents. |
+| LevelX, highD, hetroD | None | `train`, `val`, `test` | None | All retained tracks are targets, past inputs, and context agents. |
+
 ## Argoverse 1
 
 `Argoverse1Dataset` reads the native Argoverse 1 Motion Forecasting CSV files
@@ -20,6 +37,11 @@ target_agent = False
 use_as_past = False
 use_as_context = True
 ```
+
+On `train` and `val`, both `AGENT` and `OTHERS` must satisfy the configured
+consecutive observation and future minimums. An object failing either minimum
+is excluded without changing its native role. The observation-only `test` and
+`test_obs` splits require only the observation minimum.
 
 | Item | Description |
 | --- | --- |
@@ -174,9 +196,10 @@ use_as_context = True
 # Excluded from objects.
 ```
 
-A scored or focal track becomes a training target only when it has the
-required future length. Otherwise, it can still remain in the scene as a
-context agent.
+On annotated splits, every track must satisfy both configured observation and
+future minimums. A track failing either minimum is excluded; its native role is
+never changed. Observation-only test tracks require only the observation
+minimum.
 
 | Item | Description |
 | --- | --- |
@@ -380,8 +403,9 @@ python train.py \
 
 ### Agent roles
 
-ETH/UCY contains pedestrians and has no designated focal agent. Every
-pedestrian that covers the required observation and future window uses:
+ETH/UCY contains pedestrians and has no native target/context designation.
+Every pedestrian that covers the required consecutive observation and future
+lengths uses:
 
 ```python
 target_agent = True
@@ -554,9 +578,9 @@ box. Both flags are preserved in object metadata.
 
 ### Agent roles
 
-SDD has no designated focal agent. A track is emitted only when it has the
-required consecutive observation states and at least the required consecutive
-future states. Every emitted object uses:
+SDD has no native target/context designation. A track is emitted only when it
+has the required consecutive observation and future states. Every emitted
+object uses:
 
 ```python
 target_agent = True
@@ -710,8 +734,8 @@ scenes after the official split is applied.
 ### Agent roles
 
 nuScenes has no focal or scored-agent marker. Vehicles, bicycles,
-motorcycles, pedestrians, and animals are retained when they have the
-configured consecutive observation history.
+motorcycles, pedestrians, and animals are subject to the split-specific
+temporal checks below.
 
 On `train`, `val`, and mini splits:
 
@@ -720,16 +744,12 @@ On `train`, `val`, and mini splits:
 target_agent = True
 use_as_past = True
 use_as_context = True
-
-# Satisfies required_obs_len but not required_pred_len
-target_agent = False
-use_as_past = True
-use_as_context = True
 ```
 
-Past and future histories stop at the first temporal gap. Observation-only test
-agents are marked as targets so models can produce predictions without future
-ground truth.
+An agent failing either minimum is excluded; nuScenes does not provide native
+context-only roles. Past and future histories stop at the first temporal gap.
+Observation-only test agents need only the required history and are marked as
+targets so models can produce predictions without future ground truth.
 
 ### Parameters
 
@@ -745,7 +765,7 @@ Defaults come from
 | `pred_len` | `20` | Maximum future length. Duration syntax is accepted. |
 | `native_fps` | `2.0` | Fixed benchmark frequency; do not change. This dataset does not expose `sample_fps`. |
 | `min_obs_len` | `-1` | Per-agent minimum observation length; `-1` requires all `obs_len` points. |
-| `min_pred_len` | `-1` | Per-agent minimum future length for target supervision; `-1` requires all `pred_len` points. |
+| `min_pred_len` | `-1` | Per-agent minimum future length on annotated splits; `-1` requires all `pred_len` points. |
 | `sliding_window` | `1` | Stride between valid keyframe anchors. |
 | `sample_fraction` | `1.0` | Deterministic fraction of official split scenes retained. |
 | `sample_seed` | `42` | Seed used by `sample_fraction`. |
@@ -916,9 +936,12 @@ use_as_context = True
 ```
 
 The official splits use `tracks_to_predict` exactly. The `train_20s` release
-does not provide that list, so valid non-SDC agents are eligible for
-supervision. An agent without the required future remains available as context
-but is not a supervised target.
+does not provide that list, so every non-SDC agent satisfying both required
+observation and future lengths becomes a target. An agent failing either
+minimum is excluded rather than assigned an invented context-only role.
+On the annotated official splits, target and context roles still come from
+Waymo, but every emitted track must satisfy both length minimums. The
+annotation-free test split requires only the observation minimum.
 
 ### Parameters
 
@@ -934,7 +957,7 @@ Defaults come from
 | `pred_len` | `20` | Maximum future length. Duration syntax is accepted. |
 | `native_fps` | `10.0` | Fixed benchmark frequency; do not change. This dataset does not expose `sample_fps`. |
 | `min_obs_len` | `-1` | Per-agent minimum observation length; `-1` requires all `obs_len` points. |
-| `min_pred_len` | `-1` | Per-agent minimum future length for target supervision; `-1` requires all `pred_len` points. |
+| `min_pred_len` | `-1` | Per-agent minimum future length on annotated splits; `-1` requires all `pred_len` points. |
 | `sliding_window` | `1` | Stride between `train_20s` temporal windows; must be `1` for other splits. |
 | `sample_fraction` | `1.0` | Deterministic fraction of scenario records retained. |
 | `sample_seed` | `42` | Seed used by `sample_fraction`. |
@@ -1108,11 +1131,12 @@ from the map cache: parsed maps are reused by map path and coordinate origin.
 
 ### Agent roles and categories
 
-Every emitted object must contain the required consecutive observation and
-future states. With `min_obs_len=-1` and `min_pred_len=-1`, this means the full
+The LevelX-family releases have no native target/context designation. Every
+emitted object must contain the required consecutive observation and future
+states. With `min_obs_len=-1` and `min_pred_len=-1`, this means the full
 `obs_len` and `pred_len`. When minimum lengths are configured, the object must
-satisfy those minimums. Every emitted LevelX-family object then uses
-`target_agent=true`, `use_as_past=true`, and `use_as_context=true`.
+satisfy those minimums. Every emitted object then uses `target_agent=true`,
+`use_as_past=true`, and `use_as_context=true`.
 
 Categories are mapped through `levelx.xml`, `highd.xml`, or `hetrod.xml`.
 LevelX and hetroD preserve vehicles, pedestrians, cyclists, and motorcyclists;

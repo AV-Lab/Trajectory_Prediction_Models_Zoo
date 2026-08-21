@@ -310,7 +310,7 @@ class VectorNetModel(BaseModel):
                 ]
                 agent_mask[batch_index, agent_index] = True
                 target_agent[batch_index, agent_index] = bool(
-                    obj.get("target_agent", True)
+                    obj["target_agent"]
                 )
                 if "future_traj" in processed:
                     future_relative[batch_index, agent_index] = processed[

@@ -43,7 +43,6 @@ compatibility:
 
 metadata:
   allow_extra_params: false
-  requires_checkpoint: false
   output_representation: point
   trainable: false
   composition: {}

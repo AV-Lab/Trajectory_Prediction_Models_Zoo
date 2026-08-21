@@ -6,8 +6,8 @@ TrajZoo training entrypoint.
 Responsibilities are intentionally split as follows:
 
 train.py
-    Shows the visible training recipe: build datasets, preprocessors,
-    dataloaders, model, loss, optimizer, scheduler, Trainer, then call fit.
+    Parses the command, resolves its configuration, builds a training
+    pipeline, and starts fitting.
 
 training/config.py
     Parses the training command, applies component defaults, validates params
@@ -16,20 +16,20 @@ training/config.py
 training/registry/
     Stores, fetches, validates, and builds components from specs.
 
-training/trainer.py
-    Owns the training loop: train epoch, validation epoch, checkpointing.
+training/pipeline.py
+    Builds and holds the datasets, dataloaders, model, and trainer for one
+    resolved training run.
+
+training/trainers/
+    Owns optimization, validation loss, scheduling, and checkpointing.
 """
 
 import torch
 import argparse
 
 from training.config import build_config, parse_component_param_args
-from training.registry import (
-    build_component,
-    build_model,
-    build_trainer,
-    list_component_names,
-)
+from training.pipeline import TrainingPipeline
+from training.registry import list_component_names
 
 
 DEFAULT_COMPONENTS = {
@@ -87,14 +87,18 @@ def build_parser():
     parser.add_argument("--dataset_seed", type=int, default=42)
     parser.add_argument(
         "--obs_len",
-        default=10,
+        type=str,
+        default=None,
         help="Observation length as points (8) or duration (3.2s).",
     )
     parser.add_argument(
         "--pred_len",
-        default=20,
+        type=str,
+        default=None,
         help="Prediction length as points (12) or duration (4.8s).",
     )
+    parser.add_argument("--min_obs_len", type=str, default=None)
+    parser.add_argument("--min_pred_len", type=str, default=None)
 
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--eval_every", type=int, default=1)
@@ -103,7 +107,6 @@ def build_parser():
 
     parser.add_argument(
         "--model",
-        "--model_name",
         dest="model",
         default=DEFAULT_COMPONENTS["model"],
         choices=list_component_names("model"),
@@ -117,8 +120,6 @@ def build_parser():
     )
     parser.add_argument(
         "--dataloader",
-        "--loader",
-        "--loader_name",
         dest="dataloader",
         default=DEFAULT_COMPONENTS["dataloader"],
         choices=list_component_names("dataloader"),
@@ -132,7 +133,6 @@ def build_parser():
     )
     parser.add_argument(
         "--loss",
-        "--loss_name",
         dest="loss",
         default=DEFAULT_COMPONENTS["loss"],
         choices=["auto", "none", *list_component_names("loss")],
@@ -140,7 +140,6 @@ def build_parser():
     )
     parser.add_argument(
         "--optimizer",
-        "--optimizer_name",
         dest="optimizer",
         default=DEFAULT_COMPONENTS["optimizer"],
         choices=["none", *list_component_names("optimizer")],
@@ -242,9 +241,8 @@ def main(argv=None):
     """
     Parse CLI args and run a full train/validate loop.
 
-    Builds the train (and optional validation) dataset, preprocessors,
-    dataloaders, model, loss, optimizer, and scheduler from the resolved
-    config, wires them into a `Trainer`, and calls `fit`.
+    Resolves the command into a complete configuration, constructs a
+    ``TrainingPipeline``, and calls ``fit()``.
 
     Args:
         argv (list[str] or None): Argument strings to parse, or None to use
@@ -255,45 +253,8 @@ def main(argv=None):
     """
     args, raw_component_params = parse_args(argv)
     cfg = build_config(args, raw_component_params, DEFAULT_COMPONENTS)
-    trainer_name = cfg["trainer"]["name"]
-
-    print("[train] building train dataset", flush=True)
-    train_dataset = build_component("dataset", cfg["datasets"]["train"])
-    print(f"[train] train dataset samples={len(train_dataset)}", flush=True)
-
-    val_dataset = None
-    if cfg["datasets"]["val"] is not None:
-        print("[train] building validation dataset", flush=True)
-        val_dataset = build_component("dataset", cfg["datasets"]["val"])
-        print(f"[train] validation dataset samples={len(val_dataset)}", flush=True)
-
-    print(f"[train] building dataloaders loader={cfg['dataloader']['name']}", flush=True)
-    train_loader = build_component(
-        "dataloader",
-        cfg["dataloader"],
-        dataset=train_dataset,
-        shuffle=trainer_name != "offline",
-    )
-    val_loader = None
-    if val_dataset is not None:
-        val_loader = build_component(
-            "dataloader",
-            cfg["dataloader"],
-            dataset=val_dataset,
-            shuffle=False,
-        )
-
-    print("[train] building model", flush=True)
-    model = build_model(cfg)
-    print(f"[train] building trainer strategy={trainer_name}", flush=True)
-    trainer = build_trainer(
-        cfg,
-        model=model,
-        device=torch.device(cfg["training"]["device"]),
-    )
-
-    print("[train] starting training", flush=True)
-    trainer.fit(train_loader, val_loader)
+    pipeline = TrainingPipeline.from_config(cfg)
+    pipeline.fit()
 
 
 if __name__ == "__main__":

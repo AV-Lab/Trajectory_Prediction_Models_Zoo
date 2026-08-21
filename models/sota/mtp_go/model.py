@@ -398,7 +398,7 @@ class MTPGO(BaseModel):
                             ] = True
                 tensors["agent_mask"][scene_index, agent_index] = True
                 tensors["target_agent"][scene_index, agent_index] = bool(
-                    obj.get("target_agent", True)
+                    obj["target_agent"]
                 )
 
         scene_anchor = torch.zeros(batch_size, 2)

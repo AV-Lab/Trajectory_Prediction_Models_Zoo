@@ -419,7 +419,7 @@ class ContextCVAE(BaseModel):
                 )
                 agent_mask[scene_index, agent_index] = True
                 target_agent[scene_index, agent_index] = bool(
-                    obj.get("target_agent", True)
+                    obj["target_agent"]
                 )
         return tensors, agent_mask, target_agent
 
@@ -1003,7 +1003,7 @@ class ContextCVAE(BaseModel):
             if agent_mask is None
             else agent_mask.to(device=prior_mean.device, dtype=torch.bool)
         )
-        target_agent = inputs.get("target_agent")
+        target_agent = inputs["target_agent"]
         if target_agent is not None:
             latent_mask = latent_mask & target_agent.to(
                 device=prior_mean.device,

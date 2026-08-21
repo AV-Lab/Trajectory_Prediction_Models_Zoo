@@ -4,7 +4,7 @@ TrajZoo supports two standard dataset-integration paths: a custom dataset that
 produces the format consumed by the generic scene and track dataloaders, or a
 converter that produces the format consumed by `TrajZooDataset`.
 
-## Custom dataset (e.g., Argoverse1Dataset, ETHUCYDataset, LevelXDataset)
+## Option 1: Custom dataset (e.g., Argoverse1Dataset, ETHUCYDataset, LevelXDataset)
 
 Custom datasets are implemented under `data/datasets/`, for example
 `data/datasets/argoverse1_dataset.py`.
@@ -41,7 +41,8 @@ valid time `t`, the dataset returns the following format.
                 "center": list[float],          # Position [x, y] at time t.
                 "heading": float | None,        # Heading in radians at time t.
                 "velocity": list[float] | None, # Velocity [vx, vy] at time t.
-                "bbox": list[float] | None,     # Optional bounding box at time t.
+                # Optional [center_x, center_y, center_z, length, width, height].
+                "bbox": list[float] | None,
             },
             # Chronological ground-truth positions after time t.
             "future_traj": list[list[float]],
@@ -55,7 +56,12 @@ valid time `t`, the dataset returns the following format.
             # Velocities aligned one-to-one with future_traj.
             "future_velocity": list[list[float] | None],
 
-            "metadata": dict, # Dataset-specific metadata for this agent.
+            "metadata": {
+                "raw_class": str, # Required native category name.
+                # Optional image-space [center_x, center_y, width, height].
+                "image_bbox": list[float] | None,
+                # Additional dataset-specific fields may follow.
+            },
         },
     ],
 
@@ -65,7 +71,8 @@ valid time `t`, the dataset returns the following format.
             "center": list[float],          # Required position [x, y].
             "heading": float | None,        # Optional heading in radians.
             "velocity": list[float] | None, # Optional velocity [vx, vy].
-            "z": float | None,              # Optional vertical position.
+            # Optional [center_x, center_y, center_z, length, width, height].
+            "bbox": list[float] | None,
         },
     } | None,
     "map_data": dict | None, # Optional map data for this sample.
@@ -89,6 +96,13 @@ valid time `t`, the dataset returns the following format.
     "metadata": dict, # Dataset-specific sample metadata.
 }
 ```
+
+<p style="color: #2eaf5d;"><strong>3D BOUNDING-BOX CONVENTION: Every world-coordinate 3D box uses <code>[center_x, center_y, center_z, length, width, height]</code>. The Z value is the geometric center of the box, never its ground or bottom coordinate. Length, width, and height are full dimensions, never half-extents. A converter whose source uses a ground-level Z or half-extents must convert those values before producing a TrajZoo sample.</strong></p>
+
+The object's yaw is stored in `current_state.heading`. An image-space 2D box is
+stored separately as `metadata.image_bbox` using
+`[center_x, center_y, width, height]`; it must never be placed in
+`current_state.bbox`.
 
 Datasets store image and LiDAR file paths in `sensors_data`. When a dataloader
 uses `load_sensors=true`, it materializes those files without changing the
@@ -121,6 +135,43 @@ XYZ point array, and `calibration` remains unchanged.
   always stored and passed to models as integer point counts.
 - `sliding_window` is applied after temporal resampling. It changes the spacing
   between sample anchors but never the spacing between points inside a sample.
+
+#### Agent roles and temporal eligibility
+
+Role assignment and temporal eligibility are separate decisions.
+
+First, the dataset determines an object's role:
+
+| Native dataset information | TrajZoo role assignment |
+| --- | --- |
+| The dataset defines prediction targets and context agents | Preserve those native roles exactly. |
+| The dataset does not define agent roles | Every retained object uses `target_agent=true`, `use_as_past=true`, and `use_as_context=true`. |
+
+Second, the dataset checks whether that object has enough consecutive states:
+
+```python
+required_obs_len = obs_len if min_obs_len == -1 else min_obs_len
+required_pred_len = pred_len if min_pred_len == -1 else min_pred_len
+```
+
+The observation length includes `current_state`. Past states must form a
+consecutive suffix ending at the current state, and future states must form a
+consecutive prefix beginning immediately after it. A temporal gap ends the
+usable sequence; states beyond that gap are not joined together.
+
+For an annotated split, every object must satisfy both `required_obs_len` and
+`required_pred_len`, regardless of whether it is a prediction target or a
+context agent. An object failing either requirement is excluded from the
+sample. Its role must never be changed merely because its trajectory is short.
+
+For a native annotation-free test split, future labels do not exist. Such a
+reader requires only `required_obs_len` and preserves the dataset's native
+roles. If that dataset has no native roles, every retained object uses all
+three flags above.
+
+`obs_len` and `pred_len` remain the maximum returned lengths. Setting a minimum
+below a maximum permits a shorter consecutive trajectory; it does not change
+the role policy.
 
 ### Map data
 
@@ -258,10 +309,11 @@ positive integer; for example, `"3s"` is invalid at 2.5 Hz because it produces
 whose native rate is resolved separately for each recording must configure a
 fixed `sample_fps` before duration syntax can be used.
 
-`BaseTrajectoryDataset` resolves these values during initialization. After
-that point, `obs_len` and `pred_len` are always integer point counts throughout
-datasets, dataloaders, models, checkpoints, and evaluation. `min_obs_len` and
-`min_pred_len` are also always specified directly as point counts.
+The shared functions in `utils/sequence_lengths.py` resolve all four length
+values. After that point, `obs_len`, `pred_len`, `min_obs_len`, and
+`min_pred_len` are integer point counts throughout datasets, dataloaders,
+models, checkpoints, and evaluation. The two minimum lengths additionally
+accept `-1`, meaning that the corresponding full length is required.
 
 #### Functions
 
@@ -270,7 +322,6 @@ datasets, dataloaders, models, checkpoints, and evaluation. `min_obs_len` and
 | `_validate_parameters()` | Validates the shared parameter values. |
 | `select_fraction(items)` | Returns a deterministic fraction of scenarios or recording references. |
 | `_resolve_fps(native_fps=None)` | Resolves fixed or recording-specific native and output frequencies. |
-| `resolve_sequence_length(value, sample_fps, name)` | Converts a user-facing point count or duration to integer points. |
 | `_resampled_timestamps(timestamps, native_fps=None)` | Builds the exact uniform timeline requested by `sample_fps`. |
 | `_resample_positions(...)` | Linearly interpolates required position vectors. |
 | `resample_vector_features(...)` | Interpolates optional vector features such as velocity or acceleration without bridging missing values. |
@@ -279,6 +330,8 @@ datasets, dataloaders, models, checkpoints, and evaluation. `min_obs_len` and
 | `current_scene_indices(num_scenes)` | Returns valid current-scene sample anchors. |
 | `past_scene_indices(current_index)` | Returns up to `obs_len - 1` past-scene indices for one anchor. |
 | `future_scene_indices(num_scenes, current_index)` | Returns up to `pred_len` future-scene indices for one anchor. |
+| `consecutive_agent_past_indices(candidate_indices, is_available)` | Keeps an individual agent's consecutive past suffix and returns `None` when it does not satisfy `required_obs_len`. |
+| `consecutive_agent_future_indices(candidate_indices, is_available)` | Keeps an individual agent's consecutive future prefix and returns `None` when it does not satisfy `required_pred_len`. |
 | `__len__()` | Returns the number of entries stored in `samples`. |
 | `__getitem__(index)` | Defines the dataset interface; the custom dataset must implement it. |
 
@@ -316,7 +369,20 @@ def __getitem__(self, index):
     return self.samples[index]
 ```
 
-## Custom converter and TrajZooDataset
+### Choosing between Option 1 and Option 2
+
+For a large dataset, Option 1 is recommended. A native dataset class can keep
+only lightweight sample references in memory and load each requested scene on
+demand. This avoids duplicating overlapping trajectory windows and allows
+dataloader workers to perform loading in parallel.
+
+Option 2 is suitable for small converted datasets. `TrajZooDataset` loads the
+complete split pickle, validates every stored scenario, constructs every valid
+scene window during initialization, and retains all constructed samples in
+memory. It does not provide lazy loading for trajectories; only referenced
+image and LiDAR files remain unloaded until requested by a dataloader.
+
+## Option 2: Custom converter and TrajZooDataset
 
 A custom converter transforms a raw dataset into the `trajzoo_v1` format
 accepted by `TrajZooDataset`. The converter must output one `<split>.pkl` file
@@ -351,13 +417,17 @@ Each `<split>.pkl` must follow this structure:
                             "use_as_context": bool,# Whether it provides scene context.
                             "metadata": {
                                 "raw_class": str, # Original dataset category.
+                                # Optional [center_x, center_y, width, height].
+                                "image_bbox": list[float] | None,
                                 # Other optional object metadata.
                             },
                             "state": {
                                 "center": list[float],          # Required [x, y].
                                 "heading": float | None,        # Optional radians.
                                 "velocity": list[float] | None, # Optional [vx, vy].
-                                "bbox": Any | None,             # Optional box.
+                                # Optional world-frame 3D box:
+                                # [center_x, center_y, center_z, length, width, height].
+                                "bbox": list[float] | None,
                             },
                         },
                     ],
@@ -380,3 +450,10 @@ trajectories are not resampled.
 
 `TrajZooDataset` validates this stored scene format and converts it into the
 canonical windowed sample format documented at the beginning of this page.
+The converted format is annotated-only: every stored object must provide enough
+consecutive observation and future states for the configured minimums. Native
+annotation-free test data must use a native dataset reader rather than an
+incomplete `trajzoo_v1` scenario.
+
+See [Available dataset converters](converters.md) for the converters already
+included with TrajZoo and their dataset-specific behavior.

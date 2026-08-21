@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-from collections import OrderedDict
+from pathlib import Path
 
-from .ego import ego_state_from_sample
-from .image import resolve_image
+import numpy as np
+
+from .ego import ego_state_for_visualization
 from .lidar import load_lidar_points
-from .map_vector import MAP_LAYER_KEYS, map_layers_from_data
+from .map import MAP_LAYER_KEYS, map_layers_from_data
 
 
-MAP_VECTOR_CACHE_SIZE = 16
-_MAP_VECTOR_CACHE = OrderedDict()
-
-SUPPORTED_VIZ_MODES = {
+VIZ_MODES = {
     "trajectory",
     "image",
     "lidar",
@@ -21,13 +19,50 @@ SUPPORTED_VIZ_MODES = {
 }
 
 
-def build_visualization_context(sample, mode="trajectory", no_lidar=False):
-    sensors_data = sample.get("sensors_data") or {}
-    map_data = sample.get("map_data") or {}
-    mode = _resolve_mode(sample, mode=mode, no_lidar=no_lidar)
-    ego_state = ego_state_from_sample(sample)
+def _first_image(sensors_data):
+    """Return the first available image path or materialized image.
 
-    image = resolve_image(sensors_data) if mode == "image" else None
+    Args:
+        sensors_data (dict): Canonical sensor payload containing an ordered
+            `images` list.
+
+    Returns:
+        str, np.ndarray, or None: First available image, or None.
+    """
+    for image in sensors_data.get("images") or []:
+        if isinstance(image, (str, Path)) and Path(image).is_file():
+            return str(image)
+        if isinstance(image, np.ndarray) and image.size > 0:
+            return image
+    return None
+
+
+def build_visualization_context(sample, mode="trajectory", load_lidar=True):
+    """Convert one canonical sample into renderer-ready modality context.
+
+    Args:
+        sample (dict): Canonical TrajZoo sample containing sensor, map, and ego
+            data.
+        mode (str): Selected visualization mode from ``VIZ_MODES``.
+        load_lidar (bool): Whether LiDAR data may be loaded.
+
+    Returns:
+        dict: Image, LiDAR, map, ego, and status data consumed by the renderer.
+
+    Raises:
+        ValueError: If ``mode`` is not a supported visualization mode.
+    """
+    sensors_data = sample["sensors_data"] or {}
+    map_data = sample["map_data"] or {}
+    mode = (mode or "trajectory").lower()
+    if mode not in VIZ_MODES:
+        raise ValueError(f"Unknown visualization mode: {mode}")
+
+    ego_state = ego_state_for_visualization(sample["ego_state"])
+    uses_lidar = mode in {"lidar", "lidar_hd_map"}
+    uses_map = mode in {"hd_map", "lidar_hd_map"}
+
+    image = _first_image(sensors_data) if mode == "image" else None
 
     context = {
         "mode": mode,
@@ -40,15 +75,17 @@ def build_visualization_context(sample, mode="trajectory", no_lidar=False):
         "messages": [],
     }
 
-    if _uses_lidar(mode) and no_lidar:
-        context["messages"].append("Lidar rendering disabled by --no_lidar.")
-    elif _uses_lidar(mode):
+    if uses_lidar and not load_lidar:
+        context["messages"].append("Lidar loading is disabled.")
+    elif uses_lidar:
         context["point_cloud"] = load_lidar_points(sensors_data)
         if context["point_cloud"] is None:
             context["messages"].append("No lidar point cloud available.")
 
-    if _uses_map_vector(mode):
-        context["map_layers"], context["map_polylines"] = _cached_map_vectors(map_data)
+    if uses_map:
+        context["map_layers"] = map_layers_from_data(map_data)
+        for key in MAP_LAYER_KEYS:
+            context["map_polylines"].extend(context["map_layers"].get(key, []))
         if not context["map_polylines"]:
             context["messages"].append("No local HD vector map available.")
 
@@ -56,72 +93,3 @@ def build_visualization_context(sample, mode="trajectory", no_lidar=False):
         context["messages"].append("No image frame available.")
 
     return context
-
-
-def _resolve_mode(sample, mode="trajectory", no_lidar=False):
-    mode = (mode or "trajectory").lower()
-    if mode not in SUPPORTED_VIZ_MODES:
-        raise ValueError(f"Unknown visualization mode: {mode}")
-    return mode
-
-
-def _uses_lidar(mode):
-    return mode in {"lidar", "lidar_hd_map"}
-
-
-def _uses_map_vector(mode):
-    return mode in {"hd_map", "lidar_hd_map"}
-
-
-def _cached_map_vectors(map_data):
-    cache_key = _map_vector_cache_key(map_data)
-    cached = _MAP_VECTOR_CACHE.get(cache_key)
-    if cached is not None:
-        _MAP_VECTOR_CACHE.move_to_end(cache_key)
-        return cached
-
-    layers = map_layers_from_data(map_data)
-    polylines = []
-    for key in MAP_LAYER_KEYS:
-        polylines.extend(layers.get(key, []))
-    value = (layers, polylines)
-    _MAP_VECTOR_CACHE[cache_key] = value
-    while len(_MAP_VECTOR_CACHE) > MAP_VECTOR_CACHE_SIZE:
-        _MAP_VECTOR_CACHE.popitem(last=False)
-    return value
-
-
-def _map_vector_cache_key(map_data):
-    map_data = map_data or {}
-    source = map_data.get("source") or {}
-    source_items = tuple(sorted((str(k), str(v)) for k, v in source.items()))
-    counts = _map_data_counts(map_data)
-    return (
-        source_items,
-        counts,
-        id(map_data),
-    )
-
-
-def _map_data_counts(map_data):
-    if any(key in map_data for key in ("lanes", "polygons", "polylines")):
-        return tuple(
-            (key, len(map_data.get(key) or []))
-            for key in ("lanes", "polygons", "polylines")
-        )
-
-    vector = map_data.get("vector") or {}
-    return tuple(
-        (key, len(vector.get(key) or []))
-        for key in (
-            "lanes",
-            "lane_boundaries",
-            "road_lines",
-            "road_edges",
-            "crosswalks",
-            "speed_bumps",
-            "driveways",
-            "driveable_areas",
-            "stop_signs",
-        )
-    )

@@ -1,7 +1,7 @@
 component_type: trainer
 name: offline
 aliases: []
-class_path: training.trainers.offline_trainer.OfflineTrainer
+class_path: training.trainers.general.offline_trainer.OfflineTrainer
 description: Dataset-level offline fitting without gradient components.
 
 params: {}

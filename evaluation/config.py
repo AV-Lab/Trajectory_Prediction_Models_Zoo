@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-from data.datasets.base_dataset import BaseTrajectoryDataset
+from utils.sequence_lengths import resolve_sequence_length
 from training.config import coerce_component_params, resolve_dataset_sample_fps
 from training.registry import (
     fetch_component,
@@ -22,7 +22,7 @@ def build_config_evaluation(
 ):
     """Resolve a checkpoint-free analytical-model evaluation recipe."""
     model_spec = fetch_component("model", model_name)
-    if model_spec.metadata["requires_checkpoint"]:
+    if model_spec.metadata["trainable"]:
         raise ValueError(
             f"model/{model_spec.name} requires --checkpoint for inference."
         )
@@ -39,12 +39,12 @@ def build_config_evaluation(
 
     dataset_spec = fetch_component("dataset", dataset_name)
     sample_fps = resolve_dataset_sample_fps(dataset_spec, dataset_params)
-    obs_len = BaseTrajectoryDataset.resolve_sequence_length(
+    obs_len = resolve_sequence_length(
         obs_len,
         sample_fps,
         "obs_len",
     )
-    pred_len = BaseTrajectoryDataset.resolve_sequence_length(
+    pred_len = resolve_sequence_length(
         pred_len,
         sample_fps,
         "pred_len",

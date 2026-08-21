@@ -298,7 +298,7 @@ class BaseGNN(BaseModel):
                         tensors[key][scene_index, agent_index] = processed[key]
                 agent_mask[scene_index, agent_index] = True
                 target_agent[scene_index, agent_index] = bool(
-                    obj.get("target_agent", True)
+                    obj["target_agent"]
                 )
         return tensors, agent_mask, target_agent
 

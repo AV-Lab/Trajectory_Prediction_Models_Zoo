@@ -1,7 +1,7 @@
 component_type: trainer
 name: mm_transformer
 aliases: []
-class_path: training.trainers.mm_transformer_trainer.MMTransformerTrainer
+class_path: training.trainers.model_specific.mm_transformer_trainer.MMTransformerTrainer
 description: Fits and checkpoints balanced endpoint regions before ordinary mmTransformer gradient training.
 
 params:

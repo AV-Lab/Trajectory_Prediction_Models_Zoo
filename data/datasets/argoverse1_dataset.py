@@ -348,39 +348,29 @@ class Argoverse1Dataset(BaseTrajectoryDataset):
 
         Returns:
             dict or None: The output object, or None if the track is missing a
-                current position or sufficient consecutive history. Future
-                positions are truncated at the first missing timestamp.
+                current position, sufficient consecutive history, or sufficient
+                consecutive future on an annotated split.
         """
         positions = track["positions"]
 
         if current_time not in positions:
             return None
 
-        available_past_times = []
-        for timestamp in reversed(past_times):
-            if timestamp not in positions:
-                break
-            available_past_times.append(timestamp)
-        available_past_times.reverse()
-
-        observation_length = len(available_past_times) + 1
-        if observation_length < self.required_obs_len:
+        available_past_times = self.consecutive_agent_past_indices(
+            past_times,
+            lambda timestamp: timestamp in positions,
+        )
+        if available_past_times is None:
             return None
 
-        # Keep future positions only up to the first missing timestamp.
-        kept_future = []
-        for timestamp in future_times:
-            if timestamp not in positions:
-                break
-            kept_future.append(timestamp)
-
-        target_agent = (
-            track["object_type"] == "AGENT"
-            and (
-                not self.has_future
-                or len(kept_future) >= self.required_pred_len
-            )
+        kept_future = self.consecutive_agent_future_indices(
+            future_times,
+            lambda timestamp: timestamp in positions,
         )
+        if self.has_future and len(kept_future) < self.required_pred_len:
+            return None
+
+        target_agent = track["object_type"] == "AGENT"
         raw_class = track["object_type"]
         return {
             "track_id": track_id,
@@ -427,7 +417,7 @@ class Argoverse1Dataset(BaseTrajectoryDataset):
                 center = track["positions"].get(current_time)
                 if center is None:
                     return None
-                return {"state": {"center": center}}
+                return {"state": {"center": center, "bbox": None}}
         return None
 
     # ------------------------------------------------------------------ #

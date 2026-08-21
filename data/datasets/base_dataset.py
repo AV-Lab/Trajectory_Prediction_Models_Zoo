@@ -7,6 +7,10 @@ import random
 import numpy as np
 
 from torch.utils.data import Dataset
+from utils.sequence_lengths import (
+    resolve_minimum_sequence_length,
+    resolve_sequence_length,
+)
 
 
 class BaseTrajectoryDataset(Dataset):
@@ -18,7 +22,6 @@ class BaseTrajectoryDataset(Dataset):
         __init__: Store and resolve the shared dataset parameters.
         _validate_parameters: Validate the shared parameter values.
         select_fraction: Select a deterministic fraction of indexed data.
-        resolve_sequence_length: Convert points or seconds to integer points.
         _resolve_fps: Resolve fixed or recording-specific sampling rates.
         _resampled_timestamps: Build a uniform output timeline.
         _resample_positions: Interpolate required position vectors.
@@ -52,10 +55,10 @@ class BaseTrajectoryDataset(Dataset):
                 a duration such as `"3.2s"` resolved using `sample_fps`.
             pred_len (int or str): Prediction horizon as a point count, or a
                 duration such as `"4.8s"` resolved using `sample_fps`.
-            min_obs_len (int): Minimum accepted observation length, including
-                the current scene. `-1` requires the full `obs_len`.
-            min_pred_len (int): Minimum accepted future length. `-1` requires
-                the full `pred_len`.
+            min_obs_len (int or str): Minimum accepted observation length as
+                points or seconds. `-1` requires the full `obs_len`.
+            min_pred_len (int or str): Minimum accepted future length as
+                points or seconds. `-1` requires the full `pred_len`.
             sliding_window (int): Stride between consecutive window centers
                 within a scenario. Must be positive.
             sample_fraction (float or None): Fraction of the data to keep, in
@@ -78,18 +81,26 @@ class BaseTrajectoryDataset(Dataset):
         sequence_fps = (
             self.sample_fps if self.sample_fps is not None else self.native_fps
         )
-        self.obs_len = self.resolve_sequence_length(
+        self.obs_len = resolve_sequence_length(
             obs_len,
             sequence_fps,
             "obs_len",
         )
-        self.pred_len = self.resolve_sequence_length(
+        self.pred_len = resolve_sequence_length(
             pred_len,
             sequence_fps,
             "pred_len",
         )
-        self.min_obs_len = int(min_obs_len)
-        self.min_pred_len = int(min_pred_len)
+        self.min_obs_len = resolve_minimum_sequence_length(
+            min_obs_len,
+            sequence_fps,
+            "min_obs_len",
+        )
+        self.min_pred_len = resolve_minimum_sequence_length(
+            min_pred_len,
+            sequence_fps,
+            "min_pred_len",
+        )
         self.required_obs_len = (
             self.obs_len if self.min_obs_len == -1 else self.min_obs_len
         )
@@ -147,70 +158,6 @@ class BaseTrajectoryDataset(Dataset):
     # ------------------------------------------------------------------ #
     # Temporal sampling                                                  #
     # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def resolve_sequence_length(value, sample_fps, name="sequence_length"):
-        """Resolve a user-facing point count or duration to integer points.
-
-        Args:
-            value (int or str): Integer point count, an integer string, or a
-                duration string ending in `s`, such as `"3.2s"`.
-            sample_fps (float or None): Frequency of returned trajectory
-                points. Required when `value` is a duration.
-            name (str): Parameter name used in validation errors.
-
-        Returns:
-            int: Positive number of trajectory points.
-
-        Raises:
-            TypeError: If `value` is neither an integer nor a string.
-            ValueError: If the value is malformed, non-positive, or the
-                duration does not map to an integer number of points.
-        """
-        if isinstance(value, bool):
-            raise TypeError(f"{name} must be an integer or duration string.")
-
-        if isinstance(value, int):
-            points = value
-        elif isinstance(value, str):
-            normalized = value.strip().lower()
-            if normalized.endswith("s"):
-                if sample_fps is None:
-                    raise ValueError(
-                        f"{name} uses seconds, so sample_fps must be specified."
-                    )
-                try:
-                    seconds = float(normalized[:-1].strip())
-                except ValueError as exc:
-                    raise ValueError(
-                        f"{name} must be an integer or a duration such as '3.2s'."
-                    ) from exc
-                if not math.isfinite(seconds) or seconds <= 0.0:
-                    raise ValueError(f"{name} duration must be positive and finite.")
-                exact_points = seconds * float(sample_fps)
-                points = int(round(exact_points))
-                if not math.isclose(exact_points, points, abs_tol=1e-9):
-                    raise ValueError(
-                        f"{name}={value!r} at sample_fps={sample_fps} produces "
-                        f"{exact_points:g} points; the result must be an integer."
-                    )
-            else:
-                try:
-                    points = int(normalized)
-                except ValueError as exc:
-                    raise ValueError(
-                        f"{name} must be an integer or a duration such as '3.2s'."
-                    ) from exc
-                if str(points) != normalized and normalized != f"+{points}":
-                    raise ValueError(
-                        f"{name} must be an integer or a duration such as '3.2s'."
-                    )
-        else:
-            raise TypeError(f"{name} must be an integer or duration string.")
-
-        if points <= 0:
-            raise ValueError(f"{name} must resolve to a positive number of points.")
-        return points
 
     def _resolve_fps(self, native_fps=None):
         """Resolve the native and returned trajectory frequencies.
@@ -659,6 +606,57 @@ class BaseTrajectoryDataset(Dataset):
         if len(indices) + 1 < self.required_obs_len:
             return None
         return indices
+
+    def consecutive_agent_past_indices(self, candidate_indices, is_available):
+        """Return one agent's consecutive past suffix.
+
+        The current state is not included in ``candidate_indices`` and must be
+        checked by the dataset before calling this method. Because
+        ``required_obs_len`` includes the current state, the returned suffix
+        must contain at least ``required_obs_len - 1`` indices.
+
+        Args:
+            candidate_indices (Iterable): Ordered past scene identifiers.
+            is_available (Callable): Predicate returning whether the agent has a
+                usable state at one candidate identifier.
+
+        Returns:
+            list or None: Consecutive suffix immediately preceding the current
+                state, or None when it does not satisfy ``required_obs_len``.
+        """
+        kept_indices = []
+        for index in reversed(list(candidate_indices)):
+            if not is_available(index):
+                break
+            kept_indices.append(index)
+        kept_indices.reverse()
+        if len(kept_indices) + 1 < self.required_obs_len:
+            return None
+        return kept_indices
+
+    @staticmethod
+    def consecutive_agent_future_indices(candidate_indices, is_available):
+        """Return one agent's consecutive future prefix.
+
+        This method does not apply ``required_pred_len`` because future labels
+        are required for prediction targets but not necessarily for native
+        context-only agents. The dataset applies its own role policy to the
+        returned prefix.
+
+        Args:
+            candidate_indices (Iterable): Ordered future scene identifiers.
+            is_available (Callable): Predicate returning whether the agent has a
+                usable state at one candidate identifier.
+
+        Returns:
+            list: Consecutive prefix immediately following the current state.
+        """
+        kept_indices = []
+        for index in candidate_indices:
+            if not is_available(index):
+                break
+            kept_indices.append(index)
+        return kept_indices
 
     # ------------------------------------------------------------------ #
     # Dataset protocol                                                   #

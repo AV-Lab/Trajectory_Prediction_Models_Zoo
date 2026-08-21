@@ -199,7 +199,7 @@ class BaseGAN(BaseModel):
         records = []
         retained_indices = []
         for object_index, obj in enumerate(objects):
-            if not bool(obj.get("use_as_past", True)):
+            if not bool(obj["use_as_past"]):
                 continue
             processed = self.preprocessor.process(
                 past_traj=obj.get("past_traj", []),
@@ -233,7 +233,7 @@ class BaseGAN(BaseModel):
         }
         for track_index, (obj, processed) in enumerate(records):
             tensors["target_agent"][track_index, 0] = bool(
-                obj.get("target_agent", True)
+                obj["target_agent"]
             )
             tensors["obs_traj"][track_index, 0] = processed["obs_traj"]
             tensors["obs_disp"][track_index, 0] = processed["obs_disp"]

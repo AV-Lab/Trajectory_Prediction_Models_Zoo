@@ -16,7 +16,10 @@ and returns one config dict `train.py` can build components from directly.
 
 import yaml
 
-from data.datasets.base_dataset import BaseTrajectoryDataset
+from utils.sequence_lengths import (
+    resolve_minimum_sequence_length,
+    resolve_sequence_length,
+)
 from training.registry import (
     fetch_component,
     resolve_component_config,
@@ -103,16 +106,40 @@ def build_config(args, raw_component_params, default_components):
         dataset_spec,
         component_params["dataset"],
     )
-    obs_len = BaseTrajectoryDataset.resolve_sequence_length(
+    obs_len = resolve_sequence_length(
         args.obs_len,
         sample_fps,
         "obs_len",
     )
-    pred_len = BaseTrajectoryDataset.resolve_sequence_length(
+    pred_len = resolve_sequence_length(
         args.pred_len,
         sample_fps,
         "pred_len",
     )
+    if args.min_obs_len is not None:
+        min_obs_len = resolve_minimum_sequence_length(
+            args.min_obs_len,
+            sample_fps,
+            "min_obs_len",
+        )
+        _set_shared_param(
+            component_params["dataset"],
+            "min_obs_len",
+            min_obs_len,
+            "dataset",
+        )
+    if args.min_pred_len is not None:
+        min_pred_len = resolve_minimum_sequence_length(
+            args.min_pred_len,
+            sample_fps,
+            "min_pred_len",
+        )
+        _set_shared_param(
+            component_params["dataset"],
+            "min_pred_len",
+            min_pred_len,
+            "dataset",
+        )
 
     head_spec = (
         None

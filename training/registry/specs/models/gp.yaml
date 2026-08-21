@@ -47,7 +47,6 @@ compatibility:
 
 metadata:
   allow_extra_params: false
-  requires_checkpoint: true
   output_representation: gaussian_covariance
   trainable: true
   composition:

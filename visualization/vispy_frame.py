@@ -3,7 +3,7 @@
 
 import numpy as np
 
-from .vispy_support import (
+from .vispy_utils import (
     BOX_Z,
     COV_Z,
     CURRENT_Z,
@@ -90,7 +90,7 @@ class FrameDataBuilder:
 
         ego_state = result.get("ego_state") or {}
         if ego_state:
-            ego_raw = ego_state.get("center") or ego_state.get("position")
+            ego_raw = ego_state["center"]
             ego_center = self._local_point(ego_raw, z=self._ego_z())
             if ego_center is not None:
                 camera_follow_center = ego_center
@@ -176,7 +176,7 @@ class FrameDataBuilder:
                 })
 
             covariances = item.get("covariance")
-            if covariances is not None and pred.shape[0] > 0 and item.get("target_agent", True):
+            if covariances is not None and pred.shape[0] > 0 and item["target_agent"]:
                 cov_segs.extend(self._covariance_segments(pred, covariances))
 
         map_static_key, map_layers, map_pts = self._build_map_geometry(result)
@@ -481,7 +481,9 @@ class FrameDataBuilder:
         if self._is_image_mode() and self._image_size_for_local() is not None:
             return np.zeros(3, dtype=np.float32)
         ego = result.get("ego_state") or {}
-        point = _xy3(ego.get("center") or ego.get("position"), z=ego.get("z", 0.0))
+        bbox = ego.get("bbox")
+        ego_z = bbox[2] if bbox is not None else 0.0
+        point = _xy3(ego.get("center"), z=ego_z)
         if point is not None:
             if self._is_lidar_mode():
                 self.last_ego_origin = point
@@ -639,18 +641,8 @@ class FrameDataBuilder:
         if not ego_state:
             return []
         bbox = ego_state.get("bbox")
-        heading = ego_state.get("heading", ego_state.get("yaw"))
-        segments = self._segments_from_bbox(bbox, heading=heading)
-        if len(segments) > 0:
-            return segments
-
-        size = None
-        for candidate in (ego_state.get("size"), ego_state.get("extent")):
-            if candidate is not None:
-                size = candidate
-                break
-        z = ego_state.get("z", 0.0)
-        return self._segments_from_center_size(center, size, heading, z)
+        heading = ego_state.get("heading")
+        return self._segments_from_bbox(bbox, heading=heading)
 
     def _box_segments(self, item, current):
         current_state = item.get("current_state") or {}

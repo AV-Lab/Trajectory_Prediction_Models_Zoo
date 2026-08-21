@@ -1,6 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <class_mapping dataset="deepaccident">
   <class raw="vehicle" canonical="vehicle"/>
+  <class raw="car" canonical="vehicle"/>
+  <class raw="van" canonical="vehicle"/>
+  <class raw="truck" canonical="vehicle"/>
+  <class raw="bus" canonical="vehicle"/>
+  <class raw="pedestrian" canonical="pedestrian"/>
+  <class raw="cyclist" canonical="cyclist"/>
+  <class raw="motorcycle" canonical="motorcyclist"/>
+  <class raw="motorcyclist" canonical="motorcyclist"/>
   <class raw="Car" canonical="vehicle"/>
   <class raw="Van" canonical="vehicle"/>
   <class raw="Truck" canonical="vehicle"/>

@@ -32,7 +32,7 @@ compatibility:
 
 metadata:
   allow_extra_params: false
-  requires_checkpoint: true
+  trainable: true
   default_trainer: gradient
   composition:
     head:

@@ -1,7 +1,7 @@
 component_type: dataloader
 name: mtp_go_scene
 aliases: []
-class_path: data.dataloaders.mtp_go_scene_loader.MTPGOSceneLoader
+class_path: data.dataloaders.mtp_go_loader.MTPGOSceneLoader
 description: Complete scene batching for MTP-GO interaction graphs.
 
 params:

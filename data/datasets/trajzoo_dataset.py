@@ -54,7 +54,8 @@ class TrajZooDataset(BaseTrajectoryDataset):
                         "center":   [x, y],       # required
                         "heading":  <float|None>, # optional (may be absent)
                         "velocity": [vx, vy]|None,# optional (may be absent)
-                        "bbox":     <...|None>,    # optional (may be absent)
+                        "bbox":     [cx, cy, cz, length, width, height]|None,
+                                                    # optional world-frame 3D box
                         ...                        # other optional state fields
                       }
                     },
@@ -142,7 +143,6 @@ class TrajZooDataset(BaseTrajectoryDataset):
         pred_len,
         native_fps,
         sample_fps,
-        scenario_ids,
         max_scenarios,
         load_map,
         **kwargs,
@@ -160,7 +160,6 @@ class TrajZooDataset(BaseTrajectoryDataset):
                 when it will be read from converted data.
             sample_fps (float or None): Requested output frequency; None
                 preserves the native frequency.
-            scenario_ids (Iterable[str] or None): Optional scenario id filter.
             max_scenarios (int or None): Optional cap on non-empty scenarios
                 after filtering/fraction.
             load_map (bool): Whether output samples should include stored map_data.
@@ -201,7 +200,6 @@ class TrajZooDataset(BaseTrajectoryDataset):
             sample_fps=converted_fps,
             **kwargs,
         )
-        self.scenario_ids = {str(s) for s in scenario_ids} if scenario_ids is not None else None
         self.max_scenarios = (
             None if max_scenarios is None else int(max_scenarios)
         )
@@ -435,7 +433,7 @@ class TrajZooDataset(BaseTrajectoryDataset):
 
         An absent ego vehicle is represented by None. When present,
         `ego_state` must contain a `state` dict with a finite two-dimensional
-        `center`. The optional `heading`, `velocity`, and `z` fields are also
+        `center`. Optional `heading`, `velocity`, and `bbox` fields are also
         validated when present and not None.
 
         Args:
@@ -830,7 +828,7 @@ class TrajZooDataset(BaseTrajectoryDataset):
 
         Args:
             state (dict): State containing required `center` and optional
-                `heading`, `velocity`, `z`, and `bbox` fields.
+                `heading`, `velocity`, and `bbox` fields.
             where (str): Human-readable state location used in errors.
 
         Returns:
@@ -858,19 +856,47 @@ class TrajZooDataset(BaseTrajectoryDataset):
                 where=where,
             )
 
-        for field in ("heading", "z"):
-            value = state.get(field)
-            if value is None:
-                continue
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
+        heading = state.get("heading")
+        if heading is not None:
+            if isinstance(heading, bool) or not isinstance(heading, (int, float)):
                 raise TypeError(
-                    f"Expected numeric '{field}' in {where}, got "
-                    f"{type(value).__name__}."
+                    f"Expected numeric 'heading' in {where}, got "
+                    f"{type(heading).__name__}."
                 )
-            if not math.isfinite(float(value)):
+            if not math.isfinite(float(heading)):
                 raise ValueError(
-                    f"Expected finite '{field}' in {where}, got {value}."
+                    f"Expected finite 'heading' in {where}, got {heading}."
                 )
+
+        if "z" in state:
+            raise KeyError(
+                f"Standalone 'z' is not part of the state contract in {where}; "
+                "store center_z inside 'bbox'."
+            )
+
+        bbox = state.get("bbox")
+        if bbox is not None:
+            if not isinstance(bbox, list):
+                raise TypeError(
+                    f"Expected 'bbox' in {where} to be a list, got "
+                    f"{type(bbox).__name__}."
+                )
+            if len(bbox) != 6:
+                raise ValueError(
+                    f"Expected 'bbox' in {where} to contain exactly 6 values "
+                    f"[center_x, center_y, center_z, length, width, height], "
+                    f"got {len(bbox)}."
+                )
+            for index, value in enumerate(bbox):
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise TypeError(
+                        f"Expected numeric bbox value {index} in {where}, got "
+                        f"{type(value).__name__}."
+                    )
+                if not math.isfinite(float(value)):
+                    raise ValueError(
+                        f"Expected finite bbox value {index} in {where}, got {value}."
+                    )
 
     def _validate_object(self, obj, scene_id, scenario_id):
         """
@@ -929,6 +955,19 @@ class TrajZooDataset(BaseTrajectoryDataset):
             field="raw_class",
             where=metadata_where,
         )
+        image_bbox = obj["metadata"].get("image_bbox")
+        if image_bbox is not None:
+            if not isinstance(image_bbox, list) or len(image_bbox) != 4:
+                raise ValueError(
+                    f"Expected 'image_bbox' in {metadata_where} to contain "
+                    "[center_x, center_y, width, height]."
+                )
+            for index, value in enumerate(image_bbox):
+                self._validate_finite_number(
+                    value,
+                    field=f"image_bbox[{index}]",
+                    where=metadata_where,
+                )
         for flag in ("target_agent", "use_as_context", "use_as_past"):
             self._require_type(obj[flag], bool, where=f"'{flag}' in {where}")
 
@@ -1066,12 +1105,7 @@ class TrajZooDataset(BaseTrajectoryDataset):
         Returns:
             list[dict]: All output samples produced by windowing.
         """
-        scenarios = [
-            scenario
-            for scenario in self.data["scenarios"]
-            if self.scenario_ids is None or scenario["scenario_id"] in self.scenario_ids
-        ]
-        scenarios = self.select_fraction(scenarios)
+        scenarios = self.select_fraction(self.data["scenarios"])
 
         samples = []
         valid_scenarios = 0
@@ -1125,8 +1159,9 @@ class TrajZooDataset(BaseTrajectoryDataset):
         """
         Build one output sample for a window centered on `current_index`.
 
-        Only objects that are present in every required scene (all past scenes,
-        the current scene, and all selected future scenes) are kept.
+        Objects must have a consecutive observation suffix satisfying
+        `required_obs_len` and a consecutive future prefix satisfying
+        `required_pred_len`.
 
         Args:
             scenario (dict): The owning scenario record.
@@ -1180,10 +1215,10 @@ class TrajZooDataset(BaseTrajectoryDataset):
         """
         Assemble one object's windowed trajectory across scenes.
 
-        The object must appear in every past scene and the current scene. For
-        the future it must appear in a contiguous run starting right after the
-        current scene; the run is truncated at the first scene where it is
-        missing.
+        The object must appear in the current scene and in a consecutive past
+        suffix satisfying `required_obs_len`. Future must form a contiguous run
+        starting immediately after the current scene and is truncated at the
+        first missing scene.
 
         Args:
             scene_objects_by_track (list[dict]): Per-scene object indices
@@ -1198,22 +1233,27 @@ class TrajZooDataset(BaseTrajectoryDataset):
                 the observation requirement or has fewer than
                 `required_pred_len` future points.
         """
-        # Past and current presence are mandatory.
-        required_idx = past_idx + [current_index]
-        scene_objects = [scene_objects_by_track[i] for i in required_idx]
-        if any(track_id not in by_track for by_track in scene_objects):
+        current_objects = scene_objects_by_track[current_index]
+        if track_id not in current_objects:
             return None
 
-        past_objects = scene_objects[:-1]
-        current_obj = scene_objects[-1][track_id]
+        kept_past = self.consecutive_agent_past_indices(
+            past_idx,
+            lambda index: track_id in scene_objects_by_track[index],
+        )
+        if kept_past is None:
+            return None
+        past_objects = [scene_objects_by_track[index][track_id] for index in kept_past]
 
-        # Keep future scenes only up to the first one where the object vanishes.
-        future_objects = []
-        for i in future_idx:
-            by_track = scene_objects_by_track[i]
-            if track_id not in by_track:
-                break
-            future_objects.append(by_track[track_id])
+        current_obj = current_objects[track_id]
+
+        kept_future = self.consecutive_agent_future_indices(
+            future_idx,
+            lambda index: track_id in scene_objects_by_track[index],
+        )
+        future_objects = [
+            scene_objects_by_track[index][track_id] for index in kept_future
+        ]
 
         if len(future_objects) < self.required_pred_len:
             return None
@@ -1224,9 +1264,9 @@ class TrajZooDataset(BaseTrajectoryDataset):
             "target_agent": current_obj["target_agent"],
             "use_as_context": current_obj["use_as_context"],
             "use_as_past": current_obj["use_as_past"],
-            "past_traj": [self._center(obj[track_id]) for obj in past_objects],
-            "past_heading": [self._heading(obj[track_id]) for obj in past_objects],
-            "past_velocity": [self._velocity(obj[track_id]) for obj in past_objects],
+            "past_traj": [self._center(obj) for obj in past_objects],
+            "past_heading": [self._heading(obj) for obj in past_objects],
+            "past_velocity": [self._velocity(obj) for obj in past_objects],
             "current_state": {
                 "center": self._center(current_obj),
                 "heading": self._heading(current_obj),

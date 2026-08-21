@@ -268,7 +268,7 @@ class DenseTNTModel(BaseModel):
                 valid.append(agent_index)
                 agent_mask[batch_index, agent_index] = True
                 target_agent[batch_index, agent_index] = bool(
-                    obj.get("target_agent", True)
+                    obj["target_agent"]
                 )
                 last[batch_index, agent_index] = processed["last_position"]
                 if "future_traj" in processed:

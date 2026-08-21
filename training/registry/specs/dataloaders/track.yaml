@@ -2,20 +2,25 @@ component_type: dataloader
 name: track
 aliases: []
 class_path: data.dataloaders.track_loader.TrackLoader
-description: Arranges raw samples into a flat track batch.
+description: Streams eligible objects from canonical scene samples into independent-track batches.
 
 params:
-  batch_size: {type: int, default: 32}
-  shuffle: {type: bool, default: false}
-  num_workers: {type: int, default: 4}
-  load_sensors: {type: bool, default: false}
+  batch_size:
+    type: int
+    default: 32
+    description: Maximum number of independent tracks in one batch.
+  shuffle:
+    type: bool
+    default: false
+    description: Shuffle source scenes and eligible tracks within each scene.
+  num_workers:
+    type: int
+    default: 4
+    description: Number of worker processes used to load source scenes.
 
 contracts:
-  output:
-    layout: track
-    input_shape: [num_tracks, time, xy]
+  input: Canonical scene-window samples containing an objects list.
+  output: Track-layout dictionary containing unpadded objects with use_as_past=true and aligned identifier lists.
 
 compatibility:
   preprocessors: [displacement, relative_position]
-  map:
-    preprocessors: [simple_route, vector_map]

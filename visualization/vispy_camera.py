@@ -5,7 +5,7 @@ import math
 
 import numpy as np
 
-from .vispy_support import DEFAULT_CAMERA_DISTANCE, DEFAULT_CAMERA_ELEVATION, _xy3
+from .vispy_utils import DEFAULT_CAMERA_DISTANCE, DEFAULT_CAMERA_ELEVATION, _xy3
 
 
 class CameraController:

@@ -47,7 +47,7 @@ compatibility:
 
 metadata:
   allow_extra_params: false
-  requires_checkpoint: true
+  trainable: true
   default_trainer: mm_transformer
   default_trajectory_encoder: mm_transformer
   default_head: mm_transformer

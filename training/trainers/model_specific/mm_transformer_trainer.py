@@ -7,7 +7,7 @@ import torch
 
 from training.registry.builders import build_component, build_loss, fetch_component
 
-from .gradient_trainer import GradientTrainer
+from training.trainers.general.gradient_trainer import GradientTrainer
 
 
 class MMTransformerTrainer(GradientTrainer):

@@ -57,15 +57,11 @@ class NuScenesDataset(BaseTrajectoryDataset):
 
     Agent flags
     -----------
-    nuScenes has no built-in focal/scored marker. Every dynamic agent with the
-    required consecutive history is retained for past and context use. On
-    splits with future ground truth, only agents satisfying `required_pred_len`
-    are prediction targets; agents with shorter futures remain context:
-
-        target agent : target_agent=True, use_as_context=True, use_as_past=True
-        context only : target_agent=False, use_as_context=True, use_as_past=True
-
-    Observation-only test agents are marked as targets for inference.
+    nuScenes has no built-in focal/scored marker. On annotated splits, every
+    emitted dynamic agent must satisfy both `required_obs_len` and
+    `required_pred_len` and uses all three role flags. On the observation-only
+    test split, future labels are not required and every history-qualified
+    agent is marked as a target for inference.
 
     Each object's canonical `agent_class` comes from the shared vocabulary; the
     dataset-native category is preserved in metadata as `raw_class`.
@@ -443,21 +439,19 @@ class NuScenesDataset(BaseTrajectoryDataset):
         if current_index not in ann_by_index:
             return None
 
-        kept_past = []
-        for index in reversed(past_idx):
-            if index not in ann_by_index:
-                break
-            kept_past.append(index)
-        kept_past.reverse()
-        if len(kept_past) + 1 < self.required_obs_len:
+        kept_past = self.consecutive_agent_past_indices(
+            past_idx,
+            lambda index: index in ann_by_index,
+        )
+        if kept_past is None:
             return None
 
-        # Keep future up to the first missing index.
-        kept_future = []
-        for index in future_idx:
-            if index not in ann_by_index:
-                break
-            kept_future.append(index)
+        kept_future = self.consecutive_agent_future_indices(
+            future_idx,
+            lambda index: index in ann_by_index,
+        )
+        if self.has_future and len(kept_future) < self.required_pred_len:
+            return None
 
         current_ann = ann_by_index[current_index]
         raw_class = current_ann["category_name"]
@@ -465,10 +459,7 @@ class NuScenesDataset(BaseTrajectoryDataset):
         return {
             "track_id": instance_token,
             "agent_class": to_canonical(raw_class, self.category_mapping),
-            "target_agent": (
-                not self.has_future
-                or len(kept_future) >= self.required_pred_len
-            ),
+            "target_agent": True,
             "use_as_context": True,
             "use_as_past": True,
             "past_traj": [self._center(ann_by_index[i]) for i in kept_past],
@@ -580,6 +571,7 @@ class NuScenesDataset(BaseTrajectoryDataset):
             "state": {
                 "center": [float(translation[0]), float(translation[1])],
                 "heading": yaw_from_quaternion(ego_pose["rotation"]),
+                "bbox": None,
             }
         }
 
@@ -1056,7 +1048,7 @@ class NuScenesDataset(BaseTrajectoryDataset):
         centers = [
             obj["current_state"]["center"]
             for obj in objects
-            if obj.get("target_agent") and obj["current_state"].get("center") is not None
+            if obj["target_agent"] and obj["current_state"].get("center") is not None
         ]
         if not centers:
             centers = [

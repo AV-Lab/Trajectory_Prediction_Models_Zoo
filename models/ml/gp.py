@@ -181,7 +181,7 @@ class GP(BaseModel):
         objects = batch.get("objects", [])
 
         for object_index, obj in enumerate(objects):
-            if not bool(obj.get("use_as_past", True)):
+            if not bool(obj["use_as_past"]):
                 continue
 
             processed = self.preprocessor.process(

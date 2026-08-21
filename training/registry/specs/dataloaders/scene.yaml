@@ -2,21 +2,35 @@ component_type: dataloader
 name: scene
 aliases: []
 class_path: data.dataloaders.scene_loader.SceneLoader
-description: Arranges raw samples into a scene-padded agent batch.
+description: Preserves canonical scene grouping and selects target and optional context agents.
 
 params:
-  batch_size: {type: int, default: 32}
-  shuffle: {type: bool, default: false}
-  num_workers: {type: int, default: 4}
-  load_sensors: {type: bool, default: false}
-  include_context_agents: {type: bool, default: false}
+  batch_size:
+    type: int
+    default: 32
+    description: Number of canonical scene samples in one batch.
+  shuffle:
+    type: bool
+    default: false
+    description: Whether to shuffle the source scene samples.
+  num_workers:
+    type: int
+    default: 4
+    description: Number of worker processes used to load and collate scenes.
+  load_sensors:
+    type: bool
+    default: false
+    description: Replace sensor file paths with loaded image and LiDAR arrays.
+  include_context_agents:
+    type: bool
+    default: false
+    description: Include agents marked use_as_context in addition to prediction targets.
 
 contracts:
-  output:
-    layout: scene
-    input_shape: [batch, agents, time, xy]
+  input: Canonical scene-window samples containing objects and optional ego, map, sensor, and metadata fields.
+  output: Scene-layout dictionary containing one unpadded selected-object list per scene and aligned scene metadata.
 
 compatibility:
   preprocessors: [displacement, relative_position]
   map:
-    preprocessors: [dense_goal_map, mm_transformer_map, simple_route, vector_map, trajectron_raster_map, matf_raster_map]
+    preprocessors: [dense_goal_map, desire_raster_map, mm_transformer_map, simple_route, vector_map, trajectron_raster_map, matf_raster_map]

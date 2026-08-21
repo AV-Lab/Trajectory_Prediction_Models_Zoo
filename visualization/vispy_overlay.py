@@ -5,7 +5,7 @@ import textwrap
 
 import numpy as np
 
-from .vispy_support import (
+from .vispy_utils import (
     BUTTON_COLOR,
     BUTTON_DISABLED_COLOR,
     BUTTON_HOVER_COLOR,
@@ -280,7 +280,7 @@ class OverlayController:
 
     def scroll_dropdown(self, step):
         direction = -1 if float(step) > 0 else 1
-        total = len(self.owner.scene_names)
+        total = len(self.owner.scenario_ids)
         visible = min(DROPDOWN_VISIBLE_ITEMS, total)
         max_start = max(0, total - visible)
         self.dropdown_start = max(0, min(max_start, self.dropdown_start + direction))
@@ -417,32 +417,32 @@ class OverlayController:
     def _scenario_dropdown_label(self):
         if self.owner.is_dataset_loading():
             return "Loading scenarios..."
-        if getattr(self.owner.inspector, "loading_error", None) and not self.owner.scene_names:
+        if getattr(self.owner.inspector, "loading_error", None) and not self.owner.scenario_ids:
             return "Load failed"
-        total = len(self.owner.scene_names)
-        scenario = self.owner.selected_scene or "n/a"
-        return f"{self.owner.scene_idx + 1 if total else 0}/{total}  {_short(scenario, 21)}  v"
+        total = len(self.owner.scenario_ids)
+        scenario = self.owner.selected_scenario or "n/a"
+        return f"{self.owner.scenario_idx + 1 if total else 0}/{total}  {_short(scenario, 21)}  v"
 
     def _add_dropdown_options(self, y):
-        total = len(self.owner.scene_names)
+        total = len(self.owner.scenario_ids)
         if total == 0:
             return y
 
         visible = min(DROPDOWN_VISIBLE_ITEMS, total)
         self.dropdown_start = max(0, min(self.dropdown_start, max(0, total - visible)))
 
-        for row, scene_idx in enumerate(range(self.dropdown_start, self.dropdown_start + visible)):
-            checked = scene_idx == self.owner.scene_idx
+        for row, scenario_idx in enumerate(range(self.dropdown_start, self.dropdown_start + visible)):
+            checked = scenario_idx == self.owner.scenario_idx
             self._add_control(
-                f"scenario_option_{scene_idx}",
-                _short(self.owner.scene_names[scene_idx], 28),
+                f"scenario_option_{scenario_idx}",
+                _short(self.owner.scenario_ids[scenario_idx], 28),
                 10,
                 y + row * 28,
                 230,
                 27,
-                lambda scene_idx=scene_idx: self.owner.select_scene_from_dropdown(scene_idx),
+                lambda scenario_idx=scenario_idx: self.owner.select_scenario_from_dropdown(scenario_idx),
                 checked=checked,
-                is_set=lambda scene_idx=scene_idx: scene_idx == self.owner.scene_idx,
+                is_set=lambda scenario_idx=scenario_idx: scenario_idx == self.owner.scenario_idx,
             )
 
         if total > visible:
@@ -527,7 +527,7 @@ class OverlayController:
         return y + self.SECTION_LABEL_TO_CONTENT_GAP
 
     def _filters_ready(self):
-        return bool(self.owner.selected_scene) and not self.owner.is_dataset_loading()
+        return bool(self.owner.selected_scenario) and not self.owner.is_dataset_loading()
 
     def _add_control(self, key, label, x, y, w, h, callback, checked=False, is_set=None):
         self._ensure_control_visual(self.control_pool_index + 1)
@@ -763,7 +763,7 @@ class OverlayController:
         has_video = self.owner.video_loaded
         is_loading = self.owner.is_dataset_loading()
         is_blocked = self.owner.is_interaction_blocked()
-        has_scenes = bool(self.owner.scene_names)
+        has_scenarios = bool(self.owner.scenario_ids)
         filters_ready = self._filters_ready()
         can_step = has_video and not self.owner.is_playing and not self.owner.playback_finished and not is_blocked
         can_navigate = has_video and not is_blocked
@@ -775,9 +775,9 @@ class OverlayController:
                 control.enabled = False
                 continue
             if control.key == "inspect":
-                control.enabled = has_scenes
+                control.enabled = has_scenarios
             if control.key == "scenario_box" or control.key.startswith("scenario_option_"):
-                control.enabled = has_scenes
+                control.enabled = has_scenarios
             if control.key == "play":
                 control.enabled = has_video
             if control.key == "context":
@@ -855,44 +855,37 @@ class OverlayController:
         return ["Scenario"]
 
     def _right_panel_lines(self):
-        frame_total = max(0, len(self.owner.scene_indices()) - 1)
-        lines = self._format_stats(self.owner.last_stats, frame_total).splitlines()
-        if self.owner.uses_lidar_controls():
-            lines += [
-                "",
-                "Visualization",
-                f"point size: {self.owner.point_size:.1f}",
-                f"lidar range: {int(self.owner.lidar_range)} m",
-            ]
-        return lines
+        frame_total = max(0, len(self.owner.scenario_indices()) - 1)
+        return self._format_stats(self.owner.last_stats, frame_total).splitlines()
 
     def _format_stats(self, stats, frame_total):
         stats = stats or {}
         worst = stats.get("worst") or {}
-        map_info = stats.get("map_info") or {}
         lines = [
             "Statistics",
             "",
-            f"scenario: {_short(stats.get('scenario_id') or self.owner.selected_scene, 34)}",
+            f"scenario: {_short(stats.get('scenario_id') or self.owner.selected_scenario, 34)}",
             f"frame: {self.owner.frame_offset} / {frame_total}",
             f"objects: {stats.get('num_objects', 'n/a')}",
-            f"mean ADE: {_fmt(stats.get('mean_ade'))}",
-            f"mean FDE: {_fmt(stats.get('mean_fde'))}",
-            "",
-            "Worst object",
-            f"track: {_short(worst.get('track_id'), 34)}",
-            f"ADE: {_fmt(worst.get('ade'))}",
-            f"FDE: {_fmt(worst.get('fde'))}",
-            "",
-            "Map",
-            f"radius: {_fmt(map_info.get('radius'))} m",
-            f"lane width: {_fmt(map_info.get('mean_lane_width_meters'))} m",
-            f"lanes: {_fmt_int(map_info.get('num_lanes'))}",
-            f"road lines: {_fmt_int(map_info.get('num_road_lines'))}",
-            f"road edges: {_fmt_int(map_info.get('num_road_edges'))}",
-            f"crosswalks: {_fmt_int(map_info.get('num_crosswalks'))}",
-            f"stop signs: {_fmt_int(map_info.get('num_stop_signs'))}",
         ]
+        mean_ade = stats.get("mean_ade")
+        mean_fde = stats.get("mean_fde")
+        if mean_ade is not None or mean_fde is not None:
+            lines.append("")
+            if mean_ade is not None:
+                lines.append(f"mean ADE: {_fmt(mean_ade)}")
+            if mean_fde is not None:
+                lines.append(f"mean FDE: {_fmt(mean_fde)}")
+
+        if any(worst.get(key) is not None for key in ("track_id", "ade", "fde")):
+            lines.extend(["", "Worst object"])
+            if worst.get("track_id") is not None:
+                lines.append(f"track: {_short(worst['track_id'], 34)}")
+            if worst.get("ade") is not None:
+                lines.append(f"ADE: {_fmt(worst['ade'])}")
+            if worst.get("fde") is not None:
+                lines.append(f"FDE: {_fmt(worst['fde'])}")
+
         message = stats.get("message")
         if message:
             lines.append("")

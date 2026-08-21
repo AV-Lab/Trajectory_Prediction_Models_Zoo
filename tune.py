@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Tune registered TrajZoo component parameters with Optuna."""
+
+from evaluation import build_config_evaluation
+from train import (
+    COMPONENT_TYPES,
+    DEFAULT_COMPONENTS,
+    build_parser as build_training_parser,
+)
+from training.config import build_config, parse_component_param_args
+from training.registry import fetch_component
+from tuning.objective import TuningObjective
+from tuning.tuning_parameters import (
+    collect_tuning_parameters,
+    save_tuned_params,
+)
+
+
+OBJECTIVES = ("ADE", "FDE", "minADE", "minFDE", "ECE", "MSNE")
+
+
+def build_parser():
+    """Build the tuning CLI from the normal training interface.
+
+    Args:
+        None.
+
+    Returns:
+        argparse.ArgumentParser: Parser containing training and Optuna study
+        arguments.
+    """
+    parser = build_training_parser()
+    parser.description = "Tune a TrajZoo predictor with Optuna."
+    parser.add_argument("--study_name", required=True)
+    parser.add_argument("--trials", type=int, default=20)
+    parser.add_argument("--objective", choices=OBJECTIVES, default="ADE")
+    parser.add_argument(
+        "--direction",
+        choices=["minimize", "maximize"],
+        default="minimize",
+    )
+    parser.add_argument("--tuned_params_dir", default="tuned_params")
+    parser.add_argument("--sampler_seed", type=int, default=42)
+    parser.add_argument("--evaluation_batch_size", type=int, default=32)
+    parser.add_argument("--evaluation_num_workers", type=int, default=4)
+    parser.add_argument(
+        "--eval_protocol",
+        choices=["standard", "online"],
+        default="standard",
+    )
+    parser.add_argument("--evaluation_sliding_window", type=int, default=1)
+    return parser
+
+
+def parse_args(argv=None):
+    """Parse tuning and component-specific command-line arguments.
+
+    Args:
+        argv (list[str] or None): Arguments to parse, or None for process
+            command-line arguments.
+
+    Returns:
+        tuple: Parsed namespace and raw component parameter overrides.
+    """
+    parser = build_parser()
+    args, unknown = parser.parse_known_args(argv)
+    raw_component_params = parse_component_param_args(unknown, COMPONENT_TYPES)
+
+    if not args.val_split:
+        parser.error("--val_split is required for tuning.")
+    if args.trials <= 0:
+        parser.error("--trials must be positive.")
+    if args.evaluation_batch_size <= 0:
+        parser.error("--evaluation_batch_size must be positive.")
+    if args.evaluation_num_workers < 0:
+        parser.error("--evaluation_num_workers must be nonnegative.")
+    if args.evaluation_sliding_window < 1:
+        parser.error("--evaluation_sliding_window must be at least 1.")
+    return args, raw_component_params
+
+
+def main(argv=None):
+    """Create or resume an Optuna study and execute its trials.
+
+    Args:
+        argv (list[str] or None): Arguments to parse, or None for process
+            command-line arguments.
+
+    Returns:
+        None.
+    """
+    args, raw_component_params = parse_args(argv)
+    optuna = _load_optuna()
+
+    model_spec = fetch_component("model", args.model)
+    model_trainable = model_spec.metadata["trainable"]
+    base_config = _build_base_config(
+        args,
+        raw_component_params,
+        model_trainable,
+    )
+    component_configs = _selected_component_configs(
+        base_config,
+        model_trainable,
+    )
+    tuning_parameters = collect_tuning_parameters(
+        component_configs,
+        raw_component_params,
+    )
+    if not tuning_parameters:
+        raise ValueError(
+            "The selected components have no active tuning parameters. "
+            "An explicitly supplied component parameter is treated as fixed."
+        )
+
+    study = optuna.create_study(
+        study_name=args.study_name,
+        direction=args.direction,
+        sampler=optuna.samplers.TPESampler(seed=args.sampler_seed),
+        load_if_exists=True,
+    )
+    objective = TuningObjective(
+        args=args,
+        raw_component_params=raw_component_params,
+        default_components=DEFAULT_COMPONENTS,
+        tuning_parameters=tuning_parameters,
+        model_trainable=model_trainable,
+    )
+
+    print(
+        f"[tune] study={args.study_name} trials={args.trials} "
+        f"objective={args.objective} direction={args.direction}",
+        flush=True,
+    )
+    print(
+        "[tune] parameters="
+        + ", ".join(item.qualified_name for item in tuning_parameters),
+        flush=True,
+    )
+    study.optimize(objective, n_trials=args.trials)
+
+    tuned_params_path = save_tuned_params(
+        study=study,
+        tuning_parameters=tuning_parameters,
+        tuned_params_dir=args.tuned_params_dir,
+    )
+    print(f"[tune] best trial={study.best_trial.number}", flush=True)
+    print(f"[tune] best value={study.best_value:.6f}", flush=True)
+    print(f"[tune] tuned params={tuned_params_path}", flush=True)
+
+
+def _build_base_config(args, raw_component_params, model_trainable):
+    """Resolve the selected components before creating the study."""
+    if model_trainable:
+        return build_config(args, raw_component_params, DEFAULT_COMPONENTS)
+
+    evaluation_params = {
+        name: raw_component_params.get(name, {})
+        for name in ("model", "dataset", "dataloader")
+    }
+    return build_config_evaluation(
+        model_name=args.model,
+        dataset_name=args.dataset,
+        dataloader_name=args.dataloader,
+        data_path=args.data_path,
+        split=args.val_split,
+        obs_len=args.obs_len,
+        pred_len=args.pred_len,
+        component_params=evaluation_params,
+    )
+
+
+def _selected_component_configs(config, model_trainable):
+    """Return selected non-dataset components eligible for tuning."""
+    if not model_trainable:
+        return {
+            "model": config["model"],
+            "dataloader": config["dataloader"],
+        }
+    return {
+        component_type: config.get(component_type)
+        for component_type in DEFAULT_COMPONENTS
+    }
+
+
+def _load_optuna():
+    """Import Optuna only when the tuning command is executed."""
+    try:
+        import optuna
+    except ImportError as error:
+        raise ImportError(
+            "tune.py requires Optuna. Install it with: python -m pip install optuna"
+        ) from error
+    return optuna
+
+
+if __name__ == "__main__":
+    main()

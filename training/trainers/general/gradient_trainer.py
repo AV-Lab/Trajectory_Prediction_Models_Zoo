@@ -225,7 +225,11 @@ class GradientTrainer(BaseTrainer):
         """
         if tqdm is None:
             return dataloader
-        return tqdm(dataloader, desc=description, total=len(dataloader), leave=False)
+        try:
+            total = len(dataloader)
+        except TypeError:
+            total = None
+        return tqdm(dataloader, desc=description, total=total, leave=False)
 
     @staticmethod
     def _set_progress_loss(progress, loss):

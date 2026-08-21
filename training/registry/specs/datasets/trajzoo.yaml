@@ -9,8 +9,9 @@ params:
   split: {type: str, required: true}
   obs_len: {type: int, default: 10}
   pred_len: {type: int, default: 20}
-  # null uses the fps written by the converter; an explicit value must match it.
-  native_fps: {type: any, default: null}
+  # Converted datasets currently use 10 FPS; the reader verifies this against
+  # the fps stored by the converter.
+  native_fps: {type: any, default: 10.0}
   # Converted trajectories are not resampled, so this must be null or match fps.
   sample_fps: {type: any, default: null}
   min_obs_len: {type: int, default: -1}
@@ -18,7 +19,6 @@ params:
   sliding_window: {type: int, default: 1}
   sample_fraction: {type: float, default: 1.0}
   sample_seed: {type: int, default: 42}
-  scenario_ids: {type: list, default: null}
   max_scenarios: {type: any, default: null}
   load_map: {type: bool, default: false}
 

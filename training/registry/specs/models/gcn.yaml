@@ -34,7 +34,7 @@ compatibility:
 
 metadata:
   allow_extra_params: false
-  requires_checkpoint: true
+  trainable: true
   default_trainer: gradient
   default_loss: mse
   default_trajectory_encoder: lstm

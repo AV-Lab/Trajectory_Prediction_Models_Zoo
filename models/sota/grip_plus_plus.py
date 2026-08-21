@@ -358,7 +358,7 @@ class GRIPPlusPlus(BaseModel):
                         tensors[key][scene_index, agent_index] = processed[key]
                 tensors["agent_mask"][scene_index, agent_index] = True
                 tensors["target_agent"][scene_index, agent_index] = bool(
-                    obj.get("target_agent", True)
+                    obj["target_agent"]
                 )
         tensors["obs_velocity"] *= tensors["obs_mask"].unsqueeze(-1)
         return tensors

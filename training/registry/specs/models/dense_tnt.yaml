@@ -67,7 +67,7 @@ compatibility:
 
 metadata:
   allow_extra_params: false
-  requires_checkpoint: true
+  trainable: true
   default_trainer: dense_tnt
   default_loss: dense_tnt
   output_representation: point

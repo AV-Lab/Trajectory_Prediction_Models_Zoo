@@ -123,7 +123,7 @@ class GaussianHMMModel(BaseModel):
         sequences = []
         track_ids = []
         for obj in batch.get("objects", []):
-            if not bool(obj.get("use_as_past", True)):
+            if not bool(obj["use_as_past"]):
                 continue
             sequence = self._training_sequence(obj)
             if sequence is None:

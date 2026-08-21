@@ -27,13 +27,11 @@ class MotionPattern(str, Enum):
 
 class TrajectoryTagger:
     """
-    Assigns a single exclusive motion-pattern label to a target agent based on
-    its future trajectory. Labels: stationary, straight, turn_{left,right}_{mild,
-    sharp}, u_turn, merge_{left,right}. Computed from the future path's net
-    heading change and its lateral offset in the initial-heading frame.
+    Assign one exclusive motion-pattern label from a trajectory's displacement,
+    heading change, and lateral offset in its initial-heading frame.
 
-    Coordinates are assumed metric (meters). For image-plane (pixel) data, see
-    `tag_is_reliable`.
+    Coordinates are assumed metric (meters). The same calculation can be run
+    on image coordinates, but its metric thresholds are not meaningful there.
     """
 
     _DEFAULT_THRESHOLDS = {
@@ -76,17 +74,18 @@ class TrajectoryTagger:
                 f"Unknown TrajectoryTagger threshold(s): {unknown}"
             )
 
-    def tag_trajectory(self, future_traj) -> str:
+    def tag_trajectory(self, trajectory) -> str:
         """
-        Return the motion-pattern label for one future trajectory.
+        Return the motion-pattern label for one trajectory.
 
         Args:
-            future_traj (Sequence[Sequence[float]]): future [x, y] points (meters).
+            trajectory (Sequence[Sequence[float]]): Ordered [x, y] points in
+                meters.
 
         Returns:
             str: one MotionPattern value.
         """
-        points = self._as_xy_array(future_traj)
+        points = self._as_xy_array(trajectory)
         if len(points) < self.min_points:
             return MotionPattern.STATIONARY.value
 
@@ -121,50 +120,17 @@ class TrajectoryTagger:
             return MotionPattern.MERGE_LEFT.value if lateral_offset > 0.0 else MotionPattern.MERGE_RIGHT.value
         return MotionPattern.STRAIGHT.value
 
-    def tag_object(self, obj) -> str | None:
-        """
-        Convenience: tag a windowed object dict (as produced by the datasets).
-        Reads obj["future_traj"]. Returns None if the object is not a target
-        agent (obj.get("target_agent") is False) -- only targets get motion tags.
-
-        Args:
-            obj (dict): a windowed object with "future_traj" and "target_agent".
-
-        Returns:
-            str or None: the motion-pattern label, or None for non-targets.
-        """
-        if obj.get("target_agent") is False:
-            return None
-        return self.tag_trajectory(obj["future_traj"])
-
     @staticmethod
-    def tag_is_reliable(sample_or_map_frame) -> bool:
-        """
-        Return False when tagging would be unreliable, specifically for
-        image-plane/pixel data where metric lateral thresholds do not apply.
-
-        Args:
-            sample_or_map_frame (dict or str): sample metadata, map frame, dataset
-                name, or coordinate-frame string.
-
-        Returns:
-            bool: False for image/pixel/EMT-like frames, True otherwise.
-        """
-        text = TrajectoryTagger._frame_text(sample_or_map_frame)
-        unreliable_tokens = ("pixel", "image", "camera", "emt")
-        return not any(token in text for token in unreliable_tokens)
-
-    @staticmethod
-    def _as_xy_array(future_traj) -> np.ndarray:
-        points = np.asarray(future_traj, dtype=float)
+    def _as_xy_array(trajectory) -> np.ndarray:
+        points = np.asarray(trajectory, dtype=float)
         if points.size == 0:
             return np.empty((0, 2), dtype=float)
         if points.ndim != 2 or points.shape[1] < 2:
-            raise ValueError("future_traj must be a sequence of [x, y] points.")
+            raise ValueError("trajectory must be a sequence of [x, y] points.")
 
         xy = points[:, :2].copy()
         if not np.isfinite(xy).all():
-            raise ValueError("future_traj contains non-finite coordinates.")
+            raise ValueError("trajectory contains non-finite coordinates.")
         return xy
 
     def _initial_heading(self, points: np.ndarray) -> float:
@@ -196,24 +162,3 @@ class TrajectoryTagger:
         if wrapped <= -180.0:
             return 180.0
         return wrapped
-
-    @staticmethod
-    def _frame_text(sample_or_map_frame) -> str:
-        if isinstance(sample_or_map_frame, str):
-            return sample_or_map_frame.lower()
-        if not isinstance(sample_or_map_frame, dict):
-            return ""
-
-        values = []
-        for key in ("coordinate_frame", "frame", "dataset", "dataset_name", "source"):
-            value = sample_or_map_frame.get(key)
-            if value is not None:
-                values.append(str(value))
-
-        map_data = sample_or_map_frame.get("map_data")
-        if isinstance(map_data, dict):
-            value = map_data.get("coordinate_frame")
-            if value is not None:
-                values.append(str(value))
-
-        return " ".join(values).lower()

@@ -68,7 +68,7 @@ class ConstantAccelerationModel(BaseModel):
         objects = batch.get("objects", [])
 
         for object_index, obj in enumerate(objects):
-            if not bool(obj.get("use_as_past", True)):
+            if not bool(obj["use_as_past"]):
                 continue
 
             observation = self._object_observation(obj)
@@ -82,8 +82,8 @@ class ConstantAccelerationModel(BaseModel):
             last_positions.append(last_position)
             future_trajectories.append(future_traj)
             future_masks.append(future_mask)
-            target_agents.append(bool(obj.get("target_agent", True)))
-            use_as_context.append(bool(obj.get("use_as_context", True)))
+            target_agents.append(bool(obj["target_agent"]))
+            use_as_context.append(bool(obj["use_as_context"]))
             track_ids.append(obj.get("track_id"))
             class_names.append(obj.get("agent_class"))
             selected_indices.append(object_index)

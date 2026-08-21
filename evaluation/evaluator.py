@@ -177,9 +177,9 @@ def _evaluate_track_batch(
     targets = []
     masks = []
     for obj in raw_batch.get("objects", []):
-        if not bool(obj.get("use_as_past", True)):
+        if not bool(obj["use_as_past"]):
             continue
-        if not bool(obj.get("target_agent", True)):
+        if not bool(obj["target_agent"]):
             continue
         observation = _object_observation(obj)
         target, mask = _object_target(obj, pred_len)
@@ -229,7 +229,7 @@ def _evaluate_scene_batch(
                 bool(
                     obj.get(
                         "evaluation_target_agent",
-                        obj.get("target_agent", True),
+                        obj["target_agent"],
                     )
                 )
                 and observation.size(0) >= minimum_observations
@@ -261,7 +261,11 @@ def _evaluate_scene_batch(
 def _progress(loader, split):
     if tqdm is None:
         return loader
-    return tqdm(loader, desc=f"metrics {split}", total=len(loader), leave=False)
+    try:
+        total = len(loader)
+    except TypeError:
+        total = None
+    return tqdm(loader, desc=f"metrics {split}", total=total, leave=False)
 
 
 @torch.no_grad()

@@ -5,6 +5,13 @@ persistent `trajzoo_v1` pickle format. It validates the complete stored file,
 checks that object categories are already canonical, and constructs the same
 canonical scene-window samples returned by native dataset classes.
 
+> **Memory behavior:** `TrajZooDataset` is eager. It loads the complete split
+> pickle, validates all scenarios, constructs every valid overlapping scene
+> window during initialization, and stores all resulting samples in memory.
+> It is intended for smaller converted datasets. Large datasets should normally
+> use a native dataset class with lazy sample references. Image and LiDAR files
+> remain path-based until a dataloader explicitly loads them.
+
 ## Input and output formats
 
 | Stage | Format |
@@ -67,7 +74,6 @@ Defaults are defined in `training/registry/specs/datasets/trajzoo.yaml`.
 | `sliding_window` | `1` | Stride between consecutive current-scene anchors. |
 | `sample_fraction` | `1.0` | Deterministic fraction of scenarios retained. |
 | `sample_seed` | `42` | Seed used for deterministic scenario selection. |
-| `scenario_ids` | `null` | Optional list of scenario IDs to retain. |
 | `max_scenarios` | `null` | Optional cap on retained scenarios that produce at least one valid window. |
 | `load_map` | `false` | Return the validated current-scene map in output samples. |
 
@@ -77,7 +83,7 @@ Defaults are defined in `training/registry/specs/datasets/trajzoo.yaml`.
 
 | Function | Description |
 | --- | --- |
-| `__init__()` | Loads configuration, resolves converter FPS, validates the pickle, and builds samples. |
+| `__init__()` | Eagerly loads and validates the complete split pickle, then constructs and stores every valid sample. |
 | `_validate_parameters()` | Validates dataset configuration such as `max_scenarios`. |
 | `_resolve_split_path()` | Resolves `<root>/<split>.pkl`. |
 | `_load_file()` | Loads and validates the selected pickle. |
@@ -176,13 +182,16 @@ The split pickle must contain this `trajzoo_v1` structure:
                             "use_as_context": bool, # Whether it provides scene context.
                             "metadata": {
                                 "raw_class": str, # Original dataset category.
+                                # Optional [center_x, center_y, width, height].
+                                "image_bbox": list[float] | None,
                                 # Other optional object metadata.
                             },
                             "state": {
                                 "center": list[float],          # Required [x, y].
                                 "heading": float | None,        # Optional radians.
                                 "velocity": list[float] | None, # Optional [vx, vy].
-                                "bbox": object | None,          # Optional box.
+                                # Optional [cx, cy, cz, length, width, height].
+                                "bbox": list[float] | None,
                             },
                         },
                     ],
@@ -224,13 +233,16 @@ Each dataset item is mapped to this canonical TrajZoo scene-window structure:
                 "center": list[float],
                 "heading": float | None,
                 "velocity": list[float] | None,
-                "bbox": object | None,
+                # Optional [cx, cy, cz, length, width, height].
+                "bbox": list[float] | None,
             },
             "future_traj": list[list[float]],     # Up to pred_len [x, y] points.
             "future_heading": list[float | None],
             "future_velocity": list[list[float] | None],
             "metadata": {
                 "raw_class": str,
+                # Optional [center_x, center_y, width, height].
+                "image_bbox": list[float] | None,
             },
         },
     ],

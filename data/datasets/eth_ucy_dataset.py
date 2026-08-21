@@ -398,15 +398,20 @@ class ETHUCYDataset(BaseTrajectoryDataset):
             dict or None: Canonical pedestrian object, or `None` when the
                 required observation or future coverage is unavailable.
         """
-        observation_frames = [*past_frames, current_frame]
-        if any(track_id not in frames[frame_id] for frame_id in observation_frames):
+        if track_id not in frames[current_frame]:
             return None
 
-        kept_future = []
-        for frame_id in future_frames:
-            if track_id not in frames[frame_id]:
-                break
-            kept_future.append(frame_id)
+        kept_past = self.consecutive_agent_past_indices(
+            past_frames,
+            lambda frame_id: track_id in frames[frame_id],
+        )
+        if kept_past is None:
+            return None
+
+        kept_future = self.consecutive_agent_future_indices(
+            future_frames,
+            lambda frame_id: track_id in frames[frame_id],
+        )
 
         if len(kept_future) < self.required_pred_len:
             return None
@@ -418,9 +423,9 @@ class ETHUCYDataset(BaseTrajectoryDataset):
             "target_agent": True,
             "use_as_context": True,
             "use_as_past": True,
-            "past_traj": [frames[frame_id][track_id] for frame_id in past_frames],
-            "past_heading": [None for _ in past_frames],
-            "past_velocity": [None for _ in past_frames],
+            "past_traj": [frames[frame_id][track_id] for frame_id in kept_past],
+            "past_heading": [None for _ in kept_past],
+            "past_velocity": [None for _ in kept_past],
             "current_state": {
                 "center": frames[current_frame][track_id],
                 "heading": None,

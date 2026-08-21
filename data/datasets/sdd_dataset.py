@@ -598,19 +598,25 @@ class SDDDataset(BaseTrajectoryDataset):
             future_indices (list[int]): Candidate future-scene indices.
 
         Returns:
-            bool: True when all observation states and at least
-                ``required_pred_len`` consecutive future states are available.
+            bool: True when a consecutive observation suffix satisfies
+                ``required_obs_len`` and at least ``required_pred_len``
+                consecutive future states are available.
         """
-        observation_indices = [*past_indices, current_index]
-        if any(track_id not in frames[index] for index in observation_indices):
+        if track_id not in frames[current_index]:
             return False
 
-        available_future = 0
-        for index in future_indices:
-            if track_id not in frames[index]:
-                break
-            available_future += 1
-        return available_future >= self.required_pred_len
+        kept_past = self.consecutive_agent_past_indices(
+            past_indices,
+            lambda index: track_id in frames[index],
+        )
+        if kept_past is None:
+            return False
+
+        kept_future = self.consecutive_agent_future_indices(
+            future_indices,
+            lambda index: track_id in frames[index],
+        )
+        return len(kept_future) >= self.required_pred_len
 
     def _build_sample(self, sample_ref):
         """Materialize one indexed window in the canonical scene contract.
@@ -692,34 +698,44 @@ class SDDDataset(BaseTrajectoryDataset):
             dict: Canonical target/context object with pixel-space trajectories,
                 bounding box, native label, and annotation-quality flags.
         """
-        kept_future = []
-        for index in future_indices:
-            if track_id not in frames[index]:
-                break
-            kept_future.append(index)
+        kept_past = self.consecutive_agent_past_indices(
+            past_indices,
+            lambda index: track_id in frames[index],
+        )
+        kept_future = self.consecutive_agent_future_indices(
+            future_indices,
+            lambda index: track_id in frames[index],
+        )
 
         current = frames[current_index][track_id]
         raw_class = current.raw_class
+        x_min, y_min, x_max, y_max = current.bbox_xyxy
         return {
             "track_id": str(track_id),
             "agent_class": to_canonical(raw_class, self.category_mapping),
             "target_agent": True,
             "use_as_context": True,
             "use_as_past": True,
-            "past_traj": [list(frames[index][track_id].center) for index in past_indices],
-            "past_heading": [None for _ in past_indices],
-            "past_velocity": [None for _ in past_indices],
+            "past_traj": [list(frames[index][track_id].center) for index in kept_past],
+            "past_heading": [None for _ in kept_past],
+            "past_velocity": [None for _ in kept_past],
             "current_state": {
                 "center": list(current.center),
                 "heading": None,
                 "velocity": None,
-                "bbox": {"xyxy": list(current.bbox_xyxy)},
+                "bbox": None,
             },
             "future_traj": [list(frames[index][track_id].center) for index in kept_future],
             "future_heading": [None for _ in kept_future],
             "future_velocity": [None for _ in kept_future],
             "metadata": {
                 "raw_class": raw_class,
+                "image_bbox": [
+                    float(current.center[0]),
+                    float(current.center[1]),
+                    float(x_max - x_min),
+                    float(y_max - y_min),
+                ],
                 "occluded": current.occluded,
                 "generated": current.generated,
             },

@@ -1,80 +1,31 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-from torch.utils.data import Dataset
+import torch
+from torch.utils.data import DataLoader
 
-from .base_loader import BaseTrajectoryLoader
 
-
-class TrackDatasetView(Dataset):
-    """Expose every object trajectory in a scene dataset as one dataset item.
-
-    TrajZoo datasets retain their unified scene-window contract: one dataset
-    item contains scene metadata and an ``objects`` collection. Track models,
-    however, require ``batch_size`` to count trajectories rather than scenes.
-    This view provides that boundary without changing any dataset class.
+def _return_scene(sample):
+    """Return one scene unchanged when automatic batching is disabled.
 
     Args:
-        dataset: Scene-window dataset whose items contain an ``objects`` list.
+        sample: Canonical scene sample loaded by a worker.
 
     Returns:
-        A dataset with one parent-scene/trajectory pair per item.
+        The same scene sample without tensor conversion or collation.
     """
-
-    def __init__(self, dataset):
-        """Build the mapping from track indices to scene object indices.
-
-        Args:
-            dataset: Scene-window dataset to expose at track granularity.
-
-        Returns:
-            None.
-        """
-        self.scene_dataset = dataset
-        self.track_index = []
-
-        for sample_index in range(len(dataset)):
-            sample = dataset[sample_index]
-            if not isinstance(sample, dict):
-                raise TypeError("Track datasets must return sample dictionaries.")
-            objects = sample.get("objects", [])
-            if not isinstance(objects, (list, tuple)):
-                raise TypeError("Track dataset samples must contain an objects list.")
-            self.track_index.extend(
-                (sample_index, object_index)
-                for object_index in range(len(objects))
-            )
-
-    def __len__(self):
-        """Return the number of indexed object trajectories.
-
-        Args:
-            None.
-
-        Returns:
-            Number of tracks across all parent scene windows.
-        """
-        return len(self.track_index)
-
-    def __getitem__(self, index):
-        """Return one trajectory while preserving its scene metadata.
-
-        Args:
-            index: Track-level dataset index.
-
-        Returns:
-            A shallow copy of the parent scene sample whose ``objects`` list
-            contains exactly the selected trajectory.
-        """
-        sample_index, object_index = self.track_index[int(index)]
-        sample = self.scene_dataset[sample_index]
-        item = dict(sample)
-        item["objects"] = [sample["objects"][object_index]]
-        return item
+    return sample
 
 
-class TrackLoader(BaseTrajectoryLoader):
-    """Batch individual object trajectories into the track layout."""
+class TrackLoader:
+    """Stream scene objects into fixed-size independent-track batches.
+
+    The source dataset retains the canonical scene-window contract. This loader
+    reads every scene once per epoch, keeps objects whose ``use_as_past`` flag
+    is true, and buffers those tracks until ``batch_size`` is reached. Map,
+    sensor, ego, and surrounding-agent context are intentionally excluded; a
+    model requiring any scene context must use ``SceneLoader`` instead.
+    """
 
     layout = "track"
 
@@ -84,72 +35,149 @@ class TrackLoader(BaseTrajectoryLoader):
         batch_size,
         shuffle,
         num_workers,
-        load_sensors,
     ):
-        """Initialize a loader whose batch size counts trajectories.
+        """Initialize buffered track batching over a scene dataset.
 
         Args:
-            dataset: Unified scene-window trajectory dataset.
-            batch_size: Maximum number of tracks per batch.
-            shuffle: Whether to shuffle track indices each epoch.
-            num_workers: Number of data-loading worker processes.
-            load_sensors: Whether to materialize referenced sensor data.
+            dataset: Dataset yielding canonical scene-window dictionaries.
+            batch_size: Maximum number of independent tracks per output batch.
+            shuffle: Whether to shuffle scene and within-scene track order.
+            num_workers: Number of worker processes used to load scenes.
 
         Returns:
             None.
         """
-        super().__init__(
-            dataset=TrackDatasetView(dataset),
-            batch_size=batch_size,
-            shuffle=shuffle,
-            num_workers=num_workers,
-            load_sensors=load_sensors,
+        self.dataset = dataset
+        self.batch_size = int(batch_size)
+        self.shuffle = bool(shuffle)
+        self.num_workers = int(num_workers)
+        self._known_num_batches = None
+        self._validate_parameters()
+
+        self._scene_loader = DataLoader(
+            dataset,
+            batch_size=None,
+            shuffle=self.shuffle,
+            num_workers=self.num_workers,
+            collate_fn=_return_scene,
         )
 
-    def arrange_samples(self, samples):
-        """Collate track-level samples into one model-facing raw batch.
+    def _validate_parameters(self):
+        """Validate track-loader configuration.
 
         Args:
-            samples: Track-view samples, each containing exactly one object.
+            None.
 
         Returns:
-            Track-layout batch with a flat ``objects`` list and aligned scene
-            and object metadata.
+            None.
         """
-        batch = self._batch_metadata(samples)
+        if self.batch_size <= 0:
+            raise ValueError("batch_size must be positive.")
+        if self.num_workers < 0:
+            raise ValueError("num_workers must be non-negative.")
+
+    def __iter__(self):
+        """Yield buffered batches while loading every source scene once.
+
+        Args:
+            None.
+
+        Yields:
+            Track-layout dictionaries containing at most ``batch_size`` tracks.
+        """
+        buffer = []
+        num_batches = 0
+
+        for sample in self._scene_loader:
+            if not isinstance(sample, dict):
+                raise TypeError("Track datasets must return sample dictionaries.")
+
+            objects = sample.get("objects", [])
+            if not isinstance(objects, (list, tuple)):
+                raise TypeError("Track dataset samples must contain an objects list.")
+
+            eligible_objects = [
+                obj for obj in objects
+                if bool(obj["use_as_past"])
+            ]
+            if self.shuffle and len(eligible_objects) > 1:
+                order = torch.randperm(len(eligible_objects)).tolist()
+                eligible_objects = [eligible_objects[index] for index in order]
+
+            buffer.extend((sample, obj) for obj in eligible_objects)
+            while len(buffer) >= self.batch_size:
+                records = buffer[:self.batch_size]
+                del buffer[:self.batch_size]
+                num_batches += 1
+                yield self._build_batch(records)
+
+        if buffer:
+            num_batches += 1
+            yield self._build_batch(buffer)
+
+        self._known_num_batches = num_batches
+
+    def __len__(self):
+        """Return the batch count once one complete epoch has established it.
+
+        Args:
+            None.
+
+        Returns:
+            Number of batches emitted by a complete epoch.
+
+        Raises:
+            TypeError: Before the first complete iteration, because determining
+                the exact track count would require eagerly loading all scenes.
+        """
+        if self._known_num_batches is None:
+            raise TypeError(
+                "TrackLoader length is unknown until its first complete epoch."
+            )
+        return self._known_num_batches
+
+    def _build_batch(self, records):
+        """Convert buffered scene/object pairs into one track-layout batch.
+
+        Args:
+            records: Ordered ``(scene_sample, object)`` pairs.
+
+        Returns:
+            Dictionary containing independent tracks and their identifiers.
+        """
         objects = []
-        sample_indices = []
+        sample_ids = []
+        scenario_ids = []
+        scene_ids = []
 
-        for sample_index, sample in enumerate(samples):
-            sample_objects = sample.get("objects", [])
-            if len(sample_objects) != 1:
-                raise ValueError(
-                    "TrackDatasetView samples must contain exactly one object."
-                )
-            item = dict(sample_objects[0])
-            item["sample_index"] = sample_index
-            item["sample_id"] = batch["sample_ids"][sample_index]
-            item["scenario_id"] = batch["scenario_ids"][sample_index]
-            item["scene_id"] = batch["scene_ids"][sample_index]
-            objects.append(item)
-            sample_indices.append(sample_index)
+        for batch_index, (sample, source_object) in enumerate(records):
+            sample_id = (
+                sample.get("sample_id")
+                or sample.get("scenario_id")
+                or f"sample_{batch_index}"
+            )
+            scenario_id = sample.get("scenario_id")
+            scene_id = sample.get("scene_id")
 
-        batch.update({
+            obj = dict(source_object)
+            obj["sample_index"] = batch_index
+            obj["sample_id"] = sample_id
+            obj["scenario_id"] = scenario_id
+            obj["scene_id"] = scene_id
+            objects.append(obj)
+            sample_ids.append(sample_id)
+            scenario_ids.append(scenario_id)
+            scene_ids.append(scene_id)
+
+        return {
             "layout": self.layout,
             "objects": objects,
-            "sample_indices": sample_indices,
+            "sample_ids": sample_ids,
+            "scenario_ids": scenario_ids,
+            "scene_ids": scene_ids,
             "track_ids": [obj.get("track_id") for obj in objects],
             "class_names": [
                 obj.get("agent_class", obj.get("class", "unknown"))
                 for obj in objects
             ],
-            "target_agent": [
-                bool(obj.get("target_agent", True))
-                for obj in objects
-            ],
-            "use_as_context": [
-                bool(obj.get("use_as_context", True))
-                for obj in objects
-            ],
-        })
-        return batch
+        }

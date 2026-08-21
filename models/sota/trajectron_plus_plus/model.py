@@ -348,7 +348,7 @@ class TrajectronPlusPlus(BaseModel):
                     ]
                 agent_mask[scene_index, agent_index] = True
                 target_agent[scene_index, agent_index] = bool(
-                    obj.get("target_agent", True)
+                    obj["target_agent"]
                 )
                 agent_types[scene_index, agent_index] = self._type_id(obj)
         return tensors, agent_mask, target_agent, agent_types

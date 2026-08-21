@@ -253,10 +253,10 @@ class SocialLSTM(BaseModel):
         for scene_index, objects in enumerate(scenes):
             for agent_index, obj in enumerate(objects):
                 tensors["context_mask"][scene_index, agent_index] = bool(
-                    obj.get("use_as_context", True)
+                    obj["use_as_context"]
                 )
                 tensors["target_agent"][scene_index, agent_index] = bool(
-                    obj.get("target_agent", True)
+                    obj["target_agent"]
                 )
                 processed = self.preprocessor.process(
                     past_traj=obj.get("past_traj", []),

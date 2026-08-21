@@ -325,7 +325,7 @@ class ContextLSTM(BaseModel):
             [
                 object_index
                 for object_index, obj in enumerate(objects)
-                if bool(obj.get("use_as_past", True))
+                if bool(obj["use_as_past"])
             ]
             for objects in raw_scenes
         ]
@@ -413,7 +413,7 @@ class ContextLSTM(BaseModel):
                 )
                 agent_mask[scene_index, agent_index] = True
                 target_agent[scene_index, agent_index] = bool(
-                    obj.get("target_agent", True)
+                    obj["target_agent"]
                 )
         return tensors, agent_mask, target_agent
 

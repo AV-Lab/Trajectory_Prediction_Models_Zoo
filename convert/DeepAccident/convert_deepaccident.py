@@ -26,9 +26,9 @@ DEDUPLICATED across agents PER FRAME, in agent order:
 
 Dedup is per-frame (not global). Validation and test keep every agent's observed
 objects for faithful exploration/evaluation. Each agent scenario keeps its own
-ego (from its obj_id == -100 label) and its own sensor paths. Every agent is
-emitted as a target. Raw class labels are passed through as-is; the dataset maps
-them to the canonical vocabulary at read time.
+ego and its own sensor paths. Every agent is emitted as a target. The converter
+maps raw class labels to the canonical TrajZoo vocabulary and preserves each
+original label under object metadata.
 
 Output conforms to `trajzoo_v1`: dataset -> scenarios -> scenes -> objects, with
 kinematics under `state` for both ego and objects.
@@ -38,9 +38,14 @@ import argparse
 import math
 import pickle
 import re
+import sys
 from pathlib import Path
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from utils.categories import to_canonical
 
 
 AGENTS = ("ego_vehicle", "ego_vehicle_behind", "other_vehicle", "other_vehicle_behind")
@@ -115,67 +120,90 @@ def parse_label_file(label_path):
         label_path (Path): Path to the label .txt file.
 
     Returns:
-        tuple[list[dict], dict or None]: (objects, ego_label).
+        tuple[list[dict], dict or None, tuple[float, float]]: Parsed objects,
+            optional ego label, and ego velocity in world coordinates.
 
     Raises:
         ValueError: On a malformed label line.
     """
+    with open(label_path, "r") as f:
+        lines = f.readlines()
+    if not lines:
+        raise ValueError(f"Empty DeepAccident label file: {label_path}")
+
+    ego_velocity_parts = lines[0].strip().split()
+    if len(ego_velocity_parts) < 2:
+        raise ValueError(
+            f"Malformed ego velocity in the first line of {label_path}."
+        )
+    ego_velocity = (
+        float(ego_velocity_parts[0]),
+        float(ego_velocity_parts[1]),
+    )
+
     objects = []
     ego_label = None
-    with open(label_path, "r") as f:
-        for line_number, line in enumerate(f.readlines()[1:], start=2):
-            parts = line.strip().split()
-            if not parts:
-                continue
-            if len(parts) < 11:
-                raise ValueError(f"Malformed label line {line_number} in {label_path}: {line!r}")
-            obj = {
-                "label": parts[0],
-                "x": float(parts[1]), "y": float(parts[2]), "z": float(parts[3]),
-                "length": float(parts[4]), "width": float(parts[5]), "height": float(parts[6]),
-                "yaw": float(parts[7]),
-                "vel_x": float(parts[8]), "vel_y": float(parts[9]),
-                "obj_id": int(parts[10]),
-            }
-            if obj["obj_id"] == EGO_OBJ_ID:
-                ego_label = obj
-            elif 0 <= obj["obj_id"] < MAX_VALID_OBJ_ID:
-                objects.append(obj)
-    return objects, ego_label
+    for line_number, line in enumerate(lines[1:], start=2):
+        parts = line.strip().split()
+        if not parts:
+            continue
+        if len(parts) < 11:
+            raise ValueError(
+                f"Malformed label line {line_number} in {label_path}: "
+                f"{line!r}"
+            )
+        obj = {
+            "label": parts[0],
+            "x": float(parts[1]),
+            "y": float(parts[2]),
+            "z": float(parts[3]),
+            "length": float(parts[4]),
+            "width": float(parts[5]),
+            "height": float(parts[6]),
+            "yaw": -float(parts[7]),
+            "vel_x": float(parts[8]),
+            "vel_y": -float(parts[9]),
+            "obj_id": int(parts[10]),
+        }
+        if obj["obj_id"] == EGO_OBJ_ID:
+            ego_label = obj
+        elif 0 <= obj["obj_id"] < MAX_VALID_OBJ_ID:
+            objects.append(obj)
+    return objects, ego_label, ego_velocity
 
 
 # ---------------------------------------------------------------------------- #
 # Coordinate transforms (local -> world)                                       #
 # ---------------------------------------------------------------------------- #
 
-def as_matrix(value):
-    """Return a 4x4 float matrix from `value`, or None if not convertible."""
+def as_matrix(value, shape=(4, 4)):
+    """Return a float matrix with `shape`, or None if not convertible."""
     try:
         array = np.asarray(value, dtype=np.float64)
     except (TypeError, ValueError):
         return None
-    if array.shape == (4, 4):
+    if array.shape == shape:
         return array
-    if array.size == 16:
-        return array.reshape(4, 4)
+    if array.size == int(np.prod(shape)):
+        return array.reshape(shape)
     return None
 
 
-def find_matrix_by_keys(value, wanted_keys):
-    """Recursively search a nested calibration structure for a 4x4 matrix under one of `wanted_keys`."""
+def find_matrix_by_keys(value, wanted_keys, shape=(4, 4)):
+    """Recursively find a calibration matrix with a matching normalized key."""
     if isinstance(value, dict):
         for key, item in value.items():
             if _key(key) in wanted_keys:
-                matrix = as_matrix(item)
+                matrix = as_matrix(item, shape=shape)
                 if matrix is not None:
                     return matrix
         for item in value.values():
-            matrix = find_matrix_by_keys(item, wanted_keys)
+            matrix = find_matrix_by_keys(item, wanted_keys, shape=shape)
             if matrix is not None:
                 return matrix
     elif isinstance(value, (list, tuple)):
         for item in value:
-            matrix = find_matrix_by_keys(item, wanted_keys)
+            matrix = find_matrix_by_keys(item, wanted_keys, shape=shape)
             if matrix is not None:
                 return matrix
     return None
@@ -260,12 +288,14 @@ def transform_label(obj, local_to_world):
 
 def build_object(obj):
     """Build a trajzoo_v1 object from a world-coordinate label."""
+    raw_class = str(obj.get("label") or "vehicle")
     return {
         "track_id": str(obj["obj_id"]),
-        "agent_class": str(obj.get("label") or "vehicle"),
+        "agent_class": to_canonical(raw_class, DATASET_NAME),
         "target_agent": True,
         "use_as_context": True,
         "use_as_past": True,
+        "metadata": {"raw_class": raw_class},
         "state": {
             "center": [float(obj["x"]), float(obj["y"])],
             "heading": float(obj["yaw"]),
@@ -274,31 +304,38 @@ def build_object(obj):
                 float(obj["x"]), float(obj["y"]), float(obj["z"]),
                 float(obj["length"]), float(obj["width"]), float(obj["height"]),
             ],
-            "z": float(obj["z"]),
         },
     }
 
 
-def build_ego_state(ego_label, local_to_world):
+def build_ego_state(ego_label, ego_velocity, local_to_world):
     """Build the scenario ego state from an agent's ego label (world coords)."""
     if ego_label is None:
         x, y, z = transform_point(local_to_world, 0.0, 0.0, 0.0)
         yaw = rotation_yaw(local_to_world)
-        vel_x, vel_y = 0.0, 0.0
+        bbox = None
     else:
         ego = transform_label(ego_label, local_to_world)
-        x, y, z, yaw, vel_x, vel_y = ego["x"], ego["y"], ego["z"], ego["yaw"], ego["vel_x"], ego["vel_y"]
+        x, y, z, yaw = ego["x"], ego["y"], ego["z"], ego["yaw"]
+        bbox = [x, y, z, ego["length"], ego["width"], ego["height"]]
+    vel_x, vel_y = ego_velocity
     return {
         "state": {
             "center": [x, y],
             "heading": yaw,
             "velocity": [vel_x, vel_y],
-            "z": z,
+            "bbox": bbox,
         }
     }
 
 
-def build_sensors_data(agent_base, scenario_folder, frame_stem, lidar_to_world):
+def build_sensors_data(
+    agent_base,
+    scenario_folder,
+    frame_stem,
+    lidar_to_world,
+    calibration,
+):
     """
     Build the sensor paths for one agent frame.
 
@@ -307,6 +344,8 @@ def build_sensors_data(agent_base, scenario_folder, frame_stem, lidar_to_world):
         scenario_folder (str): The scenario folder name (shared across sensors).
         frame_stem (str): The frame stem.
         lidar_to_world (np.ndarray): Homogeneous LiDAR-to-world transform.
+        calibration (dict or np.ndarray or None): Raw DeepAccident calibration
+            payload for the frame.
 
     Returns:
         dict: Canonical sensor paths and calibration payload.
@@ -316,13 +355,40 @@ def build_sensors_data(agent_base, scenario_folder, frame_stem, lidar_to_world):
         for camera in CAMERA_SENSORS
     ]
     lidar = agent_base / LIDAR_SENSOR / scenario_folder / f"{frame_stem}.npz"
+
+    camera_to_lidar = []
+    camera_intrinsics = []
+    for camera in CAMERA_SENSORS:
+        lidar_to_camera = find_matrix_by_keys(
+            calibration,
+            {_key(f"lidar_to_{camera}")},
+        )
+        if lidar_to_camera is None:
+            camera_to_lidar.append(None)
+        else:
+            try:
+                camera_to_lidar.append(
+                    np.linalg.inv(lidar_to_camera).astype(float).tolist()
+                )
+            except np.linalg.LinAlgError:
+                camera_to_lidar.append(None)
+
+        intrinsic = find_matrix_by_keys(
+            calibration,
+            {_key(f"intrinsic_{camera}")},
+            shape=(3, 3),
+        )
+        camera_intrinsics.append(
+            None if intrinsic is None else intrinsic.astype(float).tolist()
+        )
+
     return {
         "images": images,
         "lidar": str(lidar),
         "calibration": {
             "lidar_to_world": np.asarray(lidar_to_world, dtype=float).tolist(),
-            "camera_to_lidar": [None] * len(images),
-            "camera_intrinsics": [None] * len(images),
+            "camera_to_lidar": camera_to_lidar,
+            "camera_intrinsics": camera_intrinsics,
         },
     }
 
@@ -403,11 +469,17 @@ def convert_scenario(scenario_id, agent_map, fps, deduplicate=True):
         frame_map = agent_label_frames(label_scenario_dir)
 
         scenes = []
-        for scene_index, frame_num in enumerate(sorted(frame_map)):
+        frame_numbers = sorted(frame_map)
+        first_frame_number = frame_numbers[0] if frame_numbers else None
+        for frame_num in frame_numbers:
             label_path = frame_map[frame_num]
-            objects_local, ego_label = parse_label_file(label_path)
+            objects_local, ego_label, ego_velocity = parse_label_file(label_path)
             calib_path = agent_base / "calib" / scenario_folder / f"{label_path.stem}.pkl"
-            local_to_world, _ = local_to_world_from_calibration(read_pickle(calib_path), ego_label)
+            calibration = read_pickle(calib_path)
+            local_to_world, _ = local_to_world_from_calibration(
+                calibration,
+                ego_label,
+            )
             covered = covered_ids_by_frame.setdefault(frame_num, set())
 
             objects = []
@@ -421,9 +493,21 @@ def convert_scenario(scenario_id, agent_map, fps, deduplicate=True):
 
             scenes.append({
                 "scene_id": str(frame_num),
-                "timestamp_seconds": scene_index / float(fps),
-                "ego_state": build_ego_state(ego_label, local_to_world),
-                "sensors_data": build_sensors_data(agent_base, scenario_folder, label_path.stem, local_to_world),
+                "timestamp_seconds": (
+                    frame_num - first_frame_number
+                ) / float(fps),
+                "ego_state": build_ego_state(
+                    ego_label,
+                    ego_velocity,
+                    local_to_world,
+                ),
+                "sensors_data": build_sensors_data(
+                    agent_base,
+                    scenario_folder,
+                    label_path.stem,
+                    local_to_world,
+                    calibration,
+                ),
                 "map_data": None,
                 "metadata": {"frame_number": frame_num},
                 "objects": objects,

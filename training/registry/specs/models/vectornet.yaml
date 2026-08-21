@@ -36,7 +36,7 @@ compatibility:
 
 metadata:
   allow_extra_params: false
-  requires_checkpoint: true
+  trainable: true
   default_trainer: gradient
   default_loss: weighted_sum
   objectives:

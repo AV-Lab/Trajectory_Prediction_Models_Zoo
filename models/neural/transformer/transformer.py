@@ -250,7 +250,7 @@ class TransformerModel(BaseModel):
         selected_indices = []
 
         for object_index, obj in enumerate(objects):
-            if not bool(obj.get("use_as_past", True)):
+            if not bool(obj["use_as_past"]):
                 continue
             processed = self.preprocessor.process(
                 past_traj=obj.get("past_traj", []),
@@ -276,8 +276,8 @@ class TransformerModel(BaseModel):
                 columns["future_mask"].append(
                     torch.zeros(self.pred_len, dtype=torch.bool)
                 )
-            target_agent.append(bool(obj.get("target_agent", True)))
-            use_as_context.append(bool(obj.get("use_as_context", True)))
+            target_agent.append(bool(obj["target_agent"]))
+            use_as_context.append(bool(obj["use_as_context"]))
             track_ids.append(obj.get("track_id"))
             class_names.append(obj.get("agent_class"))
             selected_indices.append(object_index)
