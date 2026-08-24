@@ -91,13 +91,41 @@ class DatasetExplorer(ScenarioProvider):
     def inspect_sample(self, sample_idx, frame_offset=0, num_scene_frames=1):
         sample = self.dataset[sample_idx]
         viz_context = self.visualization_context(sample)
-        items = self._build_items(sample)
+        prediction = (
+            self.predictor.predict(sample)
+            if self.predictor is not None
+            else None
+        )
+        items = self._build_items(sample, prediction)
         stats = self.common_stats(sample, viz_context, frame_offset, num_scene_frames, items)
 
         return self.payload(items, viz_context, stats)
 
-    def _build_items(self, sample): #canonical TrajZoo objects → GUI renderer objects
+    def _build_items(self, sample, prediction=None):
+        """Convert canonical objects and optional predictions into GUI items."""
         objects = sample.get("objects", [])
+        predictions_by_track = {}
+
+        if prediction is not None:
+            trajectories = prediction["trajectories"]
+            probabilities = prediction.get("probabilities")
+            covariances = prediction.get("covariances")
+            track_ids = prediction["track_ids"]
+
+            for track_index, track_id in enumerate(track_ids):
+                predictions_by_track[track_id] = {
+                    "predictions": trajectories[track_index],
+                    "probabilities": (
+                        None
+                        if probabilities is None
+                        else probabilities[track_index]
+                    ),
+                    "covariances": (
+                        None
+                        if covariances is None
+                        else covariances[track_index]
+                    ),
+                }
 
         items = []
         for obj in objects:
@@ -109,7 +137,7 @@ class DatasetExplorer(ScenarioProvider):
             trajectory = [*obj["past_traj"], current, *obj["future_traj"]]
             motion_pattern = self.tagger.tag_trajectory(trajectory)
             item = {
-                "track_id": obj.get("track_id"),
+                "track_id": obj["track_id"],
                 "agent_class": obj.get("agent_class", "unknown"),
                 "motion_pattern": motion_pattern,
                 "target_agent": bool(obj["target_agent"]),
@@ -120,6 +148,8 @@ class DatasetExplorer(ScenarioProvider):
                 "past": obj["past_traj"],
                 "ground_truth": obj["future_traj"],
             }
+            prediction = predictions_by_track.get(obj["track_id"])
+            item.update(prediction)
             items.append(item)
         return items
 

@@ -3,58 +3,152 @@
 """Evaluate a TrajZoo predictor and save aggregate trajectory metrics."""
 
 import argparse
+import json
+from pathlib import Path
+
 import torch
 
-from evaluation import build_checkpoint_evaluation, build_config_evaluation, evaluate_metrics
+from evaluation import evaluate_metrics
 from predictor import Predictor
-from training.config import parse_component_param_args
-from training.registry import list_component_names
+from training.config import coerce_component_params, resolve_dataset_sample_fps
+from training.registry import (
+    build_component,
+    fetch_component,
+    list_component_names,
+    resolve_component_config,
+    validate_compatible,
+)
+from utils.sequence_lengths import resolve_minimum_sequence_length
+
+
+def _config_model_names():
+    """Return registry model names that can run without a checkpoint."""
+    return tuple(
+        name
+        for name in list_component_names("model")
+        if not fetch_component("model", name).metadata["trainable"]
+    )
 
 
 def build_args(argv=None):
     """Parse metric-evaluation arguments."""
     parser = argparse.ArgumentParser(description="Evaluate a TrajZoo predictor.")
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--checkpoint")
-    source.add_argument("--model", choices=list_component_names("model"))
-    parser.add_argument("--dataset", choices=list_component_names("dataset"))
-    parser.add_argument("--dataloader", choices=list_component_names("dataloader"))
+    source.add_argument("--checkpoint_path")
+    source.add_argument("--model", choices=_config_model_names())
+    parser.add_argument("--params", help="Optional tuned-parameter YAML applied to --model.")
+    parser.add_argument("--dataset", required=True, choices=list_component_names("dataset"))
     parser.add_argument("--data_path", required=True)
     parser.add_argument("--split", default="test")
-    parser.add_argument("--obs_len")
-    parser.add_argument("--pred_len")
+    parser.add_argument("--obs_len", type=str)
+    parser.add_argument("--pred_len", type=str)
+    parser.add_argument("--min_obs_len", type=str)
+    parser.add_argument("--min_pred_len", type=str)
+    parser.add_argument("--sliding_window", type=int, default=1)
     parser.add_argument("--num_modes", type=int)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--eval_protocol", default="standard", choices=("standard", "online"))
-    parser.add_argument("--min_obs_len", type=int, default=-1)
-    parser.add_argument("--min_pred_len", type=int, default=-1)
-    parser.add_argument("--sliding_window", type=int, default=1)
     parser.add_argument("--output_dir", default="outputs/evaluation")
     parser.add_argument("--batch_size", type=int, default=32)
     parser.add_argument("--num_workers", type=int, default=4)
     parser.add_argument("--sample_fraction", type=float, default=1.0)
 
-    args, unknown = parser.parse_known_args(argv)
-    args.component_params = parse_component_param_args(
-        unknown, ("model", "dataset", "dataloader")
-    )
-    if args.checkpoint is not None:
-        if any(args.component_params.values()):
-            parser.error("Component overrides are only valid with --model.")
-        if args.obs_len is not None or args.pred_len is not None:
-            parser.error("--obs_len and --pred_len are restored from the checkpoint.")
-        if args.dataloader is not None:
-            parser.error("--dataloader is restored from the checkpoint.")
-    else:
-        if args.dataset is None:
-            parser.error("--dataset is required with --model.")
-        if args.obs_len is None or args.pred_len is None:
-            parser.error("--obs_len and --pred_len are required with --model.")
+    args = parser.parse_args(argv)
+    if args.checkpoint_path is not None:
+        print("Observation and prediction lengths will be restored from the checkpoint.")
+        if args.min_obs_len is not None or args.min_pred_len is not None:
+            print(
+                "The provided minimum observation and prediction lengths "
+                "will be used when loading the dataset."
+            )
+        if args.params is not None:
+            print("The parameter file is ignored when loading a checkpoint.")
+    elif args.obs_len is None or args.pred_len is None:
+        parser.error("--obs_len and --pred_len are required with --model.")
     if args.num_modes is not None and args.num_modes <= 0:
         parser.error("--num_modes must be positive.")
+    if args.sliding_window < 1:
+        parser.error("--sliding_window must be at least 1.")
     if not 0.0 < args.sample_fraction <= 1.0:
         parser.error("--sample_fraction must be in the interval (0, 1].")
     return args
+
+
+def _dataloader_from_predictor(predictor):
+    """Resolve the evaluator's dataloader from the predictor configuration."""
+    checkpoint_dataloader = predictor.config.get("dataloader")
+    if checkpoint_dataloader is not None:
+        return checkpoint_dataloader["name"], checkpoint_dataloader.get("params", {})
+
+    model_spec = fetch_component("model", predictor.config["model"]["name"])
+    dataloader_name = model_spec.metadata.get("default_dataloader")
+    compatible = model_spec.compatibility.get("dataloaders", [])
+    if dataloader_name is None and len(compatible) == 1:
+        dataloader_name = compatible[0]
+    if dataloader_name is None:
+        raise ValueError(
+            f"model/{model_spec.name} must declare metadata.default_dataloader "
+            "when it supports multiple dataloaders."
+        )
+    return dataloader_name, {}
+
+
+def _build_dataset(args, predictor, obs_len, pred_len, min_obs_len, min_pred_len):
+    """Build the evaluation dataset from runtime arguments."""
+    params = coerce_component_params("dataset", args.dataset, {})
+    params.update({
+        "root": str(args.data_path),
+        "split": str(args.split),
+        "obs_len": obs_len,
+        "pred_len": pred_len,
+        "sliding_window": args.sliding_window,
+    })
+    if min_obs_len is not None:
+        params["min_obs_len"] = min_obs_len
+    if min_pred_len is not None:
+        params["min_pred_len"] = min_pred_len
+    if "load_map" in params:
+        params["load_map"] = getattr(predictor.model, "map_preprocessor", None) is not None
+    if "sample_fraction" in params:
+        params["sample_fraction"] = args.sample_fraction
+
+    config = resolve_component_config(
+        "dataset", {"name": args.dataset, "params": params}
+    )
+    dataset = build_component("dataset", config)
+    if getattr(dataset, "has_future", True) is False:
+        raise ValueError(
+            f"The {config['name']} split {args.split!r} has no future ground truth."
+        )
+    return dataset, config
+
+
+def _build_dataloader(dataset, name, params, batch_size, num_workers):
+    """Build the internally resolved evaluation dataloader."""
+    loader_params = coerce_component_params("dataloader", name, dict(params))
+    loader_params.update({
+        "batch_size": batch_size,
+        "num_workers": num_workers,
+        "shuffle": False,
+    })
+    return build_component(
+        "dataloader",
+        {"name": name, "params": loader_params},
+        dataset=dataset,
+        shuffle=False,
+    )
+
+
+def _save_results(results, uncertainty_metrics, output_dir):
+    """Save metrics and the optional calibration plot."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    results["calibration_plot"] = uncertainty_metrics.save_plot(
+        output_dir / "calibration_curve.png"
+    )
+    metrics_path = output_dir / "metrics.json"
+    results["metrics_path"] = str(metrics_path)
+    with metrics_path.open("w") as file:
+        json.dump(results, file, indent=2)
 
 
 def print_metrics_summary(results):
@@ -63,7 +157,6 @@ def print_metrics_summary(results):
         return "n/a" if value is None else f"{value:.6f}"
 
     print("\nEvaluation summary")
-    print(f"  protocol: {results['eval_protocol']}")
     print(f"  samples:  {results['num_scene_samples']}")
     print(f"  tracks:   {results['num_tracks']}")
     print(f"  ADE:      {formatted(results['ade'])}")
@@ -82,28 +175,39 @@ def print_metrics_summary(results):
 def main(argv=None):
     """Reconstruct the predictor, evaluate it, and print the results."""
     args = build_args(argv)
-    if args.checkpoint is not None:
-        predictor = Predictor.from_checkpoint(args.checkpoint, device=args.device)
-        config = build_checkpoint_evaluation(
-            predictor, args.dataset, args.data_path, args.split
-        )
+    dataset_defaults = coerce_component_params("dataset", args.dataset, {})
+    sample_fps = resolve_dataset_sample_fps(
+        fetch_component("dataset", args.dataset), dataset_defaults
+    )
+
+    if args.checkpoint_path is not None:
+        predictor = Predictor.from_checkpoint(args.checkpoint_path, device=args.device)
     else:
-        config = build_config_evaluation(
-            model_name=args.model,
-            dataset_name=args.dataset,
-            dataloader_name=args.dataloader or "track",
-            data_path=args.data_path,
-            split=args.split,
-            obs_len=args.obs_len,
-            pred_len=args.pred_len,
-            component_params=args.component_params,
-        )
         predictor = Predictor.from_config(
             model_name=args.model,
-            obs_len=config["obs_len"],
-            pred_len=config["pred_len"],
-            params=config["model"]["params"],
+            obs_len=args.obs_len,
+            pred_len=args.pred_len,
+            params=args.params,
             device=args.device,
+            fps=sample_fps,
+        )
+
+    dataloader_name, dataloader_params = _dataloader_from_predictor(predictor)
+    model_spec = fetch_component("model", predictor.config["model"]["name"])
+    validate_compatible(model_spec, "dataloaders", dataloader_name, "dataloader")
+
+    data_config = predictor.config.get("data", {})
+    obs_len = data_config.get("obs_len", predictor.config.get("obs_len"))
+    pred_len = data_config.get("pred_len", predictor.config.get("pred_len"))
+    min_obs_len = None
+    min_pred_len = None
+    if args.min_obs_len is not None:
+        min_obs_len = resolve_minimum_sequence_length(
+            args.min_obs_len, sample_fps, "min_obs_len"
+        )
+    if args.min_pred_len is not None:
+        min_pred_len = resolve_minimum_sequence_length(
+            args.min_pred_len, sample_fps, "min_pred_len"
         )
 
     if args.num_modes is not None:
@@ -115,18 +219,34 @@ def main(argv=None):
         else:
             predictor.model.num_modes = args.num_modes
 
-    results = evaluate_metrics(
-        predictor=predictor,
-        evaluation_config=config,
-        output_dir=args.output_dir,
-        batch_size=args.batch_size,
-        num_workers=args.num_workers,
-        eval_protocol=args.eval_protocol,
-        min_obs_len=args.min_obs_len,
-        min_pred_len=args.min_pred_len,
-        sliding_window=args.sliding_window,
-        sample_fraction=args.sample_fraction,
+    dataset, dataset_config = _build_dataset(
+        args, predictor, obs_len, pred_len, min_obs_len, min_pred_len
     )
+    dataloader = _build_dataloader(
+        dataset,
+        dataloader_name,
+        dataloader_params,
+        args.batch_size,
+        args.num_workers,
+    )
+    results, uncertainty_metrics = evaluate_metrics(
+        predictor, dataloader, pred_len
+    )
+    results.update({
+        "model": predictor.config["model"]["name"],
+        "model_params": predictor.config["model"].get("params", {}),
+        "dataset": dataset_config["name"],
+        "dataset_params": dataset_config["params"],
+        "data_path": str(args.data_path),
+        "split": args.split,
+        "obs_len": obs_len,
+        "min_obs_len": min_obs_len,
+        "pred_len": pred_len,
+        "min_pred_len": min_pred_len,
+        "sliding_window": args.sliding_window,
+        "num_scene_samples": len(dataset),
+    })
+    _save_results(results, uncertainty_metrics, args.output_dir)
     print_metrics_summary(results)
 
 

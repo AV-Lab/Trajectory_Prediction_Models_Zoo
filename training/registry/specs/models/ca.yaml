@@ -1,23 +1,18 @@
 component_type: model
 name: constant_acceleration
 aliases: [ca, physics_ca]
-class_path: models.physical.kinematic.constant_acceleration.ConstantAccelerationModel
-description: Deterministic 2D constant-acceleration trajectory baseline.
+class_path: models.physical.kinematic.ca.ConstantAccelerationModel
+description: Extrapolate motion using the final observed acceleration.
 
 params:
   obs_len: {type: int, required: true}
   pred_len: {type: int, required: true}
   input_dim: {type: int, default: 2}
-  acceleration_estimator:
-    type: str
-    default: last
-    choices: [last, mean]
-    description: Use the final acceleration or mean observed acceleration.
 
 contracts:
   training_input: "not trainable; preprocess accepts a track-layout loader batch"
-  inference_input: "one observed trajectory [T,2] or a collection [N,T,2]/list[[T_i,2]]"
-  output: "absolute deterministic trajectory [N,pred_len,2]"
+  inference_input: "one observed trajectory [T,D] or a collection [N,T,D]/list[[T_i,D]]"
+  output: "absolute deterministic trajectory [N,pred_len,D]"
 
 compatibility:
   dataloaders: [track]

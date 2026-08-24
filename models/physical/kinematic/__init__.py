@@ -1,4 +1,4 @@
-from .constant_acceleration import ConstantAccelerationModel
+from .ca import ConstantAccelerationModel
 from .cv import ConstantVelocityModel
 from .ctra import ConstantTurnRateAccelerationModel
 from .ctrv import ConstantTurnRateVelocityModel

@@ -114,7 +114,31 @@ class TuningObjective:
                 sample_fraction=self.args.val_fraction,
             )
             value = self._metric_value(results, self.args.objective)
+            self._print_trial_metrics(trial.number, results, value)
         return value
+
+    @staticmethod
+    def _print_trial_metrics(trial_number, results, objective_value):
+        """Print the raw accuracy, calibration, and optimized trial value.
+
+        Args:
+            trial_number (int): Optuna trial number.
+            results (dict): Metrics returned by ``evaluate_metrics``.
+            objective_value (float): Scalar returned to Optuna.
+
+        Returns:
+            None.
+        """
+        ade = results.get("ade")
+        calibration = results.get("calibration") or {}
+        msne = calibration.get("mean_normalized_mahalanobis")
+        ade_text = "n/a" if ade is None else f"{float(ade):.6f}"
+        msne_text = "n/a" if msne is None else f"{float(msne):.6f}"
+        print(
+            f"[tune] trial={trial_number} ADE={ade_text} MSNE={msne_text} "
+            f"objective={float(objective_value):.6f}",
+            flush=True,
+        )
 
     def _fit_trainable_trial(self, component_params, trial_dir):
         """Fit one trainable trial and restore its best checkpoint.
@@ -186,8 +210,7 @@ class TuningObjective:
         )
         return predictor, evaluation_config
 
-    @staticmethod
-    def _metric_value(results, objective):
+    def _metric_value(self, results, objective):
         """Extract one supported scalar metric from evaluation results.
 
         Args:
@@ -195,7 +218,8 @@ class TuningObjective:
             objective (str): User-facing objective name.
 
         Returns:
-            float: Scalar metric value.
+            float: Scalar metric value. For MSNE, returns ADE plus the
+                configured weight times its absolute deviation from one.
         """
         objective = str(objective).upper()
         direct_keys = {
@@ -219,4 +243,11 @@ class TuningObjective:
                 f"Objective {objective!r} is unavailable for this trial's "
                 "prediction representation."
             )
+        if objective == "MSNE":
+            ade = results.get("ade")
+            if ade is None:
+                raise ValueError(
+                    "Objective 'MSNE' requires ADE in the evaluation results."
+                )
+            return float(ade) + self.args.msne_weight * abs(float(value) - 1.0)
         return float(value)

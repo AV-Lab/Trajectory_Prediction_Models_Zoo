@@ -8,20 +8,22 @@ params:
   obs_len: {type: int, required: true}
   pred_len: {type: int, required: true}
   input_dim: {type: int, default: 2}
-  speed_estimator:
-    type: str
-    default: last
-    choices: [last, mean]
-  acceleration_estimator:
-    type: str
-    default: last
-    choices: [last, mean]
-  turn_rate_estimator:
-    type: str
-    default: last
-    choices: [last, mean]
-  turn_rate_epsilon: {type: float, default: 0.0001}
-  speed_epsilon: {type: float, default: 0.000001}
+  turn_rate_epsilon:
+    type: float
+    default: 0.0001
+    description: Turn rates below this threshold use straight motion.
+    tuning:
+      distribution: log_float
+      low: 0.000001
+      high: 0.01
+  speed_epsilon:
+    type: float
+    default: 0.000001
+    description: Speeds below this threshold are treated as stationary.
+    tuning:
+      distribution: log_float
+      low: 0.00000001
+      high: 0.01
   clamp_speed_nonnegative: {type: bool, default: true}
 
 contracts:

@@ -8,24 +8,22 @@ params:
   obs_len: {type: int, required: true}
   pred_len: {type: int, required: true}
   input_dim: {type: int, default: 2}
-  speed_estimator:
-    type: str
-    default: last
-    choices: [last, mean]
-    description: Use the final speed or mean valid displacement magnitude.
+  turn_rate_epsilon:
+    type: float
+    default: 0.0001
+    description: Turn rates below this threshold use straight motion.
     tuning:
-      distribution: categorical
-      choices: [last, mean]
-  turn_rate_estimator:
-    type: str
-    default: last
-    choices: [last, mean]
-    description: Use the final or mean valid wrapped heading change.
+      distribution: log_float
+      low: 0.000001
+      high: 0.01
+  speed_epsilon:
+    type: float
+    default: 0.000001
+    description: Speeds below this threshold are treated as stationary.
     tuning:
-      distribution: categorical
-      choices: [last, mean]
-  turn_rate_epsilon: {type: float, default: 0.0001}
-  speed_epsilon: {type: float, default: 0.000001}
+      distribution: log_float
+      low: 0.00000001
+      high: 0.01
 
 contracts:
   training_input: "not trainable; preprocess accepts a track-layout loader batch"

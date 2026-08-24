@@ -8,6 +8,7 @@ from .vispy_utils import (
     COV_Z,
     CURRENT_Z,
     EGO_Z,
+    GT_COLOR,
     GT_Z,
     LIDAR_COV_Z,
     LIDAR_EGO_Z,
@@ -111,13 +112,13 @@ class FrameDataBuilder:
         pred_parts = []
         pred_color_parts = []
         cov_segs = []
+        cov_color_parts = []
         box_parts = []
         box_color_parts = []
         for item in result.get("items") or []:
             agent_class = item.get("agent_class")
             marker_color = agent_class_color(agent_class, alpha=1.0)
             past_color = agent_class_color(agent_class, alpha=0.72)
-            trajectory_color = agent_class_color(agent_class, alpha=0.96)
             box_color = agent_class_color(agent_class, alpha=0.96)
             current_raw = item.get("current")
             current_z = self._item_lidar_z(item, self._marker_z())
@@ -144,7 +145,6 @@ class FrameDataBuilder:
                 current,
             )
             gt = self._with_current(current, self._local_polyline(item.get("ground_truth")))
-            pred = self._with_current(current, self._local_polyline(item.get("prediction")))
             seg = _dashed_segments(past, past_z)
             if len(seg):
                 past_parts.append(seg)
@@ -152,12 +152,7 @@ class FrameDataBuilder:
             seg = _segments_from_polyline(gt, gt_z)
             if len(seg):
                 gt_parts.append(seg)
-                gt_color_parts.append(self._colors_like(seg, trajectory_color))
-            seg = _segments_from_polyline(pred, pred_z)
-            if len(seg):
-                pred_parts.append(seg)
-                pred_color_parts.append(self._colors_like(seg, trajectory_color))
-
+                gt_color_parts.append(self._colors_like(seg, GT_COLOR))
             if gt.shape[0] > 0:
                 gt_label = _last_xy(item.get("ground_truth"))
                 if gt_label is None:
@@ -166,18 +161,55 @@ class FrameDataBuilder:
                     "point": _point3(gt[-1], gt_z),
                     "text": self._fmt_xy_label(gt_label, agent_class),
                 })
-            if pred.shape[0] > 0:
-                pred_label = _last_xy(item.get("prediction"))
-                if pred_label is None:
-                    pred_label = pred[-1] + self.world_origin[:2]
-                hover_targets.append({
-                    "point": _point3(pred[-1], pred_z),
-                    "text": self._fmt_xy_label(pred_label, agent_class),
-                })
+            predictions = item.get("predictions")
+            if predictions is not None:
+                predictions = np.asarray(predictions, dtype=float)
+                if predictions.ndim == 2:
+                    predictions = predictions[None, ...]
 
-            covariances = item.get("covariance")
-            if covariances is not None and pred.shape[0] > 0 and item["target_agent"]:
-                cov_segs.extend(self._covariance_segments(pred, covariances))
+                probabilities = item.get("probabilities")
+                if probabilities is None:
+                    mode_alphas = np.full(len(predictions), 0.72)
+                else:
+                    probabilities = np.asarray(probabilities, dtype=float).reshape(-1)
+                    maximum = np.max(probabilities) if len(probabilities) else 0.0
+                    relative = probabilities / maximum if maximum > 0.0 else np.ones(len(predictions))
+                    mode_alphas = 0.18 + 0.78 * relative
+
+                covariances = item.get("covariances")
+                if covariances is not None:
+                    covariances = np.asarray(covariances, dtype=float)
+                    if covariances.ndim == 3:
+                        covariances = covariances[None, ...]
+
+                for mode_index, prediction in enumerate(predictions):
+                    local_prediction = self._local_polyline(prediction)
+                    displayed_prediction = self._with_current(current, local_prediction)
+                    mode_color = agent_class_color(
+                        agent_class,
+                        alpha=float(mode_alphas[mode_index]),
+                    )
+                    seg = _segments_from_polyline(displayed_prediction, pred_z)
+                    if len(seg):
+                        pred_parts.append(seg)
+                        pred_color_parts.append(self._colors_like(seg, mode_color))
+
+                    if local_prediction.shape[0] > 0:
+                        hover_targets.append({
+                            "point": _point3(local_prediction[-1], pred_z),
+                            "text": self._fmt_xy_label(prediction[-1], agent_class),
+                        })
+
+                    if covariances is not None and item["target_agent"]:
+                        mode_covariance = self._covariance_segments(
+                            local_prediction,
+                            covariances[mode_index],
+                        )
+                        if len(mode_covariance):
+                            cov_segs.extend(mode_covariance)
+                            cov_color_parts.append(
+                                self._colors_like(mode_covariance, mode_color)
+                            )
 
         map_static_key, map_layers, map_pts = self._build_map_geometry(result)
 
@@ -213,6 +245,7 @@ class FrameDataBuilder:
             "pred_pts": _vstack(pred_parts),
             "pred_colors": _vstack_colors(pred_color_parts),
             "cov_pts": _segment_points(cov_segs),
+            "cov_colors": _vstack_colors(cov_color_parts),
             "box_pts": _vstack(box_parts),
             "box_colors": _vstack_colors(box_color_parts),
             "hover_targets": hover_targets,
@@ -516,8 +549,15 @@ class FrameDataBuilder:
         trajectory_points = []
         for item in result.get("items") or []:
             self._collect_xy(trajectory_points, [item.get("current")])
-            for key in ("past", "ground_truth", "prediction"):
+            for key in ("past", "ground_truth"):
                 self._collect_xy(trajectory_points, item.get(key))
+            predictions = item.get("predictions")
+            if predictions is not None:
+                predictions = np.asarray(predictions)
+                if predictions.ndim == 2:
+                    predictions = predictions[None, ...]
+                for prediction in predictions:
+                    self._collect_xy(trajectory_points, prediction)
         center = self._bounds_center(trajectory_points)
         if center is not None:
             return center

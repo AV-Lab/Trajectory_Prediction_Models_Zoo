@@ -1,0 +1,6 @@
+components:
+  model:
+    name: constant_turn_rate_acceleration
+    params:
+      speed_epsilon: 2.9139694244078525e-07
+      turn_rate_epsilon: 0.009633573527012846

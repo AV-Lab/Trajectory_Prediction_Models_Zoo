@@ -185,7 +185,17 @@ class SceneVisualLayer:
         )
         yield
 
-        self.cov_lines.set_data(pos=arrays["cov_pts"], color=COV_COLOR, width=1.5, connect="segments")
+        self.cov_lines.set_data(
+            pos=arrays["cov_pts"],
+            color=self._array_color(
+                arrays,
+                "cov_colors",
+                COV_COLOR,
+                expected_len=len(arrays["cov_pts"]),
+            ),
+            width=1.5,
+            connect="segments",
+        )
         yield
 
         self.box_lines.set_data(
@@ -319,7 +329,17 @@ class SceneVisualLayer:
         )
         yield
 
-        self.cov_lines.set_data(pos=arrays["cov_pts"], color=COV_COLOR, width=1.5, connect="segments")
+        self.cov_lines.set_data(
+            pos=arrays["cov_pts"],
+            color=self._array_color(
+                arrays,
+                "cov_colors",
+                COV_COLOR,
+                expected_len=len(arrays["cov_pts"]),
+            ),
+            width=1.5,
+            connect="segments",
+        )
         yield
 
         self.box_lines.set_data(

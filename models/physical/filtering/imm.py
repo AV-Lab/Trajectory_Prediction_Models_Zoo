@@ -4,7 +4,7 @@
 import torch
 
 from models.base_model import BaseModel
-from models.physical.filtering.ukf_core import UKFCore
+from models.physical.filtering.ukf import UKFCore
 
 
 class IMM(BaseModel):
@@ -125,17 +125,14 @@ class IMM(BaseModel):
         )
 
         if initial_mode_probabilities is None:
-            initial_mode_probabilities = [
-                1.0 / self.num_modes
-            ] * self.num_modes
+            initial_mode_probabilities = [1.0 / self.num_modes] * self.num_modes
         self.initial_mode_probabilities = torch.as_tensor(
             initial_mode_probabilities,
             dtype=torch.float32,
         )
         self._validate_parameters()
         probabilities = (
-            self.initial_mode_probabilities
-            / self.initial_mode_probabilities.sum()
+            self.initial_mode_probabilities / self.initial_mode_probabilities.sum()
         )
 
         self._ukf = UKFCore(
@@ -173,20 +170,17 @@ class IMM(BaseModel):
         if self.measurement_position_std <= 0.0:
             raise ValueError("measurement_position_std must be positive.")
         if min(self.initial_stds) < 0.0:
-            raise ValueError(
-                "Initial-state standard deviations must be nonnegative."
+            raise ValueError("Initial-state standard deviations must be nonnegative.")
+        if min(value for mode in self.process_stds for value in mode) < 0.0:
+            raise ValueError("Process standard deviations must be nonnegative.")
+        if (
+            min(
+                self.turn_rate_epsilon,
+                self.speed_epsilon,
+                self.probability_floor,
             )
-        if min(
-            value for mode in self.process_stds for value in mode
-        ) < 0.0:
-            raise ValueError(
-                "Process standard deviations must be nonnegative."
-            )
-        if min(
-            self.turn_rate_epsilon,
-            self.speed_epsilon,
-            self.probability_floor,
-        ) <= 0.0:
+            <= 0.0
+        ):
             raise ValueError(
                 "Motion thresholds and probability_floor must be positive."
             )
@@ -195,10 +189,9 @@ class IMM(BaseModel):
             self.num_modes,
         ):
             raise ValueError("transition_matrix must have shape [3, 3].")
-        if (
-            (self.transition_matrix < 0.0).any()
-            or not torch.isfinite(self.transition_matrix).all()
-        ):
+        if (self.transition_matrix < 0.0).any() or not torch.isfinite(
+            self.transition_matrix
+        ).all():
             raise ValueError("transition_matrix must be finite and nonnegative.")
         if not torch.allclose(
             self.transition_matrix.sum(dim=-1),
@@ -208,132 +201,152 @@ class IMM(BaseModel):
             raise ValueError("Each transition_matrix row must sum to one.")
         if self.initial_mode_probabilities.shape != (self.num_modes,):
             raise ValueError("initial_mode_probabilities must have shape [3].")
-        if (
-            (self.initial_mode_probabilities < 0.0).any()
-            or not torch.isfinite(self.initial_mode_probabilities).all()
-        ):
+        if (self.initial_mode_probabilities < 0.0).any() or not torch.isfinite(
+            self.initial_mode_probabilities
+        ).all():
             raise ValueError(
                 "initial_mode_probabilities must be finite and nonnegative."
             )
         if self.initial_mode_probabilities.sum() <= 0.0:
             raise ValueError("initial_mode_probabilities must contain positive mass.")
 
+    def prepare_batch(self, samples):
+        """Convert supported public inputs into a raw track-layout batch.
+
+        Args:
+            samples: Canonical dataset sample, one trajectory shaped
+                ``[T, 2]``, or a trajectory collection.
+
+        Returns:
+            dict: Raw track-layout batch containing ``layout`` and ``objects``.
+        """
+        if isinstance(samples, dict):
+            objects = [obj for obj in samples["objects"] if obj["use_as_past"]]
+            if not objects:
+                raise ValueError("The dataset sample contains no usable track objects.")
+            return {"layout": "track", "objects": objects}
+
+        if torch.is_tensor(samples):
+            if samples.dim() == 2:
+                trajectories = [samples]
+            elif samples.dim() == 3:
+                trajectories = list(samples)
+            else:
+                raise ValueError(
+                    "Trajectory tensors must have shape [T, 2] or [N, T, 2]."
+                )
+        elif isinstance(samples, (list, tuple)):
+            if not samples:
+                raise ValueError("Prediction received no trajectories.")
+            first = torch.as_tensor(samples[0])
+            if first.dim() == 1:
+                trajectories = [samples]
+            elif first.dim() == 2:
+                trajectories = list(samples)
+            else:
+                raise ValueError(
+                    "Expected one [T, 2] trajectory or a collection of them."
+                )
+        else:
+            raise TypeError(
+                "IMM prediction expects a dataset sample, one trajectory, "
+                "or a trajectory collection."
+            )
+
+        objects = []
+        for trajectory in trajectories:
+            trajectory = torch.as_tensor(trajectory, dtype=torch.float32)
+            if trajectory.dim() != 2:
+                raise ValueError("Each trajectory must have shape [T, 2].")
+            objects.append(
+                {
+                    "track_id": None,
+                    "past_traj": trajectory.tolist(),
+                }
+            )
+        return {"layout": "track", "objects": objects}
+
     def preprocess(self, batch):
-        """Convert a raw track-layout batch into filter inputs and targets."""
-        if not isinstance(batch, dict):
-            raise TypeError("IMM.preprocess expects a batch dict.")
-        if batch.get("layout") != "track":
-            raise ValueError("IMM expects the track dataloader layout.")
+        """Collect and pad the available observation histories.
 
-        observations = []
-        observation_masks = []
-        last_positions = []
-        future_trajectories = []
-        future_masks = []
-        target_agents = []
-        use_as_context = []
+        Args:
+            batch (dict): Raw track-layout batch.
+
+        Returns:
+            dict: Left-aligned observations, their validity mask, and track IDs.
+        """
+        if batch["layout"] != "track":
+            raise ValueError("IMM expects track layout.")
+
+        trajectories = []
         track_ids = []
-        class_names = []
-        selected_indices = []
-        objects = batch.get("objects", [])
+        for obj in batch["objects"]:
+            points = list(obj.get("past_traj") or [])
+            current = (obj.get("current_state") or {}).get("center")
+            if current is not None:
+                points.append(current)
 
-        for object_index, obj in enumerate(objects):
-            if not bool(obj["use_as_past"]):
-                continue
-            observation = self._object_observation(obj)
-            if observation is None:
-                continue
-            obs_traj, obs_mask, last_position = observation
-            future_traj, future_mask = self._object_future(obj)
-
-            observations.append(obs_traj)
-            observation_masks.append(obs_mask)
-            last_positions.append(last_position)
-            future_trajectories.append(future_traj)
-            future_masks.append(future_mask)
-            target_agents.append(bool(obj["target_agent"]))
-            use_as_context.append(bool(obj["use_as_context"]))
+            trajectory = torch.as_tensor(
+                points[-self.obs_len :],
+                dtype=torch.float32,
+            )
+            if trajectory.dim() != 2 or trajectory.size(-1) != 2:
+                raise ValueError("IMM observations must have shape [T, 2].")
+            if trajectory.size(0) < self.minimum_observations:
+                raise ValueError(
+                    "IMM requires at least three observed positions per track."
+                )
+            trajectories.append(trajectory)
             track_ids.append(obj.get("track_id"))
-            class_names.append(obj.get("agent_class"))
-            selected_indices.append(object_index)
 
-        model_input = {
-            "obs_traj": self._stack_or_empty(
-                observations, self.obs_len, self.input_dim
-            ),
-            "obs_mask": self._stack_or_empty(
-                observation_masks, self.obs_len, dtype=torch.bool
-            ),
-            "last_position": self._stack_or_empty(last_positions, self.input_dim),
-            "target_agent": torch.tensor(target_agents, dtype=torch.bool),
-            "use_as_context": torch.tensor(use_as_context, dtype=torch.bool),
-            "pred_len": self.pred_len,
-        }
-        future_traj = self._stack_or_empty(
-            future_trajectories, self.pred_len, self.input_dim
-        )
-        future_mask = self._stack_or_empty(
-            future_masks, self.pred_len, dtype=torch.bool
-        )
-        model_output = {
-            "target": future_traj,
-            "mask": future_mask,
-            "future_traj": future_traj,
-            "future_mask": future_mask,
-            "last_position": model_input["last_position"],
-            "target_agent": model_input["target_agent"],
-        }
+        if not trajectories:
+            raise ValueError("IMM received no track objects.")
 
-        model_batch = dict(batch)
-        model_batch["input"] = model_input
-        model_batch["output"] = model_output
-        model_batch["metadata"] = {
-            "sample_ids": batch.get("sample_ids", []),
-            "scene_ids": batch.get("scene_ids", []),
-            "ego_states": batch.get("ego_states", []),
+        maximum_length = max(len(trajectory) for trajectory in trajectories)
+        observations = torch.zeros(
+            len(trajectories), maximum_length, 2, dtype=torch.float32
+        )
+        observation_mask = torch.zeros(
+            len(trajectories), maximum_length, dtype=torch.bool
+        )
+        for track_index, trajectory in enumerate(trajectories):
+            length = len(trajectory)
+            observations[track_index, :length] = trajectory
+            observation_mask[track_index, :length] = True
+
+        return {
+            "observations": observations,
+            "observation_mask": observation_mask,
             "track_ids": track_ids,
-            "class_names": class_names,
-            "selected_indices": selected_indices,
-            "num_objects": len(objects),
         }
-        return model_batch
 
     def forward(self, inputs):
-        """Run IMM filtering and return fused future Gaussian predictions."""
-        obs_traj = inputs["obs_traj"]
-        obs_mask = inputs.get("obs_mask")
-        if obs_traj.dim() != 3 or obs_traj.size(-1) != self.input_dim:
-            raise ValueError("obs_traj must have shape [B, T, 2].")
-        if not obs_traj.is_floating_point():
-            raise TypeError("IMM requires floating-point trajectories.")
-        if obs_mask is None:
-            obs_mask = torch.ones(
-                obs_traj.shape[:-1], dtype=torch.bool, device=obs_traj.device
-            )
-        elif obs_mask.shape != obs_traj.shape[:-1]:
-            raise ValueError("obs_mask must have shape [B, T].")
-        obs_mask = obs_mask.to(device=obs_traj.device, dtype=torch.bool)
+        """Run IMM filtering and return fused future Gaussian predictions.
 
-        observations, valid_mask = self._compact_observations(obs_traj, obs_mask)
-        if (valid_mask.sum(dim=-1) < self.minimum_observations).any():
-            raise ValueError("Every IMM trajectory must contain at least three points.")
-        pred_len = int(inputs.get("pred_len", self.pred_len))
-        if pred_len < 1:
-            raise ValueError("pred_len must be at least 1.")
+        Args:
+            inputs (dict): Left-aligned observations and validity mask.
+
+        Returns:
+            dict: Fused future positions, covariances, and internal mode weights.
+        """
+        observations = inputs["observations"]
+        observation_mask = inputs["observation_mask"]
 
         process_noises, measurement_noise, initial_covariance = self._covariances(
-            obs_traj
+            observations
         )
         component_means = self._initialize_component_means(observations[:, :3])
         component_covariances = initial_covariance.expand(
-            obs_traj.size(0), self.num_modes, -1, -1
+            observations.size(0), self.num_modes, -1, -1
         ).clone()
-        mode_probabilities = self._initial_mode_probabilities.to(obs_traj).expand(
-            obs_traj.size(0), -1
-        ).clone()
+        mode_probabilities = (
+            self._initial_mode_probabilities.to(observations)
+            .expand(observations.size(0), -1)
+            .clone()
+        )
 
         for timestep in range(3, observations.size(1)):
-            active = valid_mask[:, timestep]
+            active = observation_mask[:, timestep]
             if not active.any():
                 break
             predicted_means, predicted_covariances, predicted_probabilities = (
@@ -370,7 +383,7 @@ class IMM(BaseModel):
         future_means = []
         future_covariances = []
         future_probabilities = []
-        for _ in range(pred_len):
+        for _ in range(self.pred_len):
             component_means, component_covariances, mode_probabilities = (
                 self._interact_and_predict(
                     component_means,
@@ -387,9 +400,9 @@ class IMM(BaseModel):
             future_probabilities.append(mode_probabilities)
 
         return {
-            "pred_traj": torch.stack(future_means, dim=1),
-            "covariance": torch.stack(future_covariances, dim=1),
-            "mode_probabilities": torch.stack(future_probabilities, dim=1),
+            "trajectories": torch.stack(future_means, dim=1),
+            "covariances": torch.stack(future_covariances, dim=1),
+            "internal_mode_probabilities": torch.stack(future_probabilities, dim=1),
         }
 
     def postprocess(self, raw_output, model_input):
@@ -398,35 +411,30 @@ class IMM(BaseModel):
 
     @torch.no_grad()
     def predict(self, samples):
-        """Predict from one observed trajectory or a trajectory collection."""
-        trajectories = self._normalize_prediction_samples(samples)
-        observations = []
-        masks = []
-        for trajectory in trajectories:
-            obs_traj, obs_mask, _ = self._prepare_observation(trajectory)
-            observations.append(obs_traj)
-            masks.append(obs_mask)
+        """Predict a fused Gaussian future from supported public inputs.
 
-        inputs = {
-            "obs_traj": torch.stack(observations).to(self._device_anchor.device),
-            "obs_mask": torch.stack(masks).to(self._device_anchor.device),
-            "pred_len": self.pred_len,
+        Args:
+            samples: Canonical dataset sample, one trajectory shaped
+                ``[T, 2]``, or a trajectory collection.
+
+        Returns:
+            dict: One fused trajectory and covariance sequence per track.
+        """
+        prepared = self.preprocess(self.prepare_batch(samples))
+        device = self._device_anchor.device
+        model_input = {
+            "observations": prepared["observations"].to(device),
+            "observation_mask": prepared["observation_mask"].to(device),
         }
-        output = self.postprocess(self.forward(inputs), inputs)
-        trajectories = output["pred_traj"].unsqueeze(-3)
+        output = self.postprocess(self.forward(model_input), model_input)
         return {
-            "trajectories": trajectories,
-            "probabilities": torch.ones(
-                trajectories.shape[:-2],
-                device=trajectories.device,
-                dtype=trajectories.dtype,
-            ),
-            "covariances": output["covariance"].unsqueeze(-4),
+            "trajectories": output["trajectories"].unsqueeze(1),
+            "probabilities": None,
+            "covariances": output["covariances"].unsqueeze(1),
+            "track_ids": prepared["track_ids"],
         }
 
-    def _interact_and_predict(
-        self, means, covariances, probabilities, process_noises
-    ):
+    def _interact_and_predict(self, means, covariances, probabilities, process_noises):
         mixed_means, mixed_covariances, predicted_probabilities = self._mix_states(
             means, covariances, probabilities
         )
@@ -484,20 +492,18 @@ class IMM(BaseModel):
         mixed_covariances = torch.einsum(
             "bij,bijxy->bjxy",
             mixing_weights,
-            expanded_covariances
-            + residuals.unsqueeze(-1) @ residuals.unsqueeze(-2),
+            expanded_covariances + residuals.unsqueeze(-1) @ residuals.unsqueeze(-2),
         )
         return (
             mixed_means,
             self._ukf.symmetrize(mixed_covariances),
-            predicted_probabilities / predicted_probabilities.sum(
-                dim=-1, keepdim=True
-            ).clamp_min(self.probability_floor),
+            predicted_probabilities
+            / predicted_probabilities.sum(dim=-1, keepdim=True).clamp_min(
+                self.probability_floor
+            ),
         )
 
-    def _update_components(
-        self, means, covariances, observation, measurement_noise
-    ):
+    def _update_components(self, means, covariances, observation, measurement_noise):
         corrected_means = []
         corrected_covariances = []
         log_likelihoods = []
@@ -519,9 +525,7 @@ class IMM(BaseModel):
         )
 
     def _posterior_mode_probabilities(self, predicted_probabilities, log_likelihoods):
-        log_prior = torch.log(
-            predicted_probabilities.clamp_min(self.probability_floor)
-        )
+        log_prior = torch.log(predicted_probabilities.clamp_min(self.probability_floor))
         return torch.softmax(log_prior + log_likelihoods, dim=-1)
 
     def _fuse_states(self, means, covariances, probabilities):
@@ -573,15 +577,15 @@ class IMM(BaseModel):
         zeros = torch.zeros_like(final_speed)
         position_x = observations[:, 2, 0]
         position_y = observations[:, 2, 1]
-        cv = torch.stack([
-            position_x, position_y, final_speed, heading, zeros, zeros
-        ], dim=-1)
-        ca = torch.stack([
-            position_x, position_y, final_speed, heading, acceleration, zeros
-        ], dim=-1)
-        ctrv = torch.stack([
-            position_x, position_y, final_speed, heading, zeros, yaw_rate
-        ], dim=-1)
+        cv = torch.stack(
+            [position_x, position_y, final_speed, heading, zeros, zeros], dim=-1
+        )
+        ca = torch.stack(
+            [position_x, position_y, final_speed, heading, acceleration, zeros], dim=-1
+        )
+        ctrv = torch.stack(
+            [position_x, position_y, final_speed, heading, zeros, yaw_rate], dim=-1
+        )
         return torch.stack([cv, ca, ctrv], dim=1)
 
     def _arc_speed(self, chord, yaw_rate, valid):
@@ -598,28 +602,34 @@ class IMM(BaseModel):
     def _transition_cv(self, sigma_points):
         x, y, speed, heading, _, _ = sigma_points.unbind(dim=-1)
         zeros = torch.zeros_like(speed)
-        return torch.stack([
-            x + speed * torch.cos(heading),
-            y + speed * torch.sin(heading),
-            speed,
-            heading,
-            zeros,
-            zeros,
-        ], dim=-1)
+        return torch.stack(
+            [
+                x + speed * torch.cos(heading),
+                y + speed * torch.sin(heading),
+                speed,
+                heading,
+                zeros,
+                zeros,
+            ],
+            dim=-1,
+        )
 
     def _transition_ca(self, sigma_points):
         x, y, speed, heading, acceleration, _ = sigma_points.unbind(dim=-1)
         distance = speed + 0.5 * acceleration
         next_speed = speed + acceleration
         zeros = torch.zeros_like(speed)
-        return torch.stack([
-            x + distance * torch.cos(heading),
-            y + distance * torch.sin(heading),
-            next_speed,
-            heading,
-            acceleration,
-            zeros,
-        ], dim=-1)
+        return torch.stack(
+            [
+                x + distance * torch.cos(heading),
+                y + distance * torch.sin(heading),
+                next_speed,
+                heading,
+                acceleration,
+                zeros,
+            ],
+            dim=-1,
+        )
 
     def _transition_ctrv(self, sigma_points):
         x, y, speed, heading, _, yaw_rate = sigma_points.unbind(dim=-1)
@@ -634,134 +644,50 @@ class IMM(BaseModel):
         )
         straight_x = x + speed * torch.cos(heading)
         straight_y = y + speed * torch.sin(heading)
-        return torch.stack([
-            torch.where(turning, curved_x, straight_x),
-            torch.where(turning, curved_y, straight_y),
-            speed,
-            self._ukf.wrap_angle(next_heading),
-            torch.zeros_like(speed),
-            yaw_rate,
-        ], dim=-1)
+        return torch.stack(
+            [
+                torch.where(turning, curved_x, straight_x),
+                torch.where(turning, curved_y, straight_y),
+                speed,
+                self._ukf.wrap_angle(next_heading),
+                torch.zeros_like(speed),
+                yaw_rate,
+            ],
+            dim=-1,
+        )
 
     def _covariances(self, reference):
         process_noises = []
         for position, speed, heading, acceleration, yaw_rate in self.process_stds:
-            process_noises.append(torch.diag(reference.new_tensor([
-                position ** 2,
-                position ** 2,
-                speed ** 2,
-                heading ** 2,
-                acceleration ** 2,
-                yaw_rate ** 2,
-            ])))
-        measurement_noise = torch.eye(
-            2, device=reference.device, dtype=reference.dtype
-        ) * self.measurement_position_std ** 2
+            process_noises.append(
+                torch.diag(
+                    reference.new_tensor(
+                        [
+                            position**2,
+                            position**2,
+                            speed**2,
+                            heading**2,
+                            acceleration**2,
+                            yaw_rate**2,
+                        ]
+                    )
+                )
+            )
+        measurement_noise = (
+            torch.eye(2, device=reference.device, dtype=reference.dtype)
+            * self.measurement_position_std**2
+        )
         position, speed, heading, acceleration, yaw_rate = self.initial_stds
-        initial_covariance = torch.diag(reference.new_tensor([
-            position ** 2,
-            position ** 2,
-            speed ** 2,
-            heading ** 2,
-            acceleration ** 2,
-            yaw_rate ** 2,
-        ]))
+        initial_covariance = torch.diag(
+            reference.new_tensor(
+                [
+                    position**2,
+                    position**2,
+                    speed**2,
+                    heading**2,
+                    acceleration**2,
+                    yaw_rate**2,
+                ]
+            )
+        )
         return torch.stack(process_noises), measurement_noise, initial_covariance
-
-    @staticmethod
-    def _compact_observations(obs_traj, obs_mask):
-        time_indices = torch.arange(obs_traj.size(1), device=obs_traj.device)
-        time_indices = time_indices.unsqueeze(0).expand_as(obs_mask)
-        ordered_indices = torch.where(
-            obs_mask,
-            time_indices,
-            torch.full_like(time_indices, obs_traj.size(1)),
-        ).sort(dim=-1).values
-        gather_indices = ordered_indices.clamp_max(obs_traj.size(1) - 1)
-        observations = obs_traj.gather(
-            1, gather_indices.unsqueeze(-1).expand(-1, -1, obs_traj.size(-1))
-        )
-        counts = obs_mask.sum(dim=-1)
-        compact_mask = time_indices < counts.unsqueeze(-1)
-        return observations, compact_mask
-
-    def _object_observation(self, obj):
-        past = torch.as_tensor(obj.get("past_traj", []), dtype=torch.float32)
-        if past.numel() == 0:
-            past = torch.empty(0, self.input_dim, dtype=torch.float32)
-        current_state = obj.get("current_state")
-        if current_state is not None:
-            current = torch.as_tensor(current_state["center"], dtype=torch.float32)
-            past = torch.cat([past, current.unsqueeze(0)], dim=0)
-        if (
-            past.dim() != 2
-            or past.size(-1) != self.input_dim
-            or past.size(0) < self.minimum_observations
-        ):
-            return None
-        return self._prepare_observation(past)
-
-    def _prepare_observation(self, trajectory):
-        trajectory = trajectory[-self.obs_len:]
-        obs_traj = torch.zeros(
-            self.obs_len,
-            self.input_dim,
-            dtype=trajectory.dtype,
-            device=trajectory.device,
-        )
-        obs_mask = torch.zeros(
-            self.obs_len, dtype=torch.bool, device=trajectory.device
-        )
-        obs_traj[-trajectory.size(0):] = trajectory
-        obs_mask[-trajectory.size(0):] = True
-        return obs_traj, obs_mask, trajectory[-1]
-
-    def _object_future(self, obj):
-        future = torch.as_tensor(obj.get("future_traj", []), dtype=torch.float32)
-        if future.numel() == 0:
-            future = torch.empty(0, self.input_dim, dtype=torch.float32)
-        if future.dim() != 2 or future.size(-1) != self.input_dim:
-            raise ValueError("Future trajectory must have shape [T, 2].")
-
-        future = future[:self.pred_len]
-        future_traj = torch.zeros(self.pred_len, self.input_dim, dtype=torch.float32)
-        future_mask = torch.zeros(self.pred_len, dtype=torch.bool)
-        if future.size(0):
-            future_traj[:future.size(0)] = future
-            future_mask[:future.size(0)] = True
-        return future_traj, future_mask
-
-    def _normalize_prediction_samples(self, samples):
-        if isinstance(samples, torch.Tensor):
-            dense = samples
-        else:
-            try:
-                dense = torch.as_tensor(samples, dtype=torch.float32)
-            except (TypeError, ValueError):
-                dense = None
-
-        if dense is None:
-            if not isinstance(samples, (list, tuple)):
-                raise TypeError("Expected one [T, 2] trajectory or a collection.")
-            trajectories = [torch.as_tensor(item, dtype=torch.float32) for item in samples]
-        elif dense.dim() == 2:
-            trajectories = [dense]
-        elif dense.dim() == 3:
-            trajectories = list(dense)
-        else:
-            raise ValueError("Expected one [T, 2] trajectory or a collection.")
-
-        if not trajectories:
-            raise ValueError("Prediction received no trajectories.")
-        for trajectory in trajectories:
-            if trajectory.dim() != 2 or trajectory.size(-1) != self.input_dim:
-                raise ValueError("Each IMM trajectory must have shape [T, 2].")
-            if trajectory.size(0) < self.minimum_observations:
-                raise ValueError("Each IMM trajectory must contain at least three points.")
-            if not trajectory.is_floating_point():
-                raise TypeError("IMM requires floating-point trajectories.")
-        return trajectories
-
-    @staticmethod
-    def _stack_or_empty(values, *shape, dtype=torch.float32):
-        return torch.stack(values) if values else torch.empty(0, *shape, dtype=dtype)

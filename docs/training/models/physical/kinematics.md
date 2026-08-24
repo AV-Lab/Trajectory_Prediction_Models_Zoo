@@ -4,9 +4,17 @@ Kinematic models extrapolate an agent's motion from its observed positions
 without learned parameters. They operate on independent tracks and do not use
 surrounding agents, maps, sensors, or ego state.
 
-This page currently documents the Constant Velocity model. Its implementation
-is in `models/physical/kinematic/cv.py`, and its registry specification is in
-`training/registry/specs/models/cv.yaml`.
+The package currently contains four deterministic models:
+
+| Model | Alias | Implementation | Registry specification |
+| --- | --- | --- | --- |
+| Constant Velocity | `cv` | `models/physical/kinematic/cv.py` | `training/registry/specs/models/cv.yaml` |
+| Constant Acceleration | `ca` | `models/physical/kinematic/ca.py` | `training/registry/specs/models/ca.yaml` |
+| Constant Turn Rate and Velocity | `ctrv` | `models/physical/kinematic/ctrv.py` | `training/registry/specs/models/ctrv.yaml` |
+| Constant Turn Rate and Acceleration | `ctra` | `models/physical/kinematic/ctra.py` | `training/registry/specs/models/ctra.yaml` |
+
+All four expose the same public stages: `prepare_batch()`, `preprocess()`,
+`forward()`, `postprocess()`, and `predict()`.
 
 ## Constant Velocity
 
@@ -208,3 +216,188 @@ and current position tensors to that device before calling `forward()`.
 | `forward()` | Previous/current tensors | Absolute predictions `[N,pred_len,D]` | Repeats the final observed displacement for every future step. |
 | `postprocess()` | Forward output | Same tensor | Identity operation because predictions are already absolute. |
 | `predict()` | Any supported public input | Standard prediction dictionary | Orchestrates preparation, preprocessing, device placement, computation, and result formatting. |
+
+## Constant Acceleration
+
+`ConstantAccelerationModel` estimates velocity and acceleration from the final
+three observed positions. It uses only the latest Cartesian acceleration; it
+does not average the observation history.
+
+For the final three positions $p_{t-2}$, $p_{t-1}$, and $p_t$:
+
+$$
+v_{t-1} = p_{t-1} - p_{t-2}, \qquad
+v_t = p_t - p_{t-1}
+$$
+
+$$
+a_t = v_t - v_{t-1}
+$$
+
+The implementation uses the discrete update convention in which acceleration
+is added to velocity before each future movement. Its vectorized prediction is:
+
+$$
+\hat{p}_{t+h} = p_t + h v_t + \frac{h(h+1)}{2}a_t,
+\qquad h = 1, \ldots, H
+$$
+
+### Parameters
+
+| Parameter | Default | Description |
+| --- | ---: | --- |
+| `obs_len` | Required | Maximum observation length. It must be at least `3`; CA uses the final three positions. |
+| `pred_len` | Required | Number of future positions. It must be at least `1`. |
+| `input_dim` | `2` | Coordinate dimension. Any positive dimension is supported. |
+
+CA has no tunable parameters. The former acceleration-estimator choice has
+been removed: the model always uses the final acceleration.
+
+### Preprocessing and output
+
+When `current_state.center` exists, preprocessing uses the final two points in
+`past_traj` followed by the current center. Otherwise it uses the final three
+points in `past_traj`. The prepared dictionary contains:
+
+```python
+{
+    "previous_position": Tensor[N, D],
+    "middle_position": Tensor[N, D],
+    "current_position": Tensor[N, D],
+    "track_ids": list[str | None],
+}
+```
+
+The output follows the common deterministic contract:
+
+```python
+{
+    "trajectories": Tensor[N, 1, pred_len, D],
+    "probabilities": None,
+    "covariances": None,
+    "track_ids": list[str | None],
+}
+```
+
+## Constant Turn Rate and Velocity
+
+`ConstantTurnRateVelocityModel` extrapolates planar motion using the final
+observed speed and final heading change. It requires three 2D positions.
+
+For the last two displacements:
+
+$$
+d_{t-1}=p_{t-1}-p_{t-2}, \qquad d_t=p_t-p_{t-1}
+$$
+
+the model computes:
+
+$$
+s_t=\lVert d_t\rVert, \qquad
+\theta_t=\operatorname{atan2}(d_{t,y},d_{t,x})
+$$
+
+$$
+\omega_t=\operatorname{wrap}(\theta_t-\theta_{t-1})
+$$
+
+For a nonzero turn rate, one future step follows the circular-arc equations:
+
+$$
+\Delta x = \frac{s_t}{\omega_t}
+\left[\sin(\theta_t+\omega_t)-\sin(\theta_t)\right]
+$$
+
+$$
+\Delta y = \frac{s_t}{\omega_t}
+\left[-\cos(\theta_t+\omega_t)+\cos(\theta_t)\right]
+$$
+
+When the turn rate is smaller than `turn_rate_epsilon`, CTRV uses the straight
+limit instead. When the final speed is below `speed_epsilon`, the agent remains
+at its final observed position. A turn rate is used only when both final
+displacements exceed the speed threshold.
+
+### Parameters
+
+| Parameter | Default | Description |
+| --- | ---: | --- |
+| `obs_len` | Required | Maximum observation length. It must be at least `3`. |
+| `pred_len` | Required | Number of future positions. It must be at least `1`. |
+| `input_dim` | `2` | Fixed to planar coordinates. |
+| `turn_rate_epsilon` | `0.0001` | Turn rates below this value use straight motion. |
+| `speed_epsilon` | `0.000001` | Speeds below this value are treated as stationary. |
+
+The model always uses the final speed and turn rate. The two thresholds are
+available to Optuna:
+
+| Parameter | Distribution | Range |
+| --- | --- | ---: |
+| `turn_rate_epsilon` | Log-uniform float | `1e-6` to `1e-2` |
+| `speed_epsilon` | Log-uniform float | `1e-8` to `1e-2` |
+
+CTRV uses the same three-position preprocessed dictionary as CA, with
+`input_dim=2`, and returns `[N,1,pred_len,2]` trajectories with no probability
+or covariance estimate.
+
+## Constant Turn Rate and Acceleration
+
+`ConstantTurnRateAccelerationModel` extends CTRV with constant longitudinal
+acceleration. It estimates all motion quantities from the final three 2D
+positions:
+
+$$
+s_{t-1}=\lVert p_{t-1}-p_{t-2}\rVert, \qquad
+s_t=\lVert p_t-p_{t-1}\rVert
+$$
+
+$$
+a_t=s_t-s_{t-1}, \qquad
+\omega_t=\operatorname{wrap}(\theta_t-\theta_{t-1})
+$$
+
+Acceleration changes scalar speed along the rotating heading; it is not a
+Cartesian second difference. When the turn rate is significant, CTRA uses the
+continuous constant-turn-rate and longitudinal-acceleration arc equations.
+When the turn rate is below `turn_rate_epsilon`, the one-step straight distance
+is:
+
+$$
+\Delta s = s_t + \frac{1}{2}a_t
+$$
+
+This convention intentionally differs from the discrete Cartesian CA update.
+With zero acceleration, CTRA reduces to CTRV. With zero acceleration and zero
+turn rate, it reduces to final-displacement CV.
+
+### Parameters
+
+| Parameter | Default | Description |
+| --- | ---: | --- |
+| `obs_len` | Required | Maximum observation length. It must be at least `3`. |
+| `pred_len` | Required | Number of future positions. It must be at least `1`. |
+| `input_dim` | `2` | Fixed to planar coordinates. |
+| `turn_rate_epsilon` | `0.0001` | Turn rates below this value use straight motion. |
+| `speed_epsilon` | `0.000001` | Speeds below this value are treated as stationary. |
+| `clamp_speed_nonnegative` | `true` | Prevent predicted scalar speed from becoming negative. |
+
+CTRA always uses the final speed, acceleration, and turn rate. Its epsilon
+parameters use the same Optuna ranges as CTRV. `clamp_speed_nonnegative` is a
+fixed behavioral option and is not part of the tuning search space.
+
+### Shared public interface
+
+CA, CTRV, and CTRA accept the same three public input forms documented for CV:
+a canonical dataset sample, one observed trajectory, or a trajectory
+collection. Canonical objects are retained when `use_as_past=true`, and raw
+trajectories receive `track_id=None`.
+
+Their functions have the following common responsibilities:
+
+| Function | Responsibility |
+| --- | --- |
+| `prepare_batch()` | Normalize public inputs into a raw track-layout batch. |
+| `preprocess()` | Extract the final three positions and preserve aligned track IDs. |
+| `forward()` | Apply the model-specific kinematic equations. |
+| `postprocess()` | Return the already-absolute forward prediction unchanged. |
+| `predict()` | Run the complete path, place tensors on the model device, and format the public prediction dictionary. |

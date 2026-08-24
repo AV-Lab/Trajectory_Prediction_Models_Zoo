@@ -12,18 +12,34 @@ params:
     type: float
     default: 0.1
     description: Standard deviation of unmodelled acceleration per trajectory step.
+    tuning:
+      distribution: log_float
+      low: 0.0001
+      high: 5.0
   measurement_noise_std:
     type: float
     default: 0.05
     description: Standard deviation of observed positions in input-coordinate units.
+    tuning:
+      distribution: log_float
+      low: 0.0001
+      high: 5.0
   initial_position_std:
     type: float
     default: 0.05
     description: Initial positional-state standard deviation in input-coordinate units.
+    tuning:
+      distribution: log_float
+      low: 0.0001
+      high: 5.0
   initial_velocity_std:
     type: float
     default: 1.0
     description: Initial velocity-state standard deviation per trajectory step.
+    tuning:
+      distribution: log_float
+      low: 0.001
+      high: 10.0
 
 contracts:
   training_input: "not trainable; preprocess accepts a track-layout loader batch"

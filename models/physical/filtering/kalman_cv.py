@@ -7,18 +7,7 @@ from models.base_model import BaseModel
 
 
 class KalmanCV(BaseModel):
-    """Linear-Gaussian constant-velocity filter and predictor.
-
-    Unlike plain constant-velocity extrapolation, this model filters all
-    observed positions into a Gaussian state ``[x, y, vx, vy]``. Observation
-    steps alternate prediction and correction; future steps use prediction
-    only. The returned covariance is the latent future-position covariance and
-    excludes hypothetical future measurement noise.
-
-    Noise standard deviations are fixed for a run. Position-related values are
-    expressed in input-coordinate units, velocity per sample, and acceleration
-    per squared sample interval.
-    """
+    """Filter observed 2D positions with a constant-velocity state model."""
 
     minimum_observations = 2
 
@@ -43,7 +32,6 @@ class KalmanCV(BaseModel):
         self.initial_velocity_std = float(initial_velocity_std)
 
         self._validate_parameters()
-
         self.register_buffer("_device_anchor", torch.empty(0), persistent=False)
         self.register_buffer(
             "_transition",
@@ -75,20 +63,13 @@ class KalmanCV(BaseModel):
         )
 
     def _validate_parameters(self):
-        """Validate configured Kalman-CV parameters.
-
-        Args:
-            None.
-
-        Returns:
-            None.
-        """
+        """Validate configured Kalman-CV parameters."""
         if self.obs_len < 2:
             raise ValueError("KalmanCV requires obs_len >= 2.")
         if self.pred_len < 1:
             raise ValueError("KalmanCV requires pred_len >= 1.")
         if self.input_dim != 2:
-            raise ValueError("KalmanCV currently supports 2D positions only.")
+            raise ValueError("KalmanCV requires input_dim = 2.")
         if self.process_noise_std < 0.0:
             raise ValueError("process_noise_std must be nonnegative.")
         if self.measurement_noise_std <= 0.0:
@@ -96,134 +77,152 @@ class KalmanCV(BaseModel):
         if self.initial_position_std < 0.0 or self.initial_velocity_std < 0.0:
             raise ValueError("Initial-state standard deviations must be nonnegative.")
 
+    def prepare_batch(self, samples):
+        """Convert supported public inputs into a raw track-layout batch.
+
+        Args:
+            samples: Canonical dataset sample, one observed trajectory shaped
+                ``[T, 2]``, or a collection of observed trajectories.
+
+        Returns:
+            dict: Raw track-layout batch containing ``layout`` and ``objects``.
+        """
+        if isinstance(samples, dict):
+            objects = [
+                obj
+                for obj in samples["objects"]
+                if bool(obj["use_as_past"])
+            ]
+            if not objects:
+                raise ValueError(
+                    "The dataset sample contains no usable track objects."
+                )
+            return {"layout": "track", "objects": objects}
+
+        if torch.is_tensor(samples):
+            if samples.dim() == 2:
+                trajectories = [samples]
+            elif samples.dim() == 3:
+                trajectories = list(samples)
+            else:
+                raise ValueError(
+                    "Trajectory tensors must have shape [T, 2] or [N, T, 2]."
+                )
+        elif isinstance(samples, (list, tuple)):
+            if not samples:
+                raise ValueError("Prediction received no trajectories.")
+            first = torch.as_tensor(samples[0])
+            if first.dim() == 1:
+                trajectories = [samples]
+            elif first.dim() == 2:
+                trajectories = list(samples)
+            else:
+                raise ValueError(
+                    "Expected one [T, 2] trajectory or a collection of them."
+                )
+        else:
+            raise TypeError(
+                "KalmanCV prediction expects a dataset sample, one trajectory, "
+                "or a trajectory collection."
+            )
+
+        objects = []
+        for trajectory in trajectories:
+            trajectory = torch.as_tensor(trajectory, dtype=torch.float32)
+            if trajectory.dim() != 2:
+                raise ValueError("Each trajectory must have shape [T, 2].")
+            objects.append({
+                "track_id": None,
+                "past_traj": trajectory.tolist(),
+            })
+        return {"layout": "track", "objects": objects}
+
     def preprocess(self, batch):
-        """Convert a raw track-layout batch into filter inputs and targets."""
-        if not isinstance(batch, dict):
-            raise TypeError("KalmanCV.preprocess expects a batch dict.")
-        if batch.get("layout") != "track":
-            raise ValueError("KalmanCV expects the track dataloader layout.")
+        """Collect and pad the available observation histories.
 
-        observations = []
-        observation_masks = []
-        last_positions = []
-        future_trajectories = []
-        future_masks = []
-        target_agents = []
-        use_as_context = []
+        Args:
+            batch (dict): Raw track-layout batch.
+
+        Returns:
+            dict: Left-aligned observations, their validity mask, and track IDs.
+        """
+        if batch["layout"] != "track":
+            raise ValueError("KalmanCV expects track layout.")
+
+        trajectories = []
         track_ids = []
-        class_names = []
-        selected_indices = []
-        objects = batch.get("objects", [])
+        for obj in batch["objects"]:
+            points = list(obj.get("past_traj") or [])
+            current_state = obj.get("current_state") or {}
+            current = current_state.get("center")
+            if current is not None:
+                points.append(current)
 
-        for object_index, obj in enumerate(objects):
-            if not bool(obj["use_as_past"]):
-                continue
-
-            observation = self._object_observation(obj)
-            if observation is None:
-                continue
-            obs_traj, obs_mask, last_position = observation
-            future_traj, future_mask = self._object_future(obj)
-
-            observations.append(obs_traj)
-            observation_masks.append(obs_mask)
-            last_positions.append(last_position)
-            future_trajectories.append(future_traj)
-            future_masks.append(future_mask)
-            target_agents.append(bool(obj["target_agent"]))
-            use_as_context.append(bool(obj["use_as_context"]))
+            trajectory = torch.as_tensor(
+                points[-self.obs_len:],
+                dtype=torch.float32,
+            )
+            if trajectory.dim() != 2 or trajectory.size(-1) != 2:
+                raise ValueError("KalmanCV observations must have shape [T, 2].")
+            if trajectory.size(0) < self.minimum_observations:
+                raise ValueError(
+                    "KalmanCV requires at least two observed positions per track."
+                )
+            trajectories.append(trajectory)
             track_ids.append(obj.get("track_id"))
-            class_names.append(obj.get("agent_class"))
-            selected_indices.append(object_index)
 
-        model_input = {
-            "obs_traj": self._stack_or_empty(
-                observations, self.obs_len, self.input_dim
-            ),
-            "obs_mask": self._stack_or_empty(
-                observation_masks, self.obs_len, dtype=torch.bool
-            ),
-            "last_position": self._stack_or_empty(last_positions, self.input_dim),
-            "target_agent": torch.tensor(target_agents, dtype=torch.bool),
-            "use_as_context": torch.tensor(use_as_context, dtype=torch.bool),
-            "pred_len": self.pred_len,
-        }
-        future_traj = self._stack_or_empty(
-            future_trajectories, self.pred_len, self.input_dim
-        )
-        future_mask = self._stack_or_empty(
-            future_masks, self.pred_len, dtype=torch.bool
-        )
-        model_output = {
-            "target": future_traj,
-            "mask": future_mask,
-            "future_traj": future_traj,
-            "future_mask": future_mask,
-            "last_position": model_input["last_position"],
-            "target_agent": model_input["target_agent"],
-        }
+        if not trajectories:
+            raise ValueError("KalmanCV received no track objects.")
 
-        model_batch = dict(batch)
-        model_batch["input"] = model_input
-        model_batch["output"] = model_output
-        model_batch["metadata"] = {
-            "sample_ids": batch.get("sample_ids", []),
-            "scene_ids": batch.get("scene_ids", []),
-            "ego_states": batch.get("ego_states", []),
+        maximum_length = max(len(trajectory) for trajectory in trajectories)
+        observations = torch.zeros(
+            len(trajectories), maximum_length, 2, dtype=torch.float32
+        )
+        observation_mask = torch.zeros(
+            len(trajectories), maximum_length, dtype=torch.bool
+        )
+        for track_index, trajectory in enumerate(trajectories):
+            length = len(trajectory)
+            observations[track_index, :length] = trajectory
+            observation_mask[track_index, :length] = True
+
+        return {
+            "observations": observations,
+            "observation_mask": observation_mask,
             "track_ids": track_ids,
-            "class_names": class_names,
-            "selected_indices": selected_indices,
-            "num_objects": len(objects),
         }
-        return model_batch
 
     def forward(self, inputs):
-        """Filter observed positions and propagate the future Gaussian state."""
-        obs_traj = inputs["obs_traj"]
-        obs_mask = inputs.get("obs_mask")
-        if obs_traj.dim() != 3 or obs_traj.size(-1) != self.input_dim:
-            raise ValueError("obs_traj must have shape [B, T, 2].")
-        if not obs_traj.is_floating_point():
-            raise TypeError("KalmanCV requires floating-point trajectories.")
-        if obs_mask is None:
-            obs_mask = torch.ones(
-                obs_traj.shape[:-1], dtype=torch.bool, device=obs_traj.device
-            )
-        elif obs_mask.shape != obs_traj.shape[:-1]:
-            raise ValueError("obs_mask must have shape [B, T].")
-        obs_mask = obs_mask.to(device=obs_traj.device, dtype=torch.bool)
+        """Filter observed positions and propagate the future Gaussian state.
 
-        observations, valid_mask = self._compact_observations(obs_traj, obs_mask)
-        observation_counts = valid_mask.sum(dim=-1)
-        if (observation_counts < self.minimum_observations).any():
-            raise ValueError("Every KalmanCV trajectory must contain at least two points.")
+        Args:
+            inputs (dict): Left-aligned observations and validity mask.
 
-        pred_len = int(inputs.get("pred_len", self.pred_len))
-        if pred_len < 1:
-            raise ValueError("pred_len must be at least 1.")
-
+        Returns:
+            dict: Absolute future means and latent position covariances.
+        """
+        observations = inputs["observations"]
+        observation_mask = inputs["observation_mask"]
         transition, measurement, process_noise, measurement_noise, identity = (
-            self._matrices(obs_traj)
+            self._matrices(observations)
         )
-        initial_covariance = torch.diag(obs_traj.new_tensor([
+        initial_covariance = torch.diag(observations.new_tensor([
             self.initial_position_std ** 2,
             self.initial_position_std ** 2,
             self.initial_velocity_std ** 2,
             self.initial_velocity_std ** 2,
         ]))
 
-        # The initialized state corresponds to the second observation. Its
-        # velocity is the first observed displacement.
         state_mean = torch.cat(
             [observations[:, 1], observations[:, 1] - observations[:, 0]],
             dim=-1,
         )
         state_covariance = initial_covariance.expand(
-            obs_traj.size(0), -1, -1
+            observations.size(0), -1, -1
         ).clone()
 
         for timestep in range(2, observations.size(1)):
-            active = valid_mask[:, timestep]
+            active = observation_mask[:, timestep]
             if not active.any():
                 break
             predicted_mean, predicted_covariance = self._predict_state(
@@ -242,19 +241,18 @@ class KalmanCV(BaseModel):
                 active[:, None, None], corrected_covariance, state_covariance
             )
 
-        future_means = []
+        future_positions = []
         future_covariances = []
-        for _ in range(pred_len):
+        for _ in range(self.pred_len):
             state_mean, state_covariance = self._predict_state(
                 state_mean, state_covariance, transition, process_noise
             )
-            future_means.append(state_mean[:, :2])
+            future_positions.append(state_mean[:, :2])
             future_covariances.append(state_covariance[:, :2, :2])
 
         return {
-            "pred_traj": torch.stack(future_means, dim=1),
-            "covariance": torch.stack(future_covariances, dim=1),
-            "mode_probabilities": None,
+            "trajectories": torch.stack(future_positions, dim=1),
+            "covariances": torch.stack(future_covariances, dim=1),
         }
 
     def postprocess(self, raw_output, model_input):
@@ -263,34 +261,33 @@ class KalmanCV(BaseModel):
 
     @torch.no_grad()
     def predict(self, samples):
-        """Predict from one observed trajectory or a trajectory collection."""
-        trajectories = self._normalize_prediction_samples(samples)
-        observations = []
-        masks = []
-        for trajectory in trajectories:
-            obs_traj, obs_mask, _ = self._prepare_observation(trajectory)
-            observations.append(obs_traj)
-            masks.append(obs_mask)
+        """Predict Gaussian futures from supported public inputs.
 
-        inputs = {
-            "obs_traj": torch.stack(observations).to(self._device_anchor.device),
-            "obs_mask": torch.stack(masks).to(self._device_anchor.device),
-            "pred_len": self.pred_len,
+        Args:
+            samples: Canonical dataset sample, one observed trajectory shaped
+                ``[T, 2]``, or a collection of observed trajectories.
+
+        Returns:
+            dict: One trajectory and covariance sequence per track.
+        """
+        batch = self.prepare_batch(samples)
+        prepared = self.preprocess(batch)
+        device = self._device_anchor.device
+        model_input = {
+            "observations": prepared["observations"].to(device),
+            "observation_mask": prepared["observation_mask"].to(device),
         }
-        raw_output = self.forward(inputs)
-        output = self.postprocess(raw_output, inputs)
-        trajectories = output["pred_traj"].unsqueeze(-3)
+        raw_output = self.forward(model_input)
+        prediction = self.postprocess(raw_output, model_input)
         return {
-            "trajectories": trajectories,
-            "probabilities": torch.ones(
-                trajectories.shape[:-2],
-                device=trajectories.device,
-                dtype=trajectories.dtype,
-            ),
-            "covariances": output["covariance"].unsqueeze(-4),
+            "trajectories": prediction["trajectories"].unsqueeze(1),
+            "probabilities": None,
+            "covariances": prediction["covariances"].unsqueeze(1),
+            "track_ids": prepared["track_ids"],
         }
 
     def _matrices(self, reference):
+        """Construct filter matrices on the input device and dtype."""
         transition = self._transition.to(reference)
         measurement = self._measurement.to(reference)
         process_noise = (
@@ -305,6 +302,7 @@ class KalmanCV(BaseModel):
 
     @staticmethod
     def _predict_state(state_mean, state_covariance, transition, process_noise):
+        """Apply one linear Kalman prediction step."""
         predicted_mean = state_mean @ transition.transpose(-1, -2)
         predicted_covariance = (
             transition @ state_covariance @ transition.transpose(-1, -2)
@@ -324,6 +322,7 @@ class KalmanCV(BaseModel):
         measurement_noise,
         identity,
     ):
+        """Apply one position-measurement Kalman correction step."""
         covariance_measurement_t = (
             predicted_covariance @ measurement.transpose(-1, -2)
         )
@@ -350,97 +349,3 @@ class KalmanCV(BaseModel):
             corrected_covariance + corrected_covariance.transpose(-1, -2)
         )
         return corrected_mean, corrected_covariance
-
-    @staticmethod
-    def _compact_observations(obs_traj, obs_mask):
-        time_indices = torch.arange(obs_traj.size(1), device=obs_traj.device)
-        time_indices = time_indices.unsqueeze(0).expand_as(obs_mask)
-        ordered_indices = torch.where(
-            obs_mask,
-            time_indices,
-            torch.full_like(time_indices, obs_traj.size(1)),
-        ).sort(dim=-1).values
-        gather_indices = ordered_indices.clamp_max(obs_traj.size(1) - 1)
-        observations = obs_traj.gather(
-            1, gather_indices.unsqueeze(-1).expand(-1, -1, obs_traj.size(-1))
-        )
-        counts = obs_mask.sum(dim=-1)
-        compact_mask = time_indices < counts.unsqueeze(-1)
-        return observations, compact_mask
-
-    def _object_observation(self, obj):
-        past = torch.as_tensor(obj.get("past_traj", []), dtype=torch.float32)
-        if past.numel() == 0:
-            past = torch.empty(0, self.input_dim, dtype=torch.float32)
-        current_state = obj.get("current_state")
-        if current_state is not None:
-            current = torch.as_tensor(current_state["center"], dtype=torch.float32)
-            past = torch.cat([past, current.unsqueeze(0)], dim=0)
-        if past.dim() != 2 or past.size(-1) != self.input_dim or past.size(0) < 2:
-            return None
-        return self._prepare_observation(past)
-
-    def _prepare_observation(self, trajectory):
-        trajectory = trajectory[-self.obs_len:]
-        obs_traj = torch.zeros(
-            self.obs_len,
-            self.input_dim,
-            dtype=trajectory.dtype,
-            device=trajectory.device,
-        )
-        obs_mask = torch.zeros(
-            self.obs_len, dtype=torch.bool, device=trajectory.device
-        )
-        obs_traj[-trajectory.size(0):] = trajectory
-        obs_mask[-trajectory.size(0):] = True
-        return obs_traj, obs_mask, trajectory[-1]
-
-    def _object_future(self, obj):
-        future = torch.as_tensor(obj.get("future_traj", []), dtype=torch.float32)
-        if future.numel() == 0:
-            future = torch.empty(0, self.input_dim, dtype=torch.float32)
-        if future.dim() != 2 or future.size(-1) != self.input_dim:
-            raise ValueError("Future trajectory must have shape [T, 2].")
-
-        future = future[:self.pred_len]
-        future_traj = torch.zeros(self.pred_len, self.input_dim, dtype=torch.float32)
-        future_mask = torch.zeros(self.pred_len, dtype=torch.bool)
-        if future.size(0):
-            future_traj[:future.size(0)] = future
-            future_mask[:future.size(0)] = True
-        return future_traj, future_mask
-
-    def _normalize_prediction_samples(self, samples):
-        if isinstance(samples, torch.Tensor):
-            dense = samples
-        else:
-            try:
-                dense = torch.as_tensor(samples, dtype=torch.float32)
-            except (TypeError, ValueError):
-                dense = None
-
-        if dense is None:
-            if not isinstance(samples, (list, tuple)):
-                raise TypeError("Expected one [T, 2] trajectory or a collection.")
-            trajectories = [torch.as_tensor(item, dtype=torch.float32) for item in samples]
-        elif dense.dim() == 2:
-            trajectories = [dense]
-        elif dense.dim() == 3:
-            trajectories = list(dense)
-        else:
-            raise ValueError("Expected one [T, 2] trajectory or a collection.")
-
-        if not trajectories:
-            raise ValueError("Prediction received no trajectories.")
-        for trajectory in trajectories:
-            if trajectory.dim() != 2 or trajectory.size(-1) != self.input_dim:
-                raise ValueError("Each KalmanCV trajectory must have shape [T, 2].")
-            if trajectory.size(0) < self.minimum_observations:
-                raise ValueError("Each KalmanCV trajectory must contain at least two points.")
-            if not trajectory.is_floating_point():
-                raise TypeError("KalmanCV requires floating-point trajectories.")
-        return trajectories
-
-    @staticmethod
-    def _stack_or_empty(values, *shape, dtype=torch.float32):
-        return torch.stack(values) if values else torch.empty(0, *shape, dtype=dtype)

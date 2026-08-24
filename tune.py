@@ -2,13 +2,16 @@
 # -*- coding: utf-8 -*-
 """Tune registered TrajZoo component parameters with Optuna."""
 
-from evaluation import build_config_evaluation
 from train import (
     COMPONENT_TYPES,
     DEFAULT_COMPONENTS,
     build_parser as build_training_parser,
 )
-from training.config import build_config, parse_component_param_args
+from training.config import (
+    build_config,
+    parse_component_param_args,
+)
+from evaluation import build_config_evaluation
 from training.registry import fetch_component
 from tuning.objective import TuningObjective
 from tuning.tuning_parameters import (
@@ -32,23 +35,14 @@ def build_parser():
     """
     parser = build_training_parser()
     parser.description = "Tune a TrajZoo predictor with Optuna."
-    parser.add_argument("--study_name", required=True)
     parser.add_argument("--trials", type=int, default=20)
-    parser.add_argument("--objective", choices=OBJECTIVES, default="ADE")
-    parser.add_argument(
-        "--direction",
-        choices=["minimize", "maximize"],
-        default="minimize",
-    )
+    parser.add_argument("--objective", choices=OBJECTIVES, default="ADE", help="Metric minimized by Optuna; MSNE minimizes ADE + msne_weight * abs(MSNE - 1).")
+    parser.add_argument("--msne_weight", type=float, default=1.0, help="Calibration weight used only by the combined MSNE objective.")
     parser.add_argument("--tuned_params_dir", default="tuned_params")
     parser.add_argument("--sampler_seed", type=int, default=42)
     parser.add_argument("--evaluation_batch_size", type=int, default=32)
     parser.add_argument("--evaluation_num_workers", type=int, default=4)
-    parser.add_argument(
-        "--eval_protocol",
-        choices=["standard", "online"],
-        default="standard",
-    )
+    parser.add_argument("--eval_protocol", choices=["standard", "online"], default="standard")
     parser.add_argument("--evaluation_sliding_window", type=int, default=1)
     return parser
 
@@ -77,11 +71,13 @@ def parse_args(argv=None):
         parser.error("--evaluation_num_workers must be nonnegative.")
     if args.evaluation_sliding_window < 1:
         parser.error("--evaluation_sliding_window must be at least 1.")
+    if args.msne_weight < 0.0:
+        parser.error("--msne_weight must be nonnegative.")
     return args, raw_component_params
 
 
 def main(argv=None):
-    """Create or resume an Optuna study and execute its trials.
+    """Create an in-memory Optuna study and execute its trials.
 
     Args:
         argv (list[str] or None): Arguments to parse, or None for process
@@ -95,19 +91,10 @@ def main(argv=None):
 
     model_spec = fetch_component("model", args.model)
     model_trainable = model_spec.metadata["trainable"]
-    base_config = _build_base_config(
-        args,
-        raw_component_params,
-        model_trainable,
-    )
-    component_configs = _selected_component_configs(
-        base_config,
-        model_trainable,
-    )
-    tuning_parameters = collect_tuning_parameters(
-        component_configs,
-        raw_component_params,
-    )
+    base_config = _build_base_config(args, raw_component_params, model_trainable)
+    component_configs = _selected_component_configs(base_config, model_trainable)
+    tuning_parameters = collect_tuning_parameters(component_configs, raw_component_params)
+
     if not tuning_parameters:
         raise ValueError(
             "The selected components have no active tuning parameters. "
@@ -115,10 +102,8 @@ def main(argv=None):
         )
 
     study = optuna.create_study(
-        study_name=args.study_name,
-        direction=args.direction,
+        direction="minimize",
         sampler=optuna.samplers.TPESampler(seed=args.sampler_seed),
-        load_if_exists=True,
     )
     objective = TuningObjective(
         args=args,
@@ -128,9 +113,12 @@ def main(argv=None):
         model_trainable=model_trainable,
     )
 
+    objective_name = args.objective
+    if args.objective.upper() == "MSNE":
+        objective_name = f"ADE + {args.msne_weight:g} * abs(MSNE - 1)"
     print(
-        f"[tune] study={args.study_name} trials={args.trials} "
-        f"objective={args.objective} direction={args.direction}",
+        f"[tune] model={model_spec.name} dataset={args.dataset} "
+        f"trials={args.trials} objective={objective_name} direction=minimize",
         flush=True,
     )
     print(
@@ -144,6 +132,7 @@ def main(argv=None):
         study=study,
         tuning_parameters=tuning_parameters,
         tuned_params_dir=args.tuned_params_dir,
+        output_name=f"{model_spec.name}_{fetch_component('dataset', args.dataset).name}",
     )
     print(f"[tune] best trial={study.best_trial.number}", flush=True)
     print(f"[tune] best value={study.best_value:.6f}", flush=True)

@@ -147,6 +147,20 @@ class Predictor:
 
     @torch.no_grad()
     def predict(self, samples):
-        """Pass public inference samples directly to the reconstructed model."""
+        """Return the model's public prediction contract on the CPU."""
         self.model.eval()
-        return self.model.predict(samples)
+        prediction = self.model.predict(samples)
+
+        if not isinstance(prediction, dict):
+            raise TypeError("Model predict() must return a dictionary.")
+        if "trajectories" not in prediction:
+            raise KeyError("Model prediction is missing trajectories.")
+        if "track_ids" not in prediction:
+            raise KeyError("Model prediction is missing track_ids.")
+
+        prediction = dict(prediction)
+        for key in ("trajectories", "probabilities", "covariances"):
+            value = prediction.get(key)
+            if torch.is_tensor(value):
+                prediction[key] = value.detach().cpu()
+        return prediction

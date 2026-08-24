@@ -226,13 +226,14 @@ def _apply_component_params(config, component_type, parameter_component):
     )
 
 
-def save_tuned_params(study, tuning_parameters, tuned_params_dir):
+def save_tuned_params(study, tuning_parameters, tuned_params_dir, output_name):
     """Save only the best parameter overrides from an in-memory study.
 
     Args:
         study: Completed Optuna study.
         tuning_parameters (Iterable[TuningParameter]): Active search space.
         tuned_params_dir (str or Path): Root directory for reusable tuned YAML.
+        output_name (str): Tuned-parameter filename without its YAML suffix.
 
     Returns:
         Path: Written tuned-parameter YAML path.
@@ -253,7 +254,7 @@ def save_tuned_params(study, tuning_parameters, tuned_params_dir):
         )
         component["params"][parameter.param_name] = value
 
-    output_path = tuned_params_dir / f"{study.study_name}.yaml"
+    output_path = tuned_params_dir / f"{output_name}.yaml"
     with output_path.open("w") as file:
         yaml.safe_dump({"components": components}, file, sort_keys=False)
     return output_path

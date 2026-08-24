@@ -74,146 +74,34 @@ def build_parser():
         ),
     )
 
-    parser.add_argument(
-        "--dataset",
-        required=True,
-        choices=list_component_names("dataset"),
-        help="Dataset component name.",
-    )
+    parser.add_argument("--dataset", required=True, choices=list_component_names("dataset"), help="Dataset component name.")
     parser.add_argument("--data_path", required=True, help="Dataset root path.")
     parser.add_argument("--val_split", default=None, help="Validation split. Omit to train without validation.")
     parser.add_argument("--train_fraction", type=float, default=1.0)
     parser.add_argument("--val_fraction", type=float, default=1.0)
     parser.add_argument("--dataset_seed", type=int, default=42)
-    parser.add_argument(
-        "--obs_len",
-        type=str,
-        default=None,
-        help="Observation length as points (8) or duration (3.2s).",
-    )
-    parser.add_argument(
-        "--pred_len",
-        type=str,
-        default=None,
-        help="Prediction length as points (12) or duration (4.8s).",
-    )
+    parser.add_argument("--obs_len", type=str, default=None, help="Observation length as points (8) or duration (3.2s).")
+    parser.add_argument("--pred_len", type=str, default=None, help="Prediction length as points (12) or duration (4.8s).")
     parser.add_argument("--min_obs_len", type=str, default=None)
     parser.add_argument("--min_pred_len", type=str, default=None)
-
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--eval_every", type=int, default=1)
     parser.add_argument("--save_dir", default="checkpoints")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-
-    parser.add_argument(
-        "--model",
-        dest="model",
-        default=DEFAULT_COMPONENTS["model"],
-        choices=list_component_names("model"),
-        help=f"Model component name (default: {DEFAULT_COMPONENTS['model']}).",
-    )
-    parser.add_argument(
-        "--trainer",
-        default=DEFAULT_COMPONENTS["trainer"],
-        choices=["auto", *list_component_names("trainer")],
-        help="Training strategy component (default: selected by the model).",
-    )
-    parser.add_argument(
-        "--dataloader",
-        dest="dataloader",
-        default=DEFAULT_COMPONENTS["dataloader"],
-        choices=list_component_names("dataloader"),
-        help=f"Dataloader component name (default: {DEFAULT_COMPONENTS['dataloader']}).",
-    )
-    parser.add_argument(
-        "--head",
-        default=DEFAULT_COMPONENTS["head"],
-        choices=["auto", "none", *list_component_names("head")],
-        help=f"Prediction head name (default: {DEFAULT_COMPONENTS['head']}).",
-    )
-    parser.add_argument(
-        "--loss",
-        dest="loss",
-        default=DEFAULT_COMPONENTS["loss"],
-        choices=["auto", "none", *list_component_names("loss")],
-        help=f"Loss component name (default: {DEFAULT_COMPONENTS['loss']}).",
-    )
-    parser.add_argument(
-        "--optimizer",
-        dest="optimizer",
-        default=DEFAULT_COMPONENTS["optimizer"],
-        choices=["none", *list_component_names("optimizer")],
-        help=f"Optimizer component name (default: {DEFAULT_COMPONENTS['optimizer']}).",
-    )
-    parser.add_argument(
-        "--preprocessor",
-        default=DEFAULT_COMPONENTS["preprocessor"],
-        choices=["none", *list_component_names("preprocessor")],
-        help=f"Preprocessor component name (default: {DEFAULT_COMPONENTS['preprocessor']}).",
-    )
-    parser.add_argument(
-        "--postprocessor",
-        default=DEFAULT_COMPONENTS["postprocessor"],
-        choices=["none", *list_component_names("postprocessor")],
-        help=f"Postprocessor component name (default: {DEFAULT_COMPONENTS['postprocessor']}).",
-    )
-    parser.add_argument(
-        "--scheduler",
-        default=DEFAULT_COMPONENTS["scheduler"],
-        choices=["none", *list_component_names("scheduler")],
-        help=f"Scheduler component name (default: {DEFAULT_COMPONENTS['scheduler']}).",
-    )
-    parser.add_argument(
-        "--trajectory_encoder",
-        default=DEFAULT_COMPONENTS["trajectory_encoder"],
-        choices=[
-            "auto",
-            "none",
-            *list_component_names("trajectory_encoder"),
-        ],
-        help=(
-            "Trajectory-history encoder component name "
-            f"(default: {DEFAULT_COMPONENTS['trajectory_encoder']})."
-        ),
-    )
-    parser.add_argument(
-        "--map_preprocessor",
-        default=DEFAULT_COMPONENTS["map_preprocessor"],
-        choices=["none", *list_component_names("map_preprocessor")],
-        help=f"Map preprocessor component name (default: {DEFAULT_COMPONENTS['map_preprocessor']}).",
-    )
-    parser.add_argument(
-        "--map_encoder",
-        default=DEFAULT_COMPONENTS["map_encoder"],
-        choices=["none", *list_component_names("map_encoder")],
-        help=f"Map encoder component name (default: {DEFAULT_COMPONENTS['map_encoder']}).",
-    )
-    parser.add_argument(
-        "--interaction_preprocessor",
-        default=DEFAULT_COMPONENTS["interaction_preprocessor"],
-        choices=[
-            "auto",
-            "none",
-            *list_component_names("interaction_preprocessor"),
-        ],
-        help=(
-            "Interaction preprocessor component name "
-            f"(default: {DEFAULT_COMPONENTS['interaction_preprocessor']})."
-        ),
-    )
-    parser.add_argument(
-        "--interaction_encoder",
-        default=DEFAULT_COMPONENTS["interaction_encoder"],
-        choices=[
-            "auto",
-            "none",
-            *list_component_names("interaction_encoder"),
-        ],
-        help=(
-            "Interaction encoder component name "
-            f"(default: {DEFAULT_COMPONENTS['interaction_encoder']})."
-        ),
-    )
+    parser.add_argument("--model", dest="model", default=DEFAULT_COMPONENTS["model"], choices=list_component_names("model"), help=f"Model component name (default: {DEFAULT_COMPONENTS['model']}).")
+    parser.add_argument("--trainer", default=DEFAULT_COMPONENTS["trainer"], choices=["auto", *list_component_names("trainer")], help="Training strategy component (default: selected by the model).")
+    parser.add_argument("--dataloader", dest="dataloader", default=DEFAULT_COMPONENTS["dataloader"], choices=list_component_names("dataloader"), help=f"Dataloader component name (default: {DEFAULT_COMPONENTS['dataloader']}).")
+    parser.add_argument("--head", default=DEFAULT_COMPONENTS["head"], choices=["auto", "none", *list_component_names("head")], help=f"Prediction head name (default: {DEFAULT_COMPONENTS['head']}).")
+    parser.add_argument("--loss", dest="loss", default=DEFAULT_COMPONENTS["loss"], choices=["auto", "none", *list_component_names("loss")], help=f"Loss component name (default: {DEFAULT_COMPONENTS['loss']}).")
+    parser.add_argument("--optimizer", dest="optimizer", default=DEFAULT_COMPONENTS["optimizer"], choices=["none", *list_component_names("optimizer")], help=f"Optimizer component name (default: {DEFAULT_COMPONENTS['optimizer']}).")
+    parser.add_argument("--preprocessor", default=DEFAULT_COMPONENTS["preprocessor"], choices=["none", *list_component_names("preprocessor")], help=f"Preprocessor component name (default: {DEFAULT_COMPONENTS['preprocessor']}).")
+    parser.add_argument("--postprocessor", default=DEFAULT_COMPONENTS["postprocessor"], choices=["none", *list_component_names("postprocessor")], help=f"Postprocessor component name (default: {DEFAULT_COMPONENTS['postprocessor']}).")
+    parser.add_argument("--scheduler", default=DEFAULT_COMPONENTS["scheduler"], choices=["none", *list_component_names("scheduler")], help=f"Scheduler component name (default: {DEFAULT_COMPONENTS['scheduler']}).")
+    parser.add_argument("--trajectory_encoder", default=DEFAULT_COMPONENTS["trajectory_encoder"], choices=["auto", "none", *list_component_names("trajectory_encoder")], help=f"Trajectory-history encoder component name (default: {DEFAULT_COMPONENTS['trajectory_encoder']}).")
+    parser.add_argument("--map_preprocessor", default=DEFAULT_COMPONENTS["map_preprocessor"], choices=["none", *list_component_names("map_preprocessor")], help=f"Map preprocessor component name (default: {DEFAULT_COMPONENTS['map_preprocessor']}).")
+    parser.add_argument("--map_encoder", default=DEFAULT_COMPONENTS["map_encoder"], choices=["none", *list_component_names("map_encoder")], help=f"Map encoder component name (default: {DEFAULT_COMPONENTS['map_encoder']}).")
+    parser.add_argument("--interaction_preprocessor", default=DEFAULT_COMPONENTS["interaction_preprocessor"], choices=["auto", "none", *list_component_names("interaction_preprocessor")], help=f"Interaction preprocessor component name (default: {DEFAULT_COMPONENTS['interaction_preprocessor']}).")
+    parser.add_argument("--interaction_encoder", default=DEFAULT_COMPONENTS["interaction_encoder"], choices=["auto", "none", *list_component_names("interaction_encoder")], help=f"Interaction encoder component name (default: {DEFAULT_COMPONENTS['interaction_encoder']}).")
 
     return parser
 
