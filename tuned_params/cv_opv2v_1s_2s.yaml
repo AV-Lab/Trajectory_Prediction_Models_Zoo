@@ -1,5 +1,0 @@
-components:
-  model:
-    name: constant_velocity
-    params:
-      velocity_estimator: last

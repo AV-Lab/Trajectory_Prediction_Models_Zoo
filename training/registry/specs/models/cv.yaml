@@ -1,26 +1,18 @@
 component_type: model
 name: constant_velocity
 aliases: [cv]
-class_path: models.physical.kinematic.constant_velocity.ConstantVelocityModel
-description: Parameter-free 2D constant-velocity trajectory baseline.
+class_path: models.physical.kinematic.cv.ConstantVelocityModel
+description: Extrapolate motion using the final observed displacement.
 
 params:
   obs_len: {type: int, required: true}
   pred_len: {type: int, required: true}
   input_dim: {type: int, default: 2}
-  velocity_estimator:
-    type: str
-    default: last
-    choices: [last, average]
-    description: Use the final displacement or the mean observed displacement.
-    tuning:
-      distribution: categorical
-      choices: [last, average]
 
 contracts:
   training_input: "not trainable; preprocess accepts a track-layout loader batch"
-  inference_input: "one observed trajectory [T,2] or a collection [N,T,2]/list[[T_i,2]]"
-  output: "absolute deterministic trajectory [N,pred_len,2]"
+  inference_input: "one observed trajectory [T,D] or a collection [N,T,D]/list[[T_i,D]]"
+  output: "absolute deterministic trajectory [N,pred_len,D]"
 
 compatibility:
   dataloaders: [track]

@@ -40,6 +40,7 @@ def build_args(argv=None):
     parser.add_argument("--pred_len", type=str)
     parser.add_argument("--min_obs_len", type=str)
     parser.add_argument("--min_pred_len", type=str)
+    parser.add_argument("--sliding_window", type=int, default=1)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--viz_mode", default="trajectory", choices=sorted(VIZ_MODES))
     args = parser.parse_args(argv)
@@ -58,6 +59,8 @@ def build_args(argv=None):
             print("The parameter file is ignored when loading a checkpoint.")
     elif args.obs_len is None or args.pred_len is None:
         parser.error("--obs_len and --pred_len are required with --model.")
+    if args.sliding_window < 1:
+        parser.error("--sliding_window must be at least 1.")
     return args
 
 
@@ -115,7 +118,7 @@ def main(argv=None):
         pred_len=pred_len,
         min_obs_len=min_obs_len,
         min_pred_len=min_pred_len,
-        sliding_window=1,
+        sliding_window=args.sliding_window,
         load_map=_load_map_for_mode(args.viz_mode),
         load_lidar=_load_lidar_for_mode(args.viz_mode),
         viz_mode=args.viz_mode,
