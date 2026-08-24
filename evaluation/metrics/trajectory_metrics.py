@@ -32,7 +32,9 @@ class TrajectoryMetricsAccumulator:
         self.num_multimodal_points = 0
 
     def update(self, prediction, target, mask=None):
-        trajectories, scores, is_multimodal = self._prediction_parts(prediction)
+        trajectories, probabilities, is_multimodal = self._prediction_parts(
+            prediction
+        )
         if trajectories.numel() == 0:
             return
 
@@ -86,7 +88,7 @@ class TrajectoryMetricsAccumulator:
         deterministic = prediction.get("pred_traj")
         if deterministic is None:
             selected_modes = self._selected_modes(
-                scores,
+                probabilities,
                 valid,
                 distances.size(1),
             )
@@ -165,14 +167,16 @@ class TrajectoryMetricsAccumulator:
         return trajectories, probabilities, trajectories.size(-3) > 1
 
     @staticmethod
-    def _selected_modes(scores, valid, num_modes):
-        if scores is None:
+    def _selected_modes(probabilities, valid, num_modes):
+        if probabilities is None:
             return torch.zeros(
                 int(valid.sum()),
                 dtype=torch.long,
                 device=valid.device,
             )
-        scores = scores[valid]
-        if scores.size(-1) != num_modes:
-            raise ValueError("Prediction scores must match the trajectory mode count.")
-        return scores.argmax(dim=-1)
+        probabilities = probabilities[valid]
+        if probabilities.size(-1) != num_modes:
+            raise ValueError(
+                "Prediction probabilities must match the trajectory mode count."
+            )
+        return probabilities.argmax(dim=-1)

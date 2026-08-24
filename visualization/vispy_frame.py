@@ -672,8 +672,6 @@ class FrameDataBuilder:
         segments = []
         last_idx = min(len(pred), len(covariances)) - 1
         for idx in range(last_idx + 1):
-            if idx != last_idx and idx % 3 != 0:
-                continue
             segments.extend(_ellipse_segments(pred[idx, :2], covariances[idx], self._cov_z()))
         return segments
 
