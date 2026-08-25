@@ -41,6 +41,7 @@ def build_args(argv=None):
     parser.add_argument("--min_obs_len", type=str)
     parser.add_argument("--min_pred_len", type=str)
     parser.add_argument("--sliding_window", type=int, default=1)
+    parser.add_argument("--num_modes", type=int)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--viz_mode", default="trajectory", choices=sorted(VIZ_MODES))
     args = parser.parse_args(argv)
@@ -59,6 +60,10 @@ def build_args(argv=None):
             print("The parameter file is ignored when loading a checkpoint.")
     elif args.obs_len is None or args.pred_len is None:
         parser.error("--obs_len and --pred_len are required with --model.")
+    if args.model is not None and args.num_modes is not None:
+        parser.error("--num_modes is only valid with --checkpoint_path.")
+    if args.num_modes is not None and args.num_modes <= 0:
+        parser.error("--num_modes must be positive.")
     if args.sliding_window < 1:
         parser.error("--sliding_window must be at least 1.")
     return args
@@ -84,7 +89,11 @@ def main(argv=None):
     )
 
     if args.checkpoint_path is not None:
-        predictor = Predictor.from_checkpoint(args.checkpoint_path, device=args.device)
+        predictor = Predictor.from_checkpoint(
+            args.checkpoint_path,
+            device=args.device,
+            num_modes=args.num_modes,
+        )
     else:
         predictor = Predictor.from_config(
             model_name=args.model,

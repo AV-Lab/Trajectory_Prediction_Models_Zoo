@@ -27,6 +27,11 @@ class TranslationPostprocessor:
             dtype=prediction.dtype,
             device=prediction.device,
         )
+        if anchor.dim() < 1 or anchor.size(-1) != prediction.size(-1):
+            raise ValueError(
+                "last_position must have the same coordinate dimension as "
+                "the prediction."
+            )
         if anchor.dim() == 1:
             anchor = anchor.unsqueeze(0)
         while anchor.dim() < prediction.dim():

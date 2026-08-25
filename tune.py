@@ -9,9 +9,11 @@ from train import (
 )
 from training.config import (
     build_config,
+    coerce_component_params,
     parse_component_param_args,
+    resolve_dataset_sample_fps,
 )
-from evaluation import build_config_evaluation
+from predictor import Predictor
 from training.registry import fetch_component
 from tuning.objective import TuningObjective
 from tuning.tuning_parameters import (
@@ -20,7 +22,7 @@ from tuning.tuning_parameters import (
 )
 
 
-OBJECTIVES = ("ADE", "FDE", "minADE", "minFDE", "ECE", "MSNE")
+OBJECTIVES = ("ADE", "FDE", "ADE_MSNE", "FDE_MSNE")
 
 
 def build_parser():
@@ -36,14 +38,10 @@ def build_parser():
     parser = build_training_parser()
     parser.description = "Tune a TrajZoo predictor with Optuna."
     parser.add_argument("--trials", type=int, default=20)
-    parser.add_argument("--objective", choices=OBJECTIVES, default="ADE", help="Metric minimized by Optuna; MSNE minimizes ADE + msne_weight * abs(MSNE - 1).")
-    parser.add_argument("--msne_weight", type=float, default=1.0, help="Calibration weight used only by the combined MSNE objective.")
+    parser.add_argument("--objective", choices=OBJECTIVES, default="ADE")
+    parser.add_argument("--calibration_weight", type=float, default=1.0)
     parser.add_argument("--tuned_params_dir", default="tuned_params")
     parser.add_argument("--sampler_seed", type=int, default=42)
-    parser.add_argument("--evaluation_batch_size", type=int, default=32)
-    parser.add_argument("--evaluation_num_workers", type=int, default=4)
-    parser.add_argument("--eval_protocol", choices=["standard", "online"], default="standard")
-    parser.add_argument("--evaluation_sliding_window", type=int, default=1)
     return parser
 
 
@@ -65,14 +63,8 @@ def parse_args(argv=None):
         parser.error("--val_split is required for tuning.")
     if args.trials <= 0:
         parser.error("--trials must be positive.")
-    if args.evaluation_batch_size <= 0:
-        parser.error("--evaluation_batch_size must be positive.")
-    if args.evaluation_num_workers < 0:
-        parser.error("--evaluation_num_workers must be nonnegative.")
-    if args.evaluation_sliding_window < 1:
-        parser.error("--evaluation_sliding_window must be at least 1.")
-    if args.msne_weight < 0.0:
-        parser.error("--msne_weight must be nonnegative.")
+    if args.calibration_weight < 0.0:
+        parser.error("--calibration_weight must be nonnegative.")
     return args, raw_component_params
 
 
@@ -114,8 +106,14 @@ def main(argv=None):
     )
 
     objective_name = args.objective
-    if args.objective.upper() == "MSNE":
-        objective_name = f"ADE + {args.msne_weight:g} * abs(MSNE - 1)"
+    if args.objective == "ADE_MSNE":
+        objective_name = (
+            f"ADE + {args.calibration_weight:g} * abs(MSNE - 1)"
+        )
+    elif args.objective == "FDE_MSNE":
+        objective_name = (
+            f"FDE + {args.calibration_weight:g} * abs(MSNE - 1)"
+        )
     print(
         f"[tune] model={model_spec.name} dataset={args.dataset} "
         f"trials={args.trials} objective={objective_name} direction=minimize",
@@ -126,7 +124,31 @@ def main(argv=None):
         + ", ".join(item.qualified_name for item in tuning_parameters),
         flush=True,
     )
-    study.optimize(objective, n_trials=args.trials)
+    study.optimize(
+        objective,
+        n_trials=args.trials,
+        catch=(Exception,),
+    )
+
+    completed_trials = [
+        trial
+        for trial in study.trials
+        if trial.state == optuna.trial.TrialState.COMPLETE
+    ]
+    failed_trials = [
+        trial
+        for trial in study.trials
+        if trial.state == optuna.trial.TrialState.FAIL
+    ]
+    if not completed_trials:
+        raise RuntimeError(
+            "Every tuning trial failed; no tuned parameters can be saved."
+        )
+    print(
+        f"[tune] completed trials={len(completed_trials)} "
+        f"failed trials={len(failed_trials)}",
+        flush=True,
+    )
 
     tuned_params_path = save_tuned_params(
         study=study,
@@ -144,29 +166,30 @@ def _build_base_config(args, raw_component_params, model_trainable):
     if model_trainable:
         return build_config(args, raw_component_params, DEFAULT_COMPONENTS)
 
-    evaluation_params = {
-        name: raw_component_params.get(name, {})
-        for name in ("model", "dataset", "dataloader")
-    }
-    return build_config_evaluation(
+    dataset_params = coerce_component_params(
+        "dataset", args.dataset, raw_component_params.get("dataset", {})
+    )
+    sample_fps = resolve_dataset_sample_fps(
+        fetch_component("dataset", args.dataset), dataset_params
+    )
+    model_params = coerce_component_params(
+        "model", args.model, raw_component_params.get("model", {})
+    )
+    predictor = Predictor.from_config(
         model_name=args.model,
-        dataset_name=args.dataset,
-        dataloader_name=args.dataloader,
-        data_path=args.data_path,
-        split=args.val_split,
         obs_len=args.obs_len,
         pred_len=args.pred_len,
-        component_params=evaluation_params,
+        params=model_params,
+        device=args.device,
+        fps=sample_fps,
     )
+    return predictor.config
 
 
 def _selected_component_configs(config, model_trainable):
     """Return selected non-dataset components eligible for tuning."""
     if not model_trainable:
-        return {
-            "model": config["model"],
-            "dataloader": config["dataloader"],
-        }
+        return {"model": config["model"]}
     return {
         component_type: config.get(component_type)
         for component_type in DEFAULT_COMPONENTS

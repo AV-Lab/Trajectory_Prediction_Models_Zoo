@@ -94,20 +94,27 @@ class Predictor:
         predictor.model = model
         predictor.config = config
         predictor.device = device
+        predictor.num_modes = None
         return predictor
 
     @classmethod
-    def from_checkpoint(cls, checkpoint_path, device="cpu"):
+    def from_checkpoint(cls, checkpoint_path, device="cpu", num_modes=None):
         """Reconstruct a trained model from a TrajZoo checkpoint.
 
         Args:
             checkpoint_path (str or Path): Checkpoint containing the resolved
                 configuration and model state.
             device (str or torch.device): Runtime prediction device.
+            num_modes (int or None): Number of highest-probability modes to
+                retain from a multimodal checkpoint prediction. None retains
+                every mode produced by the model.
 
         Returns:
             Predictor: Reconstructed predictor ready for ``predict()``.
         """
+        if num_modes is not None and num_modes <= 0:
+            raise ValueError("num_modes must be positive.")
+
         device = torch.device(device)
         try:
             checkpoint = torch.load(checkpoint_path, map_location=device)
@@ -134,6 +141,7 @@ class Predictor:
         predictor.model = model
         predictor.config = config
         predictor.device = device
+        predictor.num_modes = num_modes
         return predictor
 
     @staticmethod
@@ -163,4 +171,76 @@ class Predictor:
             value = prediction.get(key)
             if torch.is_tensor(value):
                 prediction[key] = value.detach().cpu()
+        return self._select_prediction_modes(prediction)
+
+    def _select_prediction_modes(self, prediction):
+        """Apply checkpoint-time mode selection to a prediction.
+
+        Args:
+            prediction (dict): CPU prediction containing trajectories and,
+                for multimodal output, aligned probabilities and optional
+                covariances.
+
+        Returns:
+            dict: Prediction with the requested highest-probability modes.
+        """
+        trajectories = prediction["trajectories"]
+        if not torch.is_tensor(trajectories) or trajectories.dim() != 4:
+            raise ValueError("Prediction trajectories must have shape [N,K,T,D].")
+
+        available_modes = trajectories.size(1)
+        if available_modes == 1:
+            if self.num_modes is not None and self.num_modes > 1:
+                raise ValueError(
+                    "num_modes cannot exceed the model's single output mode."
+                )
+            return prediction
+
+        probabilities = prediction.get("probabilities")
+        if not torch.is_tensor(probabilities):
+            raise ValueError("Multimodal predictions must provide probabilities.")
+        if probabilities.shape != trajectories.shape[:2]:
+            raise ValueError("Prediction probabilities must have shape [N,K].")
+
+        if self.num_modes is None or self.num_modes == available_modes:
+            return prediction
+        if self.num_modes > available_modes:
+            raise ValueError(
+                f"num_modes={self.num_modes} exceeds the {available_modes} "
+                "modes produced by the checkpoint."
+            )
+
+        mode_indices = probabilities.topk(self.num_modes, dim=1).indices
+        trajectory_indices = mode_indices[:, :, None, None].expand(
+            -1, -1, trajectories.size(2), trajectories.size(3)
+        )
+        prediction["trajectories"] = trajectories.gather(1, trajectory_indices)
+
+        selected_probabilities = probabilities.gather(1, mode_indices)
+        probability_sum = selected_probabilities.sum(dim=1, keepdim=True)
+        if torch.any(probability_sum <= 0):
+            raise ValueError("Selected mode probabilities must have a positive sum.")
+        prediction["probabilities"] = selected_probabilities / probability_sum
+
+        covariances = prediction.get("covariances")
+        if covariances is not None:
+            if not torch.is_tensor(covariances) or covariances.dim() != 5:
+                raise ValueError(
+                    "Prediction covariances must have shape [N,K,T,2,2]."
+                )
+            if covariances.shape[:2] != trajectories.shape[:2]:
+                raise ValueError(
+                    "Prediction covariances must align with trajectories."
+                )
+            covariance_indices = mode_indices[:, :, None, None, None].expand(
+                -1,
+                -1,
+                covariances.size(2),
+                covariances.size(3),
+                covariances.size(4),
+            )
+            prediction["covariances"] = covariances.gather(
+                1, covariance_indices
+            )
+
         return prediction

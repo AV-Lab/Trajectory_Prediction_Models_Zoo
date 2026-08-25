@@ -5,35 +5,12 @@ import torch
 
 
 class AbsolutePostprocessor:
-    """
-    Convert model outputs from displacement space into absolute future
-    trajectories.
+    """Reconstruct absolute position distributions from displacement distributions.
 
-    Single responsibility: this postprocessor performs only the coordinate
-    transform. It reconstructs absolute positions for the mean-position channels
-    by cumulative sum from the last observed position, and leaves every other
-    value untouched. It does not read, produce, or interpret confidences, mode
-    probabilities, or uncertainty parameters; those are the model's
-    responsibility. It is the symmetric counterpart of the displacement
-    preprocessor: the preprocessor turns absolute positions into displacements,
-    this turns displacements back into absolute positions.
-
-    Accepts (process):
-        pred: Either
-            - a tensor [..., T, C] with C >= 2, where channels 0:2 are the mean
-              displacement and channels 2: are uncertainty channels; or
-            - a dict with "pred_trajs" ([..., K, T, 2]) plus any other keys
-              (e.g. "confidences").
-        last_position ([N, 2] or [2]): The last observed absolute position, one
-            per agent, broadcast across time and modes.
-
-    Returns:
-        The same structure as the input, with coordinates converted to absolute:
-            - tensor in -> tensor out of the same shape [..., T, C]; channels 0:2
-              are converted to absolute positions, channels 2: are left
-              untouched.
-            - dict in -> dict out; "pred_trajs" is converted to absolute, and all
-              other keys are passed through unchanged.
+    The coordinate dimension is inferred from ``last_position``. Any trailing
+    prediction channels are returned unchanged. For dictionary inputs,
+    optional per-step displacement ``covariances`` are cumulatively summed
+    under the independent-increment assumption.
     """
 
     def process(self, pred, last_position):
@@ -41,34 +18,48 @@ class AbsolutePostprocessor:
         Convert model outputs into absolute future trajectories.
 
         Args:
-            pred (torch.Tensor or dict): A tensor [..., T, C] (C >= 2; channels
-                0:2 are the mean displacement, channels 2: are uncertainty
-                channels), or a dict with "pred_trajs" plus any other keys.
+            pred (torch.Tensor or dict): A tensor ``[..., T, C]`` whose first
+                ``D`` channels are displacements, or a dictionary containing
+                ``pred_trajs`` and optional displacement ``covariances`` with
+                shape ``[..., T, D, D]``. ``D`` is inferred from
+                ``last_position``.
             last_position (torch.Tensor or Sequence): The last observed absolute
-                position, [N, 2] or [2], one per agent, broadcast across time and
-                modes.
+                position, ``[N, D]`` or ``[D]``, broadcast across time and modes.
 
         Returns:
             torch.Tensor or dict: The same structure as the input, with
-                coordinates converted to absolute. For a tensor, channels 0:2 are
-                made absolute and channels 2: are untouched. For a dict,
-                "pred_trajs" is made absolute and all other keys are passed
-                through unchanged.
+                coordinates converted to absolute and optional displacement
+                covariances converted to positional covariances. Other fields
+                are unchanged.
         """
         if isinstance(pred, dict):
             processed = dict(pred)
             processed["pred_trajs"] = self.process(pred["pred_trajs"], last_position)
+            if pred.get("covariances") is not None:
+                processed["covariances"] = self._to_position_covariances(
+                    pred["covariances"],
+                    processed["pred_trajs"],
+                    last_position,
+                )
             return processed
 
         if not isinstance(pred, torch.Tensor):
-            pred = torch.tensor(pred, dtype=torch.float32)
+            pred = torch.as_tensor(pred, dtype=torch.float32)
 
-        coords = pred[..., :2]
+        anchor = torch.as_tensor(last_position)
+        if anchor.dim() < 1 or anchor.size(-1) < 1:
+            raise ValueError("last_position must have shape [D] or [N, D].")
+        dimension = anchor.size(-1)
+        if pred.size(-1) < dimension:
+            raise ValueError(
+                "Prediction has fewer channels than the coordinate dimension."
+            )
+
+        coords = pred[..., :dimension]
         absolute_coords = self._to_absolute(coords, last_position)
 
-        # Preserve any uncertainty channels beyond the first two, untouched.
-        if pred.shape[-1] > 2:
-            return torch.cat([absolute_coords, pred[..., 2:]], dim=-1)
+        if pred.shape[-1] > dimension:
+            return torch.cat([absolute_coords, pred[..., dimension:]], dim=-1)
         return absolute_coords
 
     @staticmethod
@@ -78,13 +69,12 @@ class AbsolutePostprocessor:
         the last observed position.
 
         Args:
-            coords (torch.Tensor): Mean displacements [..., T, 2].
+            coords (torch.Tensor): Mean displacements ``[..., T, D]``.
             last_position (torch.Tensor or Sequence): Last observed absolute
-                position, [N, 2] or [2], one per agent, broadcast across time and
-                modes.
+                position, ``[N, D]`` or ``[D]``, broadcast across time and modes.
 
         Returns:
-            torch.Tensor: Absolute positions [..., T, 2].
+            torch.Tensor: Absolute positions ``[..., T, D]``.
         """
         if not isinstance(last_position, torch.Tensor):
             last_position = torch.tensor(
@@ -102,3 +92,32 @@ class AbsolutePostprocessor:
             base_position = base_position.unsqueeze(-2)
 
         return base_position + torch.cumsum(coords, dim=-2)
+
+    @staticmethod
+    def _to_position_covariances(covariances, trajectories, last_position):
+        """Accumulate independent displacement covariances over time.
+
+        Args:
+            covariances (torch.Tensor or Sequence): Displacement covariances
+                shaped ``[..., T, D, D]``.
+            trajectories (torch.Tensor): Aligned absolute trajectories shaped
+                ``[..., T, D]``.
+            last_position (torch.Tensor or Sequence): Absolute anchor used to
+                determine the coordinate dimension.
+
+        Returns:
+            torch.Tensor: Positional covariances shaped ``[..., T, D, D]``.
+        """
+        covariances = torch.as_tensor(
+            covariances,
+            dtype=trajectories.dtype,
+            device=trajectories.device,
+        )
+        dimension = torch.as_tensor(last_position).size(-1)
+        expected_shape = trajectories.shape[:-1] + (dimension, dimension)
+        if covariances.shape != expected_shape:
+            raise ValueError(
+                "covariances must align with pred_trajs and have shape "
+                "[..., T, D, D]."
+            )
+        return torch.cumsum(covariances, dim=-3)

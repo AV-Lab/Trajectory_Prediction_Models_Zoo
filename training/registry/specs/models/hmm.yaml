@@ -30,13 +30,13 @@ params:
 contracts:
   training_input: "complete track-layout trajectories fitted offline with EM"
   inference_input: "one observed trajectory [T,2] or a collection [N,T,2]/list[[T_i,2]]"
-  output: "one Gaussian trajectory mode plus decoded and marginal hidden-state diagnostics"
+  output: "trajectories [N,1,pred_len,2], covariances [N,1,pred_len,2,2], probabilities None, and track_ids"
 
 compatibility:
   trainers: [offline]
   dataloaders: [track]
-  preprocessors: []
-  postprocessors: []
+  preprocessors: [displacement]
+  postprocessors: [trajectory]
   heads: []
   losses: []
   map:
@@ -53,4 +53,6 @@ metadata:
   training_strategy: offline
   default_trainer: offline
   composition:
-    components: {}
+    components:
+      preprocessor: preprocessor
+      postprocessor: postprocessor

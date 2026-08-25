@@ -11,16 +11,23 @@ params:
   smooth_kernel:
     type: str
     default: rbf
-    choices: [rbf, matern]
+    choices: [rbf, matern, rational_quadratic]
+    tuning:
+      distribution: categorical
+      choices: [rbf, matern, rational_quadratic]
     description: Smooth nonlinear temporal kernel added to the linear kernel.
   matern_nu:
     type: float
     default: 1.5
     choices: [0.5, 1.5, 2.5]
+    tuning:
+      distribution: categorical
+      choices: [0.5, 1.5, 2.5]
   task_rank:
-    type: any
-    default: null
-    description: Coregionalization rank; null uses input_dim.
+    type: int
+    default: 2
+    choices: [2]
+    description: Fixed full-rank coregionalization for two-dimensional trajectories.
   initial_lengthscale: {type: float, default: 2.0}
   initial_noise:
     type: float
@@ -31,7 +38,7 @@ params:
 contracts:
   training_input: "complete track-layout trajectories"
   inference_input: "one observed trajectory [T,D] or a collection [N,T,D]/list[[T_i,D]]"
-  output: "one latent Gaussian trajectory mode with per-step [D,D] covariance"
+  output: "trajectories [N,1,pred_len,D], covariances [N,1,pred_len,D,D], probabilities None, and track_ids"
 
 compatibility:
   dataloaders: [track]

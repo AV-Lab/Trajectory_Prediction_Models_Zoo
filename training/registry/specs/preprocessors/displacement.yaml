@@ -7,8 +7,8 @@ description: Transforms one agent's observed trajectory and optional future traj
 params: {}
 
 contracts:
-  input: "process(past_traj [P,2], current_state{center [2]} or None, future_traj [F,2] or None, obs_len, pred_len) for one agent; when current_state is None, past_traj already includes the current observation"
-  output: "always: obs_traj [obs_len,2], obs_disp [obs_len-1,2], obs_mask [obs_len], last_position [2]; when future_traj is provided: future_traj [pred_len,2], future_disp [pred_len,2], future_mask [pred_len]"
+  input: "process(past_traj [P,D], current_state{center [D]} or None, future_traj [F,D] or None, obs_len, pred_len) for one agent; when current_state is None, past_traj already includes the current observation"
+  output: "always: obs_traj [obs_len,D], obs_disp [obs_len-1,D], obs_mask [obs_len], last_position [D]; when future_traj is provided: future_traj [pred_len,D], future_disp [pred_len,D], future_mask [pred_len]"
 
 metadata:
   allow_extra_params: false

@@ -22,12 +22,20 @@ def _ground_truth(batch, pred_len):
         pred_len (int): Maximum evaluated prediction horizon.
 
     Returns:
-        tuple[Tensor, Tensor]: Future positions ``[N,T,2]`` and their Boolean
-            validity mask ``[N,T]``.
+        tuple: Future positions ``[N,T,2]``, Boolean mask ``[N,T]``, aligned
+            canonical categories, and optional native classes.
     """
     objects = batch["objects"]
     targets = torch.zeros(len(objects), pred_len, 2, dtype=torch.float32)
     masks = torch.zeros(len(objects), pred_len, dtype=torch.bool)
+    categories = [str(obj["agent_class"]) for obj in objects]
+    raw_classes = []
+    for obj in objects:
+        metadata = obj["metadata"]
+        raw_class = None
+        if metadata is not None and "raw_class" in metadata:
+            raw_class = metadata["raw_class"]
+        raw_classes.append(None if raw_class is None else str(raw_class))
 
     for index, obj in enumerate(objects):
         if not obj["target_agent"]:
@@ -38,7 +46,7 @@ def _ground_truth(batch, pred_len):
         length = min(future.size(0), pred_len)
         targets[index, :length] = future[:length]
         masks[index, :length] = True
-    return targets, masks
+    return targets, masks, categories, raw_classes
 
 
 def _progress(dataloader):
@@ -53,27 +61,34 @@ def _progress(dataloader):
 
 
 @torch.no_grad()
-def evaluate_metrics(predictor, dataloader, pred_len):
+def evaluate_metrics(predictor, dataloader, pred_len, sample_fps=None):
     """Evaluate trajectory accuracy and optional predictive uncertainty.
 
     Args:
         predictor (Predictor): Reconstructed prediction interface.
         dataloader: Iterable yielding the model's registered batch contract.
         pred_len (int): Maximum evaluated prediction horizon.
+        sample_fps (float or None): Dataset sampling frequency used to locate
+            the one-second prediction. When omitted, one-second calibration is
+            not computed.
 
     Returns:
         tuple[dict, UncertaintyMetricsAccumulator]: Computed metrics and the
             uncertainty accumulator used to optionally render calibration.
     """
     trajectory_metrics = TrajectoryMetricsAccumulator()
-    uncertainty_metrics = UncertaintyMetricsAccumulator()
+    uncertainty_metrics = UncertaintyMetricsAccumulator(sample_fps=sample_fps)
     num_batches = 0
 
     for batch in _progress(dataloader):
         prediction = predictor.predict(batch)
-        target, mask = _ground_truth(batch, pred_len)
-        trajectory_metrics.update(prediction, target, mask)
-        uncertainty_metrics.update(prediction, target, mask)
+        target, mask, categories, raw_classes = _ground_truth(batch, pred_len)
+        trajectory_metrics.update(
+            prediction, target, mask, categories, raw_classes
+        )
+        uncertainty_metrics.update(
+            prediction, target, mask, categories, raw_classes
+        )
         num_batches += 1
 
     if num_batches == 0:
@@ -83,6 +98,28 @@ def evaluate_metrics(predictor, dataloader, pred_len):
         "num_batches": num_batches,
         **trajectory_metrics.compute(),
         **uncertainty_metrics.compute(),
+    }
+    trajectory_categories = trajectory_metrics.compute_by_category()
+    uncertainty_categories = uncertainty_metrics.compute_by_category()
+    results["by_category"] = {
+        category: {
+            **trajectory_categories.get(category, {}),
+            **uncertainty_categories.get(category, {}),
+        }
+        for category in sorted(
+            set(trajectory_categories) | set(uncertainty_categories)
+        )
+    }
+    trajectory_raw_classes = trajectory_metrics.compute_by_raw_class()
+    uncertainty_raw_classes = uncertainty_metrics.compute_by_raw_class()
+    results["by_raw_class"] = {
+        raw_class: {
+            **trajectory_raw_classes.get(raw_class, {}),
+            **uncertainty_raw_classes.get(raw_class, {}),
+        }
+        for raw_class in sorted(
+            set(trajectory_raw_classes) | set(uncertainty_raw_classes)
+        )
     }
     if results["num_tracks"] == 0:
         raise ValueError("No valid future ground truth was found for evaluation.")

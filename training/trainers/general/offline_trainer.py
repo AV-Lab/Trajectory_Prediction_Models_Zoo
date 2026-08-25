@@ -56,8 +56,8 @@ class OfflineTrainer(BaseTrainer):
             device=device,
         )
 
-    def save_checkpoint(self, filename, training_summary):
-        """Save fitted model buffers and reconstruction configuration."""
+    def save_checkpoint(self, filename, offline_summary):
+        """Save fitted model buffers and offline fitting diagnostics."""
         checkpoint_path = os.path.join(self.save_dir, filename)
         torch.save(
             {
@@ -68,7 +68,7 @@ class OfflineTrainer(BaseTrainer):
                 "model_state_dict": self.model.state_dict(),
                 "optimizer_state_dict": None,
                 "scheduler_state_dict": None,
-                "offline_training": training_summary,
+                "offline_training": offline_summary,
             },
             checkpoint_path,
         )
@@ -81,7 +81,11 @@ class OfflineTrainer(BaseTrainer):
                 "OfflineTrainer requires model.fit_offline(dataloader)."
             )
 
-        summary = fit_method(train_loader)
+        training_summary = fit_method(train_loader)
+        if not isinstance(training_summary, dict):
+            raise TypeError("model.fit_offline() must return a dictionary.")
+
+        validation_summary = None
         if val_loader is not None:
             score_method = getattr(self.model, "score_offline", None)
             if not callable(score_method):
@@ -89,22 +93,19 @@ class OfflineTrainer(BaseTrainer):
                     "Offline validation requires "
                     "model.score_offline(dataloader)."
                 )
-            summary["validation_log_likelihood"] = score_method(val_loader)
+            validation_summary = score_method(val_loader)
+            if not isinstance(validation_summary, dict):
+                raise TypeError(
+                    "model.score_offline() must return a dictionary."
+                )
 
-        summary_method = getattr(self.model, "training_summary", None)
-        if callable(summary_method):
-            summary = summary_method()
+        summary = {
+            "training": training_summary,
+            "validation": validation_summary,
+        }
 
         self.save_checkpoint("best.pth", summary)
         self.save_checkpoint("last.pth", summary)
 
-        train_score = summary.get("training_log_likelihood")
-        val_score = summary.get("validation_log_likelihood")
-        message = (
-            "Offline fit: "
-            f"train_log_likelihood_per_step={train_score:.6f}"
-        )
-        if val_score is not None and torch.isfinite(torch.tensor(val_score)):
-            message += f", val_log_likelihood_per_step={val_score:.6f}"
-        print(message)
+        print("Offline fit complete.")
         return summary

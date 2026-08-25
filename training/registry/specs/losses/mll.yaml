@@ -4,10 +4,14 @@ aliases: []
 class_path: modules.losses.mll_loss.MLL
 description: Negative marginal log likelihood for a multitask GP.
 
-params: {}
+params:
+  jitter:
+    type: float
+    default: 1.0e-6
+    description: Positive diagonal stabilization used by Cholesky factorization.
 
 contracts:
-  prediction: "GPyTorch latent multitask distribution and Gaussian likelihood"
+  prediction: "dictionary containing latent_distribution and likelihood"
   output: "relative multitask trajectory target [B,T,D]"
 
 compatibility:

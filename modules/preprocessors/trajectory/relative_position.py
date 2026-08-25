@@ -33,15 +33,21 @@ class RelativePositionPreprocessor:
             observation["last_position"],
             pred_len,
         )
-        if future_out is None:
-            return None
         return {**observation, **future_out}
 
     @staticmethod
     def _build_observation(past, current, obs_len):
-        observation = past if current is None else torch.cat(
-            [past, current.unsqueeze(0)], dim=0
-        )
+        if current is None:
+            observation = past
+        else:
+            if past.dim() != 2:
+                raise ValueError("Past trajectory must have shape [T,D].")
+            if current.dim() != 1 or current.size(0) != past.size(-1):
+                raise ValueError(
+                    "Current center must have the same coordinate dimension "
+                    "as the past trajectory."
+                )
+            observation = torch.cat([past, current.unsqueeze(0)], dim=0)
         if observation.dim() != 2:
             raise ValueError("Observation must have shape [T,D].")
         if observation.size(0) < 2:

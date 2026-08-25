@@ -2,16 +2,16 @@ component_type: postprocessor
 name: trajectory
 aliases: []
 class_path: modules.postprocessors.absolute.AbsolutePostprocessor
-description: Converts model outputs into absolute future trajectories.
+description: Converts displacement means and optional covariances into absolute position distributions.
 
 params: {}
 
 contracts:
   input:
-    prediction: tensor_or_dict
+    prediction: "displacement tensor or dict with pred_trajs and optional covariances [...,T,D,D]"
     last_position: tensor
   output:
-    prediction: absolute_trajectory
+    prediction: "absolute trajectory with optional cumulative position covariance"
 
 compatibility:
   heads: [point, gaussian, bivariate_gaussian, gmm]

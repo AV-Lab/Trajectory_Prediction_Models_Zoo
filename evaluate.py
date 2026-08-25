@@ -64,6 +64,8 @@ def build_args(argv=None):
             print("The parameter file is ignored when loading a checkpoint.")
     elif args.obs_len is None or args.pred_len is None:
         parser.error("--obs_len and --pred_len are required with --model.")
+    if args.model is not None and args.num_modes is not None:
+        parser.error("--num_modes is only valid with --checkpoint_path.")
     if args.num_modes is not None and args.num_modes <= 0:
         parser.error("--num_modes must be positive.")
     if args.sliding_window < 1:
@@ -161,14 +163,33 @@ def print_metrics_summary(results):
     print(f"  tracks:   {results['num_tracks']}")
     print(f"  ADE:      {formatted(results['ade'])}")
     print(f"  FDE:      {formatted(results['fde'])}")
+    hit_rate = results.get("hit_rate")
+    if hit_rate is not None:
+        for threshold, value in hit_rate.items():
+            print(f"  HR@{threshold}:  {100.0 * value:.2f}%")
     if results["num_multimodal_tracks"]:
         prefix = "scene-min" if results.get("multimodal_selection") == "scene_joint" else "min"
         print(f"  {prefix}ADE:   {formatted(results['min_ade'])}")
         print(f"  {prefix}FDE:   {formatted(results['min_fde'])}")
+    if results["brier_min_ade"] is not None:
+        print(f"  Brier-minADE: {formatted(results['brier_min_ade'])}")
+        print(f"  Brier-minFDE: {formatted(results['brier_min_fde'])}")
     calibration = results.get("calibration")
     if calibration is not None:
-        print(f"  ECE:      {formatted(calibration['ece'])}")
+        print(f"  ECE:      {formatted(calibration['overall']['ece'])}")
+        if calibration["at_1s"] is not None:
+            print(f"  ECE@1s:   {formatted(calibration['at_1s']['ece'])}")
+        print(f"  ECE@final: {formatted(calibration['at_final']['ece'])}")
         print(f"  MSNE:     {formatted(calibration['mean_normalized_mahalanobis'])}")
+        if calibration["at_1s"] is not None:
+            print(
+                "  MSNE@1s:  "
+                f"{formatted(calibration['at_1s']['mean_normalized_mahalanobis'])}"
+            )
+        print(
+            "  MSNE@final: "
+            f"{formatted(calibration['at_final']['mean_normalized_mahalanobis'])}"
+        )
     print(f"  saved:    {results['metrics_path']}")
 
 
@@ -181,7 +202,11 @@ def main(argv=None):
     )
 
     if args.checkpoint_path is not None:
-        predictor = Predictor.from_checkpoint(args.checkpoint_path, device=args.device)
+        predictor = Predictor.from_checkpoint(
+            args.checkpoint_path,
+            device=args.device,
+            num_modes=args.num_modes,
+        )
     else:
         predictor = Predictor.from_config(
             model_name=args.model,
@@ -230,7 +255,10 @@ def main(argv=None):
         args.num_workers,
     )
     results, uncertainty_metrics = evaluate_metrics(
-        predictor, dataloader, pred_len
+        predictor,
+        dataloader,
+        pred_len,
+        sample_fps=sample_fps,
     )
     results.update({
         "model": predictor.config["model"]["name"],

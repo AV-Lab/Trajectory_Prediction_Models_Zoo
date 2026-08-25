@@ -6,14 +6,20 @@ from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from evaluation import (
-    build_checkpoint_evaluation,
-    build_config_evaluation,
-    evaluate_metrics,
-)
+from evaluation import evaluate_metrics
 from predictor import Predictor
-from training.config import build_config
+from training.config import (
+    build_config,
+    coerce_component_params,
+    resolve_dataset_sample_fps,
+)
 from training.pipeline import TrainingPipeline
+from training.registry import (
+    build_component,
+    fetch_component,
+    resolve_component_config,
+    validate_compatible,
+)
 from tuning.tuning_parameters import (
     apply_trial_parameters,
     suggest_trial_parameters,
@@ -92,26 +98,19 @@ class TuningObjective:
         with TemporaryDirectory(prefix=f"trajzoo_trial_{trial.number:05d}_") as temp:
             trial_dir = Path(temp)
             if self.model_trainable:
-                predictor, evaluation_config = self._fit_trainable_trial(
+                predictor, dataloader = self._fit_trainable_trial(
                     component_params,
                     trial_dir,
                 )
             else:
-                predictor, evaluation_config = self._build_analytical_trial(
+                predictor, dataloader = self._build_analytical_trial(
                     component_params
                 )
 
-            results = evaluate_metrics(
-                predictor=predictor,
-                evaluation_config=evaluation_config,
-                output_dir=trial_dir / "evaluation",
-                batch_size=self.args.evaluation_batch_size,
-                num_workers=self.args.evaluation_num_workers,
-                eval_protocol=self.args.eval_protocol,
-                min_obs_len=-1,
-                min_pred_len=-1,
-                sliding_window=self.args.evaluation_sliding_window,
-                sample_fraction=self.args.val_fraction,
+            results, _ = evaluate_metrics(
+                predictor,
+                dataloader,
+                predictor.model.pred_len,
             )
             value = self._metric_value(results, self.args.objective)
             self._print_trial_metrics(trial.number, results, value)
@@ -130,12 +129,15 @@ class TuningObjective:
             None.
         """
         ade = results.get("ade")
+        fde = results.get("fde")
         calibration = results.get("calibration") or {}
         msne = calibration.get("mean_normalized_mahalanobis")
         ade_text = "n/a" if ade is None else f"{float(ade):.6f}"
+        fde_text = "n/a" if fde is None else f"{float(fde):.6f}"
         msne_text = "n/a" if msne is None else f"{float(msne):.6f}"
         print(
-            f"[tune] trial={trial_number} ADE={ade_text} MSNE={msne_text} "
+            f"[tune] trial={trial_number} ADE={ade_text} FDE={fde_text} "
+            f"MSNE={msne_text} "
             f"objective={float(objective_value):.6f}",
             flush=True,
         )
@@ -148,7 +150,7 @@ class TuningObjective:
             trial_dir (Path): Isolated output directory for the trial.
 
         Returns:
-            tuple: ``(Predictor, evaluation_config)`` for validation.
+            tuple: ``(Predictor, dataloader)`` for validation.
         """
         trial_args = deepcopy(self.args)
         trial_args.save_dir = str(trial_dir / "checkpoints")
@@ -170,13 +172,7 @@ class TuningObjective:
             checkpoint_path=checkpoint_path,
             device=self.args.device,
         )
-        evaluation_config = build_checkpoint_evaluation(
-            predictor=predictor,
-            dataset_name=self.args.dataset,
-            data_path=self.args.data_path,
-            split=self.args.val_split,
-        )
-        return predictor, evaluation_config
+        return predictor, pipeline.val_loader
 
     def _build_analytical_trial(self, component_params):
         """Construct one non-trainable analytical-model trial.
@@ -185,30 +181,65 @@ class TuningObjective:
             component_params (dict): Trial component overrides.
 
         Returns:
-            tuple: ``(Predictor, evaluation_config)`` for validation.
+            tuple: ``(Predictor, dataloader)`` for validation.
         """
-        evaluation_params = {
-            name: component_params.get(name, {})
-            for name in ("model", "dataset", "dataloader")
-        }
-        evaluation_config = build_config_evaluation(
-            model_name=self.args.model,
-            dataset_name=self.args.dataset,
-            dataloader_name=self.args.dataloader,
-            data_path=self.args.data_path,
-            split=self.args.val_split,
-            obs_len=self.args.obs_len,
-            pred_len=self.args.pred_len,
-            component_params=evaluation_params,
+        dataset_params = coerce_component_params(
+            "dataset",
+            self.args.dataset,
+            component_params.get("dataset", {}),
+        )
+        sample_fps = resolve_dataset_sample_fps(
+            fetch_component("dataset", self.args.dataset),
+            dataset_params,
+        )
+        model_params = coerce_component_params(
+            "model",
+            self.args.model,
+            component_params.get("model", {}),
         )
         predictor = Predictor.from_config(
             model_name=self.args.model,
-            obs_len=evaluation_config["obs_len"],
-            pred_len=evaluation_config["pred_len"],
-            params=evaluation_config["model"]["params"],
+            obs_len=self.args.obs_len,
+            pred_len=self.args.pred_len,
+            params=model_params,
             device=self.args.device,
+            fps=sample_fps,
         )
-        return predictor, evaluation_config
+
+        dataset_params.update({
+            "root": str(self.args.data_path),
+            "split": str(self.args.val_split),
+            "obs_len": predictor.model.obs_len,
+            "pred_len": predictor.model.pred_len,
+        })
+        dataset_params["sample_fraction"] = self.args.val_fraction
+        dataset_config = resolve_component_config(
+            "dataset",
+            {"name": self.args.dataset, "params": dataset_params},
+        )
+        dataset = build_component("dataset", dataset_config)
+
+        model_spec = fetch_component("model", self.args.model)
+        validate_compatible(
+            model_spec, "dataloaders", self.args.dataloader, "dataloader"
+        )
+        dataloader_params = coerce_component_params(
+            "dataloader",
+            self.args.dataloader,
+            component_params.get("dataloader", {}),
+        )
+        dataloader_params["shuffle"] = False
+        dataloader_config = resolve_component_config(
+            "dataloader",
+            {"name": self.args.dataloader, "params": dataloader_params},
+        )
+        dataloader = build_component(
+            "dataloader",
+            dataloader_config,
+            dataset=dataset,
+            shuffle=False,
+        )
+        return predictor, dataloader
 
     def _metric_value(self, results, objective):
         """Extract one supported scalar metric from evaluation results.
@@ -218,36 +249,22 @@ class TuningObjective:
             objective (str): User-facing objective name.
 
         Returns:
-            float: Scalar metric value. For MSNE, returns ADE plus the
-                configured weight times its absolute deviation from one.
+            float: Scalar metric value requested by the study.
         """
         objective = str(objective).upper()
-        direct_keys = {
-            "ADE": "ade",
-            "FDE": "fde",
-            "MINADE": "min_ade",
-            "MINFDE": "min_fde",
-        }
-        if objective in direct_keys:
-            value = results.get(direct_keys[objective])
-        else:
-            calibration = results.get("calibration") or {}
-            calibration_keys = {
-                "ECE": "ece",
-                "MSNE": "mean_normalized_mahalanobis",
-            }
-            value = calibration.get(calibration_keys[objective])
-
-        if value is None:
+        metric_name = "ade" if objective.startswith("ADE") else "fde"
+        metric = results.get(metric_name)
+        if metric is None:
             raise ValueError(
-                f"Objective {objective!r} is unavailable for this trial's "
-                "prediction representation."
+                f"Objective {objective!r} requires {metric_name.upper()}."
             )
-        if objective == "MSNE":
-            ade = results.get("ade")
-            if ade is None:
-                raise ValueError(
-                    "Objective 'MSNE' requires ADE in the evaluation results."
-                )
-            return float(ade) + self.args.msne_weight * abs(float(value) - 1.0)
-        return float(value)
+        if not objective.endswith("_MSNE"):
+            return float(metric)
+
+        calibration = results.get("calibration") or {}
+        msne = calibration.get("mean_normalized_mahalanobis")
+        if msne is None:
+            raise ValueError(
+                f"Objective {objective!r} requires predictive covariance."
+            )
+        return float(metric) + self.args.calibration_weight * abs(float(msne) - 1.0)

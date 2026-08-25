@@ -20,29 +20,29 @@ params:
     type: float
     default: 0.0
     description: Zero keeps the six-state IMM sigma-point covariance weights nonnegative.
-  cv_process_position_std: {type: float, default: 0.05, tuning: {distribution: log_float, low: 0.0001, high: 5.0}}
-  cv_process_speed_std: {type: float, default: 0.1, tuning: {distribution: log_float, low: 0.0001, high: 5.0}}
-  cv_process_heading_std: {type: float, default: 0.05, tuning: {distribution: log_float, low: 0.0001, high: 3.141592653589793}}
-  cv_process_acceleration_std: {type: float, default: 0.01, tuning: {distribution: log_float, low: 0.0001, high: 5.0}}
-  cv_process_yaw_rate_std: {type: float, default: 0.01, tuning: {distribution: log_float, low: 0.0001, high: 3.141592653589793}}
-  ca_process_position_std: {type: float, default: 0.05, tuning: {distribution: log_float, low: 0.0001, high: 5.0}}
-  ca_process_speed_std: {type: float, default: 0.1, tuning: {distribution: log_float, low: 0.0001, high: 5.0}}
-  ca_process_heading_std: {type: float, default: 0.05, tuning: {distribution: log_float, low: 0.0001, high: 3.141592653589793}}
-  ca_process_acceleration_std: {type: float, default: 0.1, tuning: {distribution: log_float, low: 0.0001, high: 5.0}}
-  ca_process_yaw_rate_std: {type: float, default: 0.01, tuning: {distribution: log_float, low: 0.0001, high: 3.141592653589793}}
-  ctrv_process_position_std: {type: float, default: 0.05, tuning: {distribution: log_float, low: 0.0001, high: 5.0}}
-  ctrv_process_speed_std: {type: float, default: 0.1, tuning: {distribution: log_float, low: 0.0001, high: 5.0}}
-  ctrv_process_heading_std: {type: float, default: 0.05, tuning: {distribution: log_float, low: 0.0001, high: 3.141592653589793}}
-  ctrv_process_acceleration_std: {type: float, default: 0.01, tuning: {distribution: log_float, low: 0.0001, high: 5.0}}
-  ctrv_process_yaw_rate_std: {type: float, default: 0.05, tuning: {distribution: log_float, low: 0.0001, high: 3.141592653589793}}
-  measurement_position_std: {type: float, default: 0.05, tuning: {distribution: log_float, low: 0.0001, high: 5.0}}
-  initial_position_std: {type: float, default: 0.05, tuning: {distribution: log_float, low: 0.0001, high: 5.0}}
-  initial_speed_std: {type: float, default: 1.0, tuning: {distribution: log_float, low: 0.001, high: 10.0}}
-  initial_heading_std: {type: float, default: 0.5, tuning: {distribution: log_float, low: 0.001, high: 3.141592653589793}}
-  initial_acceleration_std: {type: float, default: 0.5, tuning: {distribution: log_float, low: 0.001, high: 10.0}}
-  initial_yaw_rate_std: {type: float, default: 0.5, tuning: {distribution: log_float, low: 0.001, high: 3.141592653589793}}
-  turn_rate_epsilon: {type: float, default: 0.0001, tuning: {distribution: log_float, low: 0.000001, high: 0.01}}
-  speed_epsilon: {type: float, default: 0.000001, tuning: {distribution: log_float, low: 0.00000001, high: 0.01}}
+  cv_process_position_std: {type: float, default: 0.05, tuning: {distribution: log_float, low: 0.005, high: 0.5}}
+  cv_process_speed_std: {type: float, default: 0.1, tuning: {distribution: log_float, low: 0.01, high: 2.0}}
+  cv_process_heading_std: {type: float, default: 0.05, tuning: {distribution: log_float, low: 0.005, high: 0.5}}
+  cv_process_acceleration_std: {type: float, default: 0.01, tuning: {distribution: log_float, low: 0.005, high: 2.0}}
+  cv_process_yaw_rate_std: {type: float, default: 0.01, tuning: {distribution: log_float, low: 0.005, high: 0.5}}
+  ca_process_position_std: {type: float, default: 0.05, tuning: {distribution: log_float, low: 0.005, high: 0.5}}
+  ca_process_speed_std: {type: float, default: 0.1, tuning: {distribution: log_float, low: 0.01, high: 2.0}}
+  ca_process_heading_std: {type: float, default: 0.05, tuning: {distribution: log_float, low: 0.005, high: 0.5}}
+  ca_process_acceleration_std: {type: float, default: 0.1, tuning: {distribution: log_float, low: 0.005, high: 2.0}}
+  ca_process_yaw_rate_std: {type: float, default: 0.01, tuning: {distribution: log_float, low: 0.005, high: 0.5}}
+  ctrv_process_position_std: {type: float, default: 0.05, tuning: {distribution: log_float, low: 0.005, high: 0.5}}
+  ctrv_process_speed_std: {type: float, default: 0.1, tuning: {distribution: log_float, low: 0.01, high: 2.0}}
+  ctrv_process_heading_std: {type: float, default: 0.05, tuning: {distribution: log_float, low: 0.005, high: 0.5}}
+  ctrv_process_acceleration_std: {type: float, default: 0.01, tuning: {distribution: log_float, low: 0.005, high: 2.0}}
+  ctrv_process_yaw_rate_std: {type: float, default: 0.05, tuning: {distribution: log_float, low: 0.005, high: 0.5}}
+  measurement_position_std: {type: float, default: 0.05, tuning: {distribution: log_float, low: 0.005, high: 0.5}}
+  initial_position_std: {type: float, default: 0.05, tuning: {distribution: log_float, low: 0.005, high: 0.5}}
+  initial_speed_std: {type: float, default: 1.0, tuning: {distribution: log_float, low: 0.05, high: 3.0}}
+  initial_heading_std: {type: float, default: 0.5, tuning: {distribution: log_float, low: 0.05, high: 1.0}}
+  initial_acceleration_std: {type: float, default: 0.5, tuning: {distribution: log_float, low: 0.05, high: 3.0}}
+  initial_yaw_rate_std: {type: float, default: 0.5, tuning: {distribution: log_float, low: 0.05, high: 1.0}}
+  turn_rate_epsilon: {type: float, default: 0.0001}
+  speed_epsilon: {type: float, default: 0.000001}
   probability_floor: {type: float, default: 0.000000000001}
 
 contracts:

@@ -32,8 +32,13 @@ class GaussianHMMModel(BaseModel):
         normalization_epsilon,
         heading_epsilon,
         probability_floor,
+        preprocessor,
+        postprocessor,
     ):
-        super().__init__()
+        super().__init__(
+            preprocessor=preprocessor,
+            postprocessor=postprocessor,
+        )
 
         self.obs_len = int(obs_len)
         self.pred_len = int(pred_len)
@@ -112,33 +117,156 @@ class GaussianHMMModel(BaseModel):
             self.probability_floor,
         ) <= 0.0:
             raise ValueError("HMM numerical stability parameters must be positive.")
+        if self.preprocessor is None:
+            raise ValueError("HMM requires displacement preprocessing.")
+        if self.postprocessor is None:
+            raise ValueError("HMM requires absolute trajectory postprocessing.")
+
+    def prepare_batch(self, samples):
+        """Convert supported public inputs into a raw track-layout batch.
+
+        Args:
+            samples: Canonical dataset sample, one observed trajectory shaped
+                ``[T, 2]``, or a dense or variable-length trajectory
+                collection.
+
+        Returns:
+            dict: Raw track-layout batch containing ``layout`` and ``objects``.
+        """
+        if isinstance(samples, dict):
+            objects = samples["objects"]
+            if not isinstance(objects, (list, tuple)):
+                raise TypeError("A dataset sample must contain an objects list.")
+
+            objects = [obj for obj in objects if obj["use_as_past"]]
+            if not objects:
+                raise ValueError("The dataset sample contains no usable track objects.")
+
+            batch = dict(samples)
+            batch["layout"] = "track"
+            batch["objects"] = objects
+            return batch
+
+        if torch.is_tensor(samples):
+            if samples.dim() == 2:
+                trajectories = [samples]
+            elif samples.dim() == 3:
+                trajectories = list(samples)
+            else:
+                raise ValueError(
+                    "Trajectory tensors must have shape [T, 2] or [N, T, 2]."
+                )
+        elif isinstance(samples, (list, tuple)):
+            if not samples:
+                raise ValueError("Prediction received no trajectories.")
+
+            first = torch.as_tensor(samples[0])
+            if first.dim() == 1:
+                trajectories = [samples]
+            elif first.dim() == 2:
+                trajectories = list(samples)
+            else:
+                raise ValueError(
+                    "Expected one [T, 2] trajectory or a collection of them."
+                )
+        else:
+            raise TypeError(
+                "HMM prediction expects a dataset sample, one trajectory, "
+                "or a trajectory collection."
+            )
+
+        objects = []
+        for trajectory in trajectories:
+            trajectory = torch.as_tensor(trajectory, dtype=torch.float32)
+            if trajectory.dim() != 2 or trajectory.size(-1) != self.input_dim:
+                raise ValueError("Each HMM trajectory must have shape [T, 2].")
+            if trajectory.size(0) < self.minimum_observations:
+                raise ValueError(
+                    "Each HMM trajectory must contain at least two points."
+                )
+            if not torch.isfinite(trajectory).all():
+                raise ValueError("HMM trajectories must contain finite values.")
+            objects.append({
+                "track_id": None,
+                "past_traj": trajectory.tolist(),
+                "current_state": None,
+                "future_traj": None,
+            })
+
+        return {"layout": "track", "objects": objects}
 
     def preprocess(self, batch):
-        """Convert one track-layout batch into aligned training sequences."""
+        """Prepare agent-aligned displacement sequences.
+
+        Args:
+            batch (dict): Raw track-layout batch.
+
+        Returns:
+            dict: Observed local displacements for inference, optional complete
+                local sequences for offline fitting, reconstruction data, and
+                aligned track IDs.
+        """
         if not isinstance(batch, dict):
             raise TypeError("HMM.preprocess expects a batch dict.")
-        if batch.get("layout") != "track":
+        if batch["layout"] != "track":
             raise ValueError("HMM expects the track dataloader layout.")
 
         sequences = []
+        observed_displacements = []
+        rotations = []
+        last_positions = []
         track_ids = []
-        for obj in batch.get("objects", []):
-            if not bool(obj["use_as_past"]):
+        for obj in batch["objects"]:
+            processed = self.preprocessor.process(
+                past_traj=obj["past_traj"],
+                current_state=obj["current_state"],
+                future_traj=obj["future_traj"],
+                obs_len=self.obs_len,
+                pred_len=self.pred_len,
+            )
+            if processed is None:
                 continue
-            sequence = self._training_sequence(obj)
-            if sequence is None:
+
+            num_observations = int(processed["obs_mask"].sum())
+            observed = processed["obs_disp"][-(num_observations - 1):]
+            if not torch.isfinite(observed).all():
                 continue
-            sequences.append(sequence)
-            track_ids.append(obj.get("track_id"))
+            rotation = self._rotation_from_observed_displacements(observed)
+
+            observed_displacements.append(observed @ rotation)
+            rotations.append(rotation)
+            last_positions.append(processed["last_position"])
+            track_ids.append(obj["track_id"])
+
+            if "future_disp" in processed:
+                future = processed["future_disp"][processed["future_mask"]]
+                sequence = torch.cat([observed, future], dim=0)
+                if torch.isfinite(sequence).all():
+                    sequences.append(sequence @ rotation)
+
+        if not observed_displacements:
+            raise ValueError("HMM received no usable observed trajectories.")
 
         return {
-            "input": {"sequences": sequences},
+            "input": {
+                "sequences": sequences,
+                "observed_displacements": observed_displacements,
+                "rotations": torch.stack(rotations),
+                "last_positions": torch.stack(last_positions),
+            },
             "output": {},
             "metadata": {"track_ids": track_ids},
         }
 
     def fit_offline(self, dataloader):
-        """Fit several deterministic EM initializations and keep the best."""
+        """Fit several deterministic EM initializations and keep the best.
+
+        Args:
+            dataloader: Track-layout training dataloader.
+
+        Returns:
+            dict: Serializable training diagnostics for the selected fit.
+        """
         try:
             from hmmlearn.hmm import GaussianHMM
         except ImportError as error:
@@ -270,10 +398,17 @@ class GaussianHMMModel(BaseModel):
         self._fit_diagnostics = diagnostics
         training_average = self._average_log_likelihood(sequences)
         self.training_log_likelihood.fill_(training_average)
-        return self.training_summary()
+        return self._fit_summary()
 
     def score_offline(self, dataloader):
-        """Return average displacement log likelihood on a loader."""
+        """Evaluate average displacement log likelihood.
+
+        Args:
+            dataloader: Track-layout validation dataloader.
+
+        Returns:
+            dict: Validation log likelihood and its units.
+        """
         self._require_fitted()
         sequences = self._collect_sequences(dataloader)
         if not sequences:
@@ -282,14 +417,24 @@ class GaussianHMMModel(BaseModel):
         with torch.no_grad():
             average = self._average_log_likelihood(sequences)
             self.validation_log_likelihood.fill_(average)
-        return average
-
-    def training_summary(self):
-        """Return serializable fitting diagnostics for checkpoint metadata."""
         return {
-            "training_log_likelihood": float(self.training_log_likelihood),
-            "validation_log_likelihood": float(self.validation_log_likelihood),
-            "likelihood_units": "physical displacement log density per step",
+            "log_likelihood_per_step": average,
+            "units": "physical displacement log density per step",
+        }
+
+    def _fit_summary(self):
+        """Build checkpoint-safe fitting diagnostics.
+
+        Args:
+            None.
+
+        Returns:
+            dict: Training score, selected initialization, normalization
+                values, and per-initialization diagnostics.
+        """
+        return {
+            "log_likelihood_per_step": float(self.training_log_likelihood),
+            "units": "physical displacement log density per step",
             "winning_initialization": int(self.winning_initialization),
             "num_initializations": self.num_initializations,
             "normalization": {
@@ -301,6 +446,15 @@ class GaussianHMMModel(BaseModel):
         }
 
     def _average_log_likelihood(self, sequences):
+        """Average sequence log likelihood over displacement timesteps.
+
+        Args:
+            sequences (list[torch.Tensor]): Agent-aligned displacement
+                sequences with shape ``[T_i, 2]``.
+
+        Returns:
+            float: Total log likelihood divided by the number of timesteps.
+        """
         total_log_likelihood = 0.0
         total_steps = 0
         with torch.no_grad():
@@ -316,129 +470,112 @@ class GaussianHMMModel(BaseModel):
         return total_log_likelihood / max(total_steps, 1)
 
     def forward(self, inputs):
-        """Predict raw HMM trajectory and state diagnostics."""
-        samples = inputs.get("past_traj", inputs.get("obs_traj"))
-        if samples is None:
-            raise ValueError("HMM.forward requires past_traj or obs_traj.")
-        return self.predict_diagnostics(samples)
+        """Decode future local displacement distributions.
 
-    def postprocess(self, raw_output, model_input=None):
-        """Return already integrated global-coordinate HMM output."""
-        return raw_output
+        Args:
+            inputs (dict): Agent-aligned observed displacement sequences.
 
-    @torch.no_grad()
-    def predict_diagnostics(self, samples):
-        """Predict trajectories plus decoded and marginal future states."""
+        Returns:
+            dict: Local future displacement means, covariance matrices, and
+                decoded hidden-state paths.
+        """
         self._require_fitted()
-        trajectories = self._normalize_prediction_samples(samples)
+        predicted_displacements = []
+        increment_covariances = []
+        state_paths = []
 
-        predicted_positions = []
-        predicted_covariances = []
-        paths = []
-        future_probabilities = []
-
-        for trajectory in trajectories:
-            trajectory = trajectory.to(
+        for displacement in inputs["observed_displacements"]:
+            displacement = displacement.to(
                 device=self.state_means.device,
                 dtype=self.state_means.dtype,
             )
-            displacement = trajectory[1:] - trajectory[:-1]
-            rotation = self._local_to_global_rotation(displacement)
-            local_displacement = displacement @ rotation
-
-            log_emissions = self._emission_log_probabilities(local_displacement)
+            log_emissions = self._emission_log_probabilities(displacement)
             _, filtered = self._filter(log_emissions)
-            final_posterior = filtered[-1]
-            state_path, state_probabilities = self._decode_future(
-                final_posterior
-            )
+            state_path = self._decode_future_path(filtered[-1])
 
-            local_steps = self.state_means[state_path]
-            global_steps = local_steps @ rotation.transpose(-1, -2)
-            positions = trajectory[-1] + torch.cumsum(global_steps, dim=0)
-
-            increment_covariance = self.state_covariances[state_path]
-            local_position_covariance = torch.cumsum(
-                increment_covariance,
-                dim=0,
-            )
-            global_position_covariance = (
-                rotation
-                @ local_position_covariance
-                @ rotation.transpose(-1, -2)
-            )
-            global_position_covariance = 0.5 * (
-                global_position_covariance
-                + global_position_covariance.transpose(-1, -2)
-            )
-
-            predicted_positions.append(positions)
-            predicted_covariances.append(global_position_covariance)
-            paths.append(state_path)
-            future_probabilities.append(state_probabilities)
+            predicted_displacements.append(self.state_means[state_path])
+            increment_covariances.append(self.state_covariances[state_path])
+            state_paths.append(state_path)
 
         return {
-            "pred_traj": torch.stack(predicted_positions),
-            "covariance": torch.stack(predicted_covariances),
-            "state_path": torch.stack(paths),
-            "state_probabilities": torch.stack(future_probabilities),
+            "displacements": torch.stack(predicted_displacements),
+            "increment_covariances": torch.stack(increment_covariances),
+            "state_paths": torch.stack(state_paths),
         }
+
+    def postprocess(self, raw_output, model_input=None):
+        """Rotate local increments and reconstruct world-frame Gaussians.
+
+        Args:
+            raw_output (dict): Local displacement means and covariances.
+            model_input (dict): Per-track rotations and absolute anchors.
+
+        Returns:
+            dict: Absolute future trajectories and accumulated positional
+                covariance matrices.
+        """
+        local_steps = raw_output["displacements"]
+        local_covariances = raw_output["increment_covariances"]
+        rotations = model_input["rotations"].to(
+            device=local_steps.device,
+            dtype=local_steps.dtype,
+        )
+        anchors = model_input["last_positions"].to(
+            device=local_steps.device,
+            dtype=local_steps.dtype,
+        )
+
+        inverse_rotations = rotations.transpose(-1, -2)
+        world_steps = local_steps @ inverse_rotations
+        world_covariances = (
+            rotations.unsqueeze(-3)
+            @ local_covariances
+            @ inverse_rotations.unsqueeze(-3)
+        )
+        world_covariances = 0.5 * (
+            world_covariances
+            + world_covariances.transpose(-1, -2)
+        )
+
+        return self.postprocessor.process({
+            "pred_trajs": world_steps,
+            "covariances": world_covariances,
+            "state_paths": raw_output["state_paths"],
+        }, anchors)
 
     @torch.no_grad()
     def predict(self, samples):
-        """Return the standardized single-mode TRAJZOO prediction contract."""
-        raw = self.predict_diagnostics(samples)
-        trajectories = raw["pred_traj"].unsqueeze(-3)
+        """Predict one absolute Gaussian future per supplied track.
+
+        Args:
+            samples: Canonical dataset sample, one observed trajectory shaped
+                ``[T, 2]``, or a trajectory collection.
+
+        Returns:
+            dict: Absolute single-mode trajectories, accumulated covariance,
+                ``None`` probabilities, and aligned track IDs.
+        """
+        prepared = self.preprocess(self.prepare_batch(samples))
+        model_input = prepared["input"]
+        raw_output = self.forward(model_input)
+        output = self.postprocess(raw_output, model_input)
+        trajectories = output["pred_trajs"].unsqueeze(1)
         return {
             "trajectories": trajectories,
-            "probabilities": torch.ones(
-                trajectories.shape[:-2],
-                device=trajectories.device,
-                dtype=trajectories.dtype,
-            ),
-            "covariances": raw["covariance"].unsqueeze(-4),
+            "probabilities": None,
+            "covariances": output["covariances"].unsqueeze(1),
+            "track_ids": prepared["metadata"]["track_ids"],
         }
 
-    def _training_sequence(self, obj):
-        past = torch.as_tensor(obj.get("past_traj", []), dtype=torch.float32)
-        if past.ndim != 2 or past.size(-1) != self.input_dim:
-            return None
-
-        current_state = obj.get("current_state")
-        if current_state is not None:
-            current = torch.as_tensor(
-                current_state.get("center"),
-                dtype=torch.float32,
-            )
-            if current.shape != (self.input_dim,):
-                return None
-            observation = torch.cat([past, current.unsqueeze(0)], dim=0)
-        else:
-            observation = past
-
-        if observation.size(0) < self.minimum_observations:
-            return None
-        observation = observation[-self.obs_len:]
-
-        future = torch.as_tensor(
-            obj.get("future_traj", []),
-            dtype=torch.float32,
-        )
-        if future.ndim != 2 or future.size(-1) != self.input_dim:
-            return None
-        future = future[:self.pred_len]
-        if future.size(0) < 1:
-            return None
-
-        positions = torch.cat([observation, future], dim=0)
-        if not torch.isfinite(positions).all():
-            return None
-        displacement = positions[1:] - positions[:-1]
-        observed_displacement = observation[1:] - observation[:-1]
-        rotation = self._local_to_global_rotation(observed_displacement)
-        return displacement @ rotation
-
     def _collect_sequences(self, dataloader):
+        """Collect preprocessed training sequences from a track dataloader.
+
+        Args:
+            dataloader: Iterable of raw track-layout batches.
+
+        Returns:
+            list[torch.Tensor]: Agent-aligned complete displacement sequences.
+        """
         sequences = []
         for batch in dataloader:
             processed = self.preprocess(batch)
@@ -446,6 +583,14 @@ class GaussianHMMModel(BaseModel):
         return sequences
 
     def _normalize_training_data(self, values):
+        """Normalize concatenated displacement observations for EM fitting.
+
+        Args:
+            values (numpy.ndarray): Displacements shaped ``[M, 2]``.
+
+        Returns:
+            tuple: Normalized displacements, physical mean, and physical scale.
+        """
         if self.normalize_displacements:
             mean = values.mean(axis=0)
             scale = values.std(axis=0)
@@ -456,13 +601,24 @@ class GaussianHMMModel(BaseModel):
         return (values - mean) / scale, mean, scale
 
     def _validate_fitted_candidate(self, candidate, score):
+        """Validate one fitted hmmlearn candidate.
+
+        Args:
+            candidate: Fitted ``hmmlearn.hmm.GaussianHMM`` instance.
+            score (float): Candidate training log likelihood.
+
+        Returns:
+            None.
+        """
         arrays = (
             candidate.startprob_,
             candidate.transmat_,
             candidate.means_,
             candidate.covars_,
         )
-        if not np.isfinite(score) or not all(np.isfinite(value).all() for value in arrays):
+        if not np.isfinite(score) or not all(
+            np.isfinite(value).all() for value in arrays
+        ):
             raise FloatingPointError("HMM produced nonfinite fitted parameters.")
         if not np.allclose(candidate.startprob_.sum(), 1.0, atol=1e-6):
             raise ValueError("HMM start probabilities do not sum to one.")
@@ -473,6 +629,14 @@ class GaussianHMMModel(BaseModel):
             raise ValueError("HMM produced a non-positive covariance matrix.")
 
     def _regularize_covariances(self, covariances):
+        """Symmetrize and floor fitted physical covariance eigenvalues.
+
+        Args:
+            covariances (numpy.ndarray): State covariances shaped ``[S,2,2]``.
+
+        Returns:
+            numpy.ndarray: Positive-definite covariances with the same shape.
+        """
         result = []
         for covariance in covariances:
             covariance = 0.5 * (covariance + covariance.T)
@@ -487,6 +651,14 @@ class GaussianHMMModel(BaseModel):
         return np.stack(result)
 
     def _emission_log_probabilities(self, displacement):
+        """Evaluate every displacement under every Gaussian state.
+
+        Args:
+            displacement (torch.Tensor): Local displacements shaped ``[T,2]``.
+
+        Returns:
+            torch.Tensor: State log densities shaped ``[T,num_states]``.
+        """
         covariance = 0.5 * (
             self.state_covariances
             + self.state_covariances.transpose(-1, -2)
@@ -513,6 +685,16 @@ class GaussianHMMModel(BaseModel):
         return -0.5 * (normalizer + log_determinant + mahalanobis)
 
     def _filter(self, log_emissions):
+        """Run normalized log-domain HMM forward filtering.
+
+        Args:
+            log_emissions (torch.Tensor): State log densities shaped
+                ``[T,num_states]``.
+
+        Returns:
+            tuple: Sequence log likelihood and filtered state probabilities
+                shaped ``[T,num_states]``.
+        """
         log_start = torch.log(
             self.start_probabilities.clamp_min(self.probability_floor)
         )
@@ -538,17 +720,18 @@ class GaussianHMMModel(BaseModel):
 
         return log_likelihood, torch.stack(filtered)
 
-    def _decode_future(self, final_posterior):
+    def _decode_future_path(self, final_posterior):
+        """Decode the most likely future hidden-state sequence.
+
+        Args:
+            final_posterior (torch.Tensor): Filtered state probabilities at the
+                final observed displacement, shaped ``[num_states]``.
+
+        Returns:
+            torch.Tensor: Viterbi state path shaped ``[pred_len]``.
+        """
         transition = self.transition_matrix.clamp_min(self.probability_floor)
         log_transition = torch.log(transition)
-        probabilities = []
-        distribution = final_posterior
-        for _ in range(self.pred_len):
-            distribution = distribution @ transition
-            distribution = distribution / distribution.sum().clamp_min(
-                self.probability_floor
-            )
-            probabilities.append(distribution)
 
         scores = torch.log(
             final_posterior.clamp_min(self.probability_floor)
@@ -568,16 +751,23 @@ class GaussianHMMModel(BaseModel):
             path.append(final_state)
         path.reverse()
 
-        return (
-            torch.tensor(
-                path,
-                device=self.state_means.device,
-                dtype=torch.long,
-            ),
-            torch.stack(probabilities),
+        return torch.tensor(
+            path,
+            device=self.state_means.device,
+            dtype=torch.long,
         )
 
-    def _local_to_global_rotation(self, displacement):
+    def _rotation_from_observed_displacements(self, displacement):
+        """Construct the row-vector rotation from world to agent coordinates.
+
+        Args:
+            displacement (torch.Tensor): Observed world-frame displacement
+                sequence shaped ``[T, 2]``.
+
+        Returns:
+            torch.Tensor: Rotation matrix shaped ``[2, 2]``. Multiplying a
+                world-frame row vector by this matrix produces local coordinates.
+        """
         heading = torch.zeros(
             (),
             device=displacement.device,
@@ -599,43 +789,15 @@ class GaussianHMMModel(BaseModel):
             torch.stack([sine, cosine]),
         ])
 
-    def _normalize_prediction_samples(self, samples):
-        if isinstance(samples, torch.Tensor):
-            dense = samples
-        else:
-            try:
-                dense = torch.as_tensor(samples, dtype=torch.float32)
-            except (TypeError, ValueError):
-                dense = None
-
-        if dense is None:
-            if not isinstance(samples, (list, tuple)):
-                raise TypeError("Expected one trajectory or a collection.")
-            trajectories = [
-                torch.as_tensor(item, dtype=torch.float32)
-                for item in samples
-            ]
-        elif dense.dim() == 2:
-            trajectories = [dense]
-        elif dense.dim() == 3:
-            trajectories = list(dense)
-        else:
-            raise ValueError("Expected one [T,2] trajectory or a collection.")
-
-        if not trajectories:
-            raise ValueError("Prediction received no trajectories.")
-        for trajectory in trajectories:
-            if trajectory.dim() != 2 or trajectory.size(-1) != self.input_dim:
-                raise ValueError("Each HMM trajectory must have shape [T,2].")
-            if trajectory.size(0) < self.minimum_observations:
-                raise ValueError(
-                    "Each HMM trajectory must contain at least two points."
-                )
-            if not torch.isfinite(trajectory).all():
-                raise ValueError("HMM trajectories must contain finite values.")
-        return trajectories
-
     def _require_fitted(self):
+        """Require fitted HMM parameters before scoring or prediction.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
         if not bool(self.fitted):
             raise RuntimeError(
                 "HMM has not been fitted. Train it and load its checkpoint "

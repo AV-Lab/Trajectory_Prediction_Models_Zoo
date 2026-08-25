@@ -35,10 +35,12 @@ class _MultitaskGP(gpytorch.models.ExactGP):
         )
         if self.smooth_kernel == "rbf":
             nonlinear_kernel = gpytorch.kernels.RBFKernel()
-        else:
+        elif self.smooth_kernel == "matern":
             nonlinear_kernel = gpytorch.kernels.MaternKernel(
                 nu=self.matern_nu
             )
+        else:
+            nonlinear_kernel = gpytorch.kernels.RQKernel()
         nonlinear_kernel.initialize(lengthscale=self.initial_lengthscale)
 
         temporal_kernel = gpytorch.kernels.LinearKernel() + nonlinear_kernel
@@ -59,6 +61,10 @@ class _MultitaskGP(gpytorch.models.ExactGP):
         """
         if self.input_dim <= 0:
             raise ValueError("input_dim must be positive.")
+        if self.smooth_kernel not in {"rbf", "matern", "rational_quadratic"}:
+            raise ValueError(
+                "smooth_kernel must be rbf, matern, or rational_quadratic."
+            )
         if not 1 <= self.task_rank <= self.input_dim:
             raise ValueError("task_rank must be between 1 and input_dim.")
         if self.initial_lengthscale <= 0.0:
@@ -74,9 +80,10 @@ class GP(BaseModel):
     """Globally trained multitask Gaussian-process predictor.
 
     Trajectories are translated so their final observed position is the
-    origin. A linear temporal kernel models persistent motion while an RBF or
-    Matérn kernel models smooth nonlinear motion. ``MultitaskKernel`` learns
-    the correlations between all ``input_dim`` coordinate tasks.
+    origin. A linear temporal kernel models persistent motion while an RBF,
+    Matérn, or rational-quadratic kernel models nonlinear motion.
+    ``MultitaskKernel`` learns the correlations between all ``input_dim``
+    coordinate tasks.
 
     Training learns one shared set of kernel, coregionalization, and
     likelihood parameters from independent trajectory batches. Inference does
@@ -167,44 +174,141 @@ class GP(BaseModel):
     def likelihood(self):
         return self.gp.likelihood
 
+    def prepare_batch(self, samples):
+        """Convert supported public inputs into a raw track-layout batch.
+
+        Args:
+            samples: Canonical dataset sample, one observed trajectory shaped
+                ``[T, D]``, or a dense or variable-length trajectory
+                collection.
+
+        Returns:
+            dict: Raw track-layout batch containing ``layout`` and ``objects``.
+        """
+        if isinstance(samples, dict):
+            objects = samples["objects"]
+            if not isinstance(objects, (list, tuple)):
+                raise TypeError("A dataset sample must contain an objects list.")
+
+            objects = [obj for obj in objects if obj["use_as_past"]]
+            if not objects:
+                raise ValueError("The dataset sample contains no usable track objects.")
+
+            batch = dict(samples)
+            batch["layout"] = "track"
+            batch["objects"] = objects
+            return batch
+
+        if torch.is_tensor(samples):
+            if samples.dim() == 2:
+                trajectories = [samples]
+            elif samples.dim() == 3:
+                trajectories = list(samples)
+            else:
+                raise ValueError(
+                    "Trajectory tensors must have shape [T, D] or [N, T, D]."
+                )
+        elif isinstance(samples, (list, tuple)):
+            if not samples:
+                raise ValueError("Prediction received no trajectories.")
+
+            first = torch.as_tensor(samples[0])
+            if first.dim() == 1:
+                trajectories = [samples]
+            elif first.dim() == 2:
+                trajectories = list(samples)
+            else:
+                raise ValueError(
+                    "Expected one [T, D] trajectory or a collection of them."
+                )
+        else:
+            raise TypeError(
+                "GP prediction expects a dataset sample, one trajectory, "
+                "or a trajectory collection."
+            )
+
+        objects = []
+        for trajectory in trajectories:
+            trajectory = torch.as_tensor(trajectory, dtype=torch.float32)
+            if trajectory.dim() != 2 or trajectory.size(-1) != self.input_dim:
+                raise ValueError(
+                    f"Each GP trajectory must have shape [T, {self.input_dim}]."
+                )
+            if trajectory.size(0) < self.minimum_observations:
+                raise ValueError("Each GP trajectory must contain at least two points.")
+            objects.append({
+                "track_id": None,
+                "past_traj": trajectory.tolist(),
+                "current_state": None,
+                "future_traj": None,
+            })
+
+        return {"layout": "track", "objects": objects}
+
     def preprocess(self, batch):
-        """Convert a raw track-layout batch into complete relative trajectories."""
+        """Prepare observed histories and optional complete training targets.
+
+        Args:
+            batch (dict): Raw track-layout batch.
+
+        Returns:
+            dict: Model batch containing observed histories, translation
+                anchors, track IDs, and complete trajectories when future
+                supervision is available.
+        """
         if not isinstance(batch, dict):
             raise TypeError("GP.preprocess expects a batch dict.")
-        if batch.get("layout") != "track":
+        if batch["layout"] != "track":
             raise ValueError("GP expects the track dataloader layout.")
 
+        observations = []
+        observation_masks = []
+        anchors = []
+        prediction_track_ids = []
         trajectories = []
         track_ids = []
         class_names = []
         selected_indices = []
-        objects = batch.get("objects", [])
+        objects = batch["objects"]
 
         for object_index, obj in enumerate(objects):
-            if not bool(obj["use_as_past"]):
-                continue
-
             processed = self.preprocessor.process(
-                past_traj=obj.get("past_traj", []),
-                current_state=obj.get("current_state"),
-                future_traj=obj.get("future_traj", []),
+                past_traj=obj["past_traj"],
+                current_state=obj["current_state"],
+                future_traj=obj["future_traj"],
                 obs_len=self.obs_len,
                 pred_len=self.pred_len,
             )
             if processed is None:
                 continue
+
+            observations.append(processed["obs_traj"])
+            observation_masks.append(processed["obs_mask"])
+            anchors.append(processed["last_position"])
+            prediction_track_ids.append(obj["track_id"])
+
+            if "future_traj" not in processed:
+                continue
             full_trajectory = torch.cat(
                 [processed["obs_traj"], processed["future_traj"]], dim=0
             )
             trajectories.append(full_trajectory)
-            track_ids.append(obj.get("track_id"))
-            class_names.append(obj.get("agent_class"))
+            track_ids.append(obj["track_id"])
+            class_names.append(obj["agent_class"])
             selected_indices.append(object_index)
 
-        relative_trajectory = self._stack_or_empty(
-            trajectories,
-            self.obs_len + self.pred_len,
-            self.input_dim,
+        if not observations:
+            raise ValueError("GP received no usable observed trajectories.")
+
+        relative_trajectory = (
+            torch.stack(trajectories)
+            if trajectories
+            else torch.empty(
+                0,
+                self.obs_len + self.pred_len,
+                self.input_dim,
+                dtype=torch.float32,
+            )
         )
         times = self._training_times(relative_trajectory)
         valid_mask = torch.ones(
@@ -215,6 +319,10 @@ class GP(BaseModel):
         model_batch["input"] = {
             "times": times,
             "targets": relative_trajectory,
+            "observations": torch.stack(observations),
+            "observation_mask": torch.stack(observation_masks),
+            "last_position": torch.stack(anchors),
+            "track_ids": prediction_track_ids,
         }
         model_batch["output"] = {
             "target": relative_trajectory,
@@ -248,7 +356,6 @@ class GP(BaseModel):
         return {
             "latent_distribution": latent_distribution,
             "likelihood": self.likelihood,
-            "jitter": self.jitter,
         }
 
     def postprocess(self, raw_output, model_input):
@@ -260,32 +367,31 @@ class GP(BaseModel):
 
     @torch.no_grad()
     def predict(self, samples):
-        """Condition on observed trajectories and return the latent posterior."""
-        trajectories = self._normalize_prediction_samples(samples)
-        processed_samples = []
-        for trajectory in trajectories:
-            processed = self.preprocessor.process(
-                past_traj=trajectory,
-                current_state=None,
-                future_traj=None,
-                obs_len=self.obs_len,
-                pred_len=self.pred_len,
-            )
-            if processed is None:
-                raise ValueError("Each GP trajectory must contain at least two points.")
-            processed_samples.append(processed)
+        """Condition on observed trajectories and return one Gaussian future.
+
+        Args:
+            samples: Canonical dataset sample, one observed trajectory shaped
+                ``[T, D]``, or a trajectory collection.
+
+        Returns:
+            dict: Absolute single-mode trajectories, per-step covariance,
+                ``None`` probabilities, and aligned track IDs.
+        """
+        prepared = self.preprocess(self.prepare_batch(samples))
+        inputs = prepared["input"]
 
         grouped = {}
-        anchors = [None] * len(processed_samples)
-        for sample_index, processed in enumerate(processed_samples):
-            observation = processed["obs_traj"][processed["obs_mask"]]
+        for sample_index, (observation, mask) in enumerate(
+            zip(inputs["observations"], inputs["observation_mask"])
+        ):
+            observation = observation[mask]
             grouped.setdefault(observation.size(0), []).append(
                 (sample_index, observation)
             )
-            anchors[sample_index] = processed["last_position"]
 
-        means = [None] * len(trajectories)
-        covariances = [None] * len(trajectories)
+        num_trajectories = inputs["observations"].size(0)
+        means = [None] * num_trajectories
+        covariances = [None] * num_trajectories
         for group in grouped.values():
             indices, values = zip(*group)
             group_mean, group_covariance = self._predict_dense(torch.stack(values))
@@ -299,7 +405,7 @@ class GP(BaseModel):
             "covariance": torch.stack(covariances),
         }
         model_input = {
-            "last_position": torch.stack(anchors).to(
+            "last_position": inputs["last_position"].to(
                 device=parameter.device,
                 dtype=parameter.dtype,
             ),
@@ -308,12 +414,9 @@ class GP(BaseModel):
         prediction = output["pred_traj"].unsqueeze(-3)
         return {
             "trajectories": prediction,
-            "probabilities": torch.ones(
-                prediction.shape[:-2],
-                device=prediction.device,
-                dtype=prediction.dtype,
-            ),
+            "probabilities": None,
             "covariances": output["covariance"].unsqueeze(-4),
+            "track_ids": inputs["track_ids"],
         }
 
     def _predict_dense(self, observations):
@@ -361,38 +464,3 @@ class GP(BaseModel):
         return time.view(1, sequence_len, 1).expand(
             trajectories.size(0), -1, -1
         )
-
-    def _normalize_prediction_samples(self, samples):
-        if isinstance(samples, torch.Tensor):
-            dense = samples
-        else:
-            try:
-                dense = torch.as_tensor(samples, dtype=torch.float32)
-            except (TypeError, ValueError):
-                dense = None
-
-        if dense is None:
-            if not isinstance(samples, (list, tuple)):
-                raise TypeError("Expected one trajectory or a collection.")
-            trajectories = [torch.as_tensor(item, dtype=torch.float32) for item in samples]
-        elif dense.dim() == 2:
-            trajectories = [dense]
-        elif dense.dim() == 3:
-            trajectories = list(dense)
-        else:
-            raise ValueError("Expected one [T,D] trajectory or a collection.")
-
-        if not trajectories:
-            raise ValueError("Prediction received no trajectories.")
-        for trajectory in trajectories:
-            if trajectory.dim() != 2 or trajectory.size(-1) != self.input_dim:
-                raise ValueError(
-                    f"Each GP trajectory must have shape [T,{self.input_dim}]."
-                )
-            if trajectory.size(0) < self.minimum_observations:
-                raise ValueError("Each GP trajectory must contain at least two points.")
-        return trajectories
-
-    @staticmethod
-    def _stack_or_empty(values, *shape, dtype=torch.float32):
-        return torch.stack(values) if values else torch.empty(0, *shape, dtype=dtype)
