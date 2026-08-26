@@ -12,9 +12,8 @@ class BivariateNLLLoss(nn.Module):
     """Robust bivariate Gaussian negative log-likelihood.
 
     The predicted Gaussian is mixed with a broad Gaussian sharing the same
-    mean, following the TrajNet++ loss. Prediction channels remain
-    ``[mu_x, mu_y, log_sx, log_sy, rho_raw]`` so existing heads and models keep
-    their current tensor contract.
+    mean, following the TrajNet++ loss. Prediction channels are
+    ``[mu_x, mu_y, log_var_x, log_var_y, rho_raw]``.
     """
 
     def __init__(
@@ -24,8 +23,8 @@ class BivariateNLLLoss(nn.Module):
         background_weight,
         background_std,
         density_floor,
-        min_log_std,
-        max_log_std,
+        min_log_var,
+        max_log_var,
     ):
         """Initialize the robust likelihood.
 
@@ -35,8 +34,8 @@ class BivariateNLLLoss(nn.Module):
             background_weight: Weight assigned to the broad Gaussian.
             background_std: Broad Gaussian standard deviation in target units.
             density_floor: Additive density floor used before the logarithm.
-            min_log_std: Minimum predicted log-standard-deviation.
-            max_log_std: Maximum predicted log-standard-deviation.
+            min_log_var: Minimum predicted log-variance.
+            max_log_var: Maximum predicted log-variance.
 
         Returns:
             None.
@@ -47,8 +46,8 @@ class BivariateNLLLoss(nn.Module):
         self.background_weight = float(background_weight)
         self.background_std = float(background_std)
         self.density_floor = float(density_floor)
-        self.min_log_std = float(min_log_std)
-        self.max_log_std = float(max_log_std)
+        self.min_log_var = float(min_log_var)
+        self.max_log_var = float(max_log_var)
 
         self._validate_parameters()
 
@@ -76,16 +75,16 @@ class BivariateNLLLoss(nn.Module):
             raise ValueError(
                 "background_weight + density_floor must be less than one."
             )
-        if self.min_log_std > self.max_log_std:
-            raise ValueError("min_log_std must not exceed max_log_std.")
+        if self.min_log_var > self.max_log_var:
+            raise ValueError("min_log_var must not exceed max_log_var.")
 
     def _gaussian_density(
         self,
         target,
         mean_x,
         mean_y,
-        std_x,
-        std_y,
+        variance_x,
+        variance_y,
         correlation,
     ):
         """Evaluate a bivariate Gaussian density.
@@ -94,29 +93,32 @@ class BivariateNLLLoss(nn.Module):
             target: Target coordinates shaped ``[..., 2]``.
             mean_x: Gaussian x means shaped ``[...]``.
             mean_y: Gaussian y means shaped ``[...]``.
-            std_x: Positive x standard deviations shaped ``[...]``.
-            std_y: Positive y standard deviations shaped ``[...]``.
+            variance_x: Positive x variances shaped ``[...]``.
+            variance_y: Positive y variances shaped ``[...]``.
             correlation: Correlation coefficients shaped ``[...]``.
 
         Returns:
             Probability densities shaped ``[...]``.
         """
-        difference_x = (target[..., 0] - mean_x) / std_x
-        difference_y = (target[..., 1] - mean_y) / std_y
+        difference_x = target[..., 0] - mean_x
+        difference_y = target[..., 1] - mean_y
         correlation_term = (1.0 - correlation.square()).clamp_min(
             self.eps
         )
+        covariance_scale = torch.sqrt(variance_x * variance_y)
         exponent = (
-            difference_x.square()
-            + difference_y.square()
-            - 2.0 * correlation * difference_x * difference_y
+            difference_x.square() / variance_x
+            + difference_y.square() / variance_y
+            - 2.0
+            * correlation
+            * difference_x
+            * difference_y
+            / covariance_scale
         ) / (2.0 * correlation_term)
         denominator = (
             2.0
             * math.pi
-            * std_x
-            * std_y
-            * torch.sqrt(correlation_term)
+            * torch.sqrt(variance_x * variance_y * correlation_term)
         )
         return torch.exp(-exponent) / denominator
 
@@ -125,7 +127,7 @@ class BivariateNLLLoss(nn.Module):
 
         Args:
             pred: Parameters shaped ``[..., 5]`` as
-                ``[mu_x, mu_y, log_sx, log_sy, rho_raw]``.
+                ``[mu_x, mu_y, log_var_x, log_var_y, rho_raw]``.
             output: Target tensor ``[..., 2]`` or output dictionary containing
                 ``target`` and an optional boolean ``mask``.
 
@@ -138,36 +140,39 @@ class BivariateNLLLoss(nn.Module):
 
         mu_x = pred[..., 0]
         mu_y = pred[..., 1]
-        log_sx = pred[..., 2].clamp(
-            self.min_log_std,
-            self.max_log_std,
+        log_var_x = pred[..., 2].clamp(
+            self.min_log_var,
+            self.max_log_var,
         )
-        log_sy = pred[..., 3].clamp(
-            self.min_log_std,
-            self.max_log_std,
+        log_var_y = pred[..., 3].clamp(
+            self.min_log_var,
+            self.max_log_var,
         )
         rho = torch.tanh(pred[..., 4]).clamp(
             min=-1.0 + self.eps,
             max=1.0 - self.eps,
         )
-        sx = torch.exp(log_sx)
-        sy = torch.exp(log_sy)
+        variance_x = torch.exp(log_var_x)
+        variance_y = torch.exp(log_var_y)
 
         predicted_density = self._gaussian_density(
             target,
             mu_x,
             mu_y,
-            sx,
-            sy,
+            variance_x,
+            variance_y,
             rho,
         )
-        background_scale = torch.full_like(sx, self.background_std)
+        background_variance = torch.full_like(
+            variance_x,
+            self.background_std ** 2,
+        )
         background_density = self._gaussian_density(
             target,
             mu_x,
             mu_y,
-            background_scale,
-            background_scale,
+            background_variance,
+            background_variance,
             torch.zeros_like(rho),
         )
         predicted_weight = (
