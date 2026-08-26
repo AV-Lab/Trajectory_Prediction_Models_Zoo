@@ -245,16 +245,21 @@ def build_head(head_cfg, input_dim, registry=None, **kwargs):
     """Build an output-only prediction head for decoder features."""
     if head_cfg is None:
         raise ValueError("Model composition requires a prediction head config.")
-    resolved_head_cfg = dict(head_cfg)
-    resolved_head_cfg["params"] = {
-        **dict(head_cfg.get("params", {})),
-        **kwargs,
+    registry = registry or _load_registry()
+    head_spec = fetch_component("head", head_cfg["name"], registry=registry)
+    head_constructor = import_from_path(head_spec.class_path)
+    constructor_params = signature(head_constructor).parameters
+    constructor_kwargs = {
+        key: value
+        for key, value in kwargs.items()
+        if key in constructor_params
     }
     return build_component(
         "head",
-        resolved_head_cfg,
+        head_cfg,
         registry=registry,
         input_dim=int(input_dim),
+        **constructor_kwargs,
     )
 
 

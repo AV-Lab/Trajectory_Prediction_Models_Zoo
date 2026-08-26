@@ -176,21 +176,58 @@ def print_metrics_summary(results):
         print(f"  Brier-minFDE: {formatted(results['brier_min_fde'])}")
     calibration = results.get("calibration")
     if calibration is not None:
-        print(f"  ECE:      {formatted(calibration['overall']['ece'])}")
-        if calibration["at_1s"] is not None:
-            print(f"  ECE@1s:   {formatted(calibration['at_1s']['ece'])}")
-        print(f"  ECE@final: {formatted(calibration['at_final']['ece'])}")
-        print(f"  MSNE:     {formatted(calibration['mean_normalized_mahalanobis'])}")
-        if calibration["at_1s"] is not None:
-            print(
-                "  MSNE@1s:  "
-                f"{formatted(calibration['at_1s']['mean_normalized_mahalanobis'])}"
-            )
-        print(
-            "  MSNE@final: "
-            f"{formatted(calibration['at_final']['mean_normalized_mahalanobis'])}"
+        print(f"  Predictive NLL: {formatted(calibration['predictive_nll'])}")
+        multimodal = calibration["best_mode"] is not None
+        _print_calibration_summary(
+            calibration["top1"], "Top-1 " if multimodal else "", formatted
         )
+        if multimodal:
+            _print_calibration_summary(
+                calibration["best_mode"], "Best-mode ", formatted
+            )
+        _print_uncertainty_diagnostics(calibration.get("diagnostics"), formatted)
     print(f"  saved:    {results['metrics_path']}")
+
+
+def _print_calibration_summary(calibration, prefix, formatted):
+    """Print ECE and MSNE for one calibration mode selection."""
+    overall = calibration["overall"]
+    at_one_second = calibration["at_1s"]
+    at_final = calibration["at_final"]
+    print(f"  {prefix}ECE:      {formatted(overall['ece'])}")
+    if at_one_second is not None:
+        print(f"  {prefix}ECE@1s:   {formatted(at_one_second['ece'])}")
+    print(f"  {prefix}ECE@final: {formatted(at_final['ece'])}")
+    print(f"  {prefix}MSNE:     {formatted(overall['mean_normalized_mahalanobis'])}")
+    if at_one_second is not None:
+        print(
+            f"  {prefix}MSNE@1s:  "
+            f"{formatted(at_one_second['mean_normalized_mahalanobis'])}"
+        )
+    print(
+        f"  {prefix}MSNE@final: "
+        f"{formatted(at_final['mean_normalized_mahalanobis'])}"
+    )
+
+
+def _print_uncertainty_diagnostics(diagnostics, formatted):
+    """Print compact distribution-tail diagnostics when available."""
+    if not diagnostics:
+        return
+    for name, label in (
+        ("top1_mahalanobis_squared", "Top-1 d²"),
+        ("best_mode_mahalanobis_squared", "Best-mode d²"),
+        ("top1_standard_deviation", "Top-1 std"),
+        ("best_mode_standard_deviation", "Best-mode std"),
+    ):
+        values = diagnostics.get(name)
+        if values is None:
+            continue
+        pairs = ", ".join(
+            f"q{100 * quantile:g}={formatted(value)}"
+            for quantile, value in zip(values["quantiles"], values["values"])
+        )
+        print(f"  {label} quantiles: {pairs}")
 
 
 def main(argv=None):

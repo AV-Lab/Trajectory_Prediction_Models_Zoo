@@ -13,6 +13,10 @@ class RelativePositionPreprocessor:
     anchor is returned for the matching translation postprocessor.
     """
 
+    observation_field = "obs_traj"
+    target_field = "future_traj"
+    sequence_length_offset = 0
+
     def process(self, past_traj, current_state, future_traj, obs_len, pred_len):
         past = torch.as_tensor(past_traj, dtype=torch.float32)
         current = None

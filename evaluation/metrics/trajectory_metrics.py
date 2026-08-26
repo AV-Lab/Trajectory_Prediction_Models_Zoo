@@ -44,14 +44,9 @@ def final_displacement_error(errors, final_indices):
     return errors.gather(dim=-1, index=indices).squeeze(-1)
 
 
-def minimum_average_displacement_error(ade_by_mode):
-    """Return per-track minADE ``[N]`` from per-mode ADE ``[N,K]``."""
-    return ade_by_mode.min(dim=-1).values
-
-
-def minimum_final_displacement_error(fde_by_mode):
-    """Return per-track minFDE ``[N]`` from per-mode FDE ``[N,K]``."""
-    return fde_by_mode.min(dim=-1).values
+def minimum_final_displacement_modes(fde_by_mode):
+    """Return the minimum-FDE mode index for every track."""
+    return fde_by_mode.argmin(dim=-1)
 
 
 def hit_indicators(final_errors, thresholds=HIT_THRESHOLDS):
@@ -59,18 +54,11 @@ def hit_indicators(final_errors, thresholds=HIT_THRESHOLDS):
     return final_errors.unsqueeze(-1) <= final_errors.new_tensor(thresholds)
 
 
-def brier_min_average_displacement_error(ade_by_mode, probabilities):
-    """Return per-track Brier-minADE using the geometrically best ADE mode."""
-    rows = torch.arange(ade_by_mode.size(0), device=ade_by_mode.device)
-    modes = ade_by_mode.argmin(dim=-1)
-    return ade_by_mode[rows, modes] + (1.0 - probabilities[rows, modes]).square()
-
-
-def brier_min_final_displacement_error(fde_by_mode, probabilities):
-    """Return per-track Brier-minFDE using the geometrically best FDE mode."""
-    rows = torch.arange(fde_by_mode.size(0), device=fde_by_mode.device)
-    modes = fde_by_mode.argmin(dim=-1)
-    return fde_by_mode[rows, modes] + (1.0 - probabilities[rows, modes]).square()
+def brier_displacement_error(errors_by_mode, probabilities, modes):
+    """Return displacement error plus the selected mode's Brier penalty."""
+    selected_errors = select_modes(errors_by_mode, modes)
+    selected_probabilities = select_modes(probabilities, modes)
+    return selected_errors + (1.0 - selected_probabilities).square()
 
 
 def selected_mode_indices(probabilities, num_tracks, device):
@@ -199,24 +187,28 @@ class TrajectoryMetricsAccumulator:
             "brier_min_ade": None,
             "brier_min_fde": None,
             "valid_lengths": valid_lengths,
-            "scene_ade_mode": None,
-            "scene_fde_mode": None,
+            "scene_mode": None,
         }
         if ade_by_mode.size(-1) > 1:
             if self.scene_joint:
                 metrics["min_ade"] = ade_by_mode * valid_lengths.unsqueeze(-1)
                 metrics["min_fde"] = fde_by_mode
-                metrics["scene_ade_mode"] = metrics["min_ade"].sum(0).argmin()
-                metrics["scene_fde_mode"] = fde_by_mode.sum(0).argmin()
+                metrics["scene_mode"] = fde_by_mode.sum(0).argmin()
             else:
-                metrics["min_ade"] = minimum_average_displacement_error(ade_by_mode)
-                metrics["min_fde"] = minimum_final_displacement_error(fde_by_mode)
-        if probabilities is not None:
-            metrics["brier_min_ade"] = brier_min_average_displacement_error(
-                ade_by_mode, probabilities
+                modes = minimum_final_displacement_modes(fde_by_mode)
+                metrics["min_ade"] = select_modes(ade_by_mode, modes)
+                metrics["min_fde"] = select_modes(fde_by_mode, modes)
+        if ade_by_mode.size(-1) > 1 and probabilities is not None:
+            modes = (
+                metrics["scene_mode"].expand(ade_by_mode.size(0))
+                if self.scene_joint
+                else minimum_final_displacement_modes(fde_by_mode)
             )
-            metrics["brier_min_fde"] = brier_min_final_displacement_error(
-                fde_by_mode, probabilities
+            metrics["brier_min_ade"] = brier_displacement_error(
+                ade_by_mode, probabilities, modes
+            )
+            metrics["brier_min_fde"] = brier_displacement_error(
+                fde_by_mode, probabilities, modes
             )
         return metrics
 
@@ -240,10 +232,10 @@ class TrajectoryMetricsAccumulator:
         if metrics["min_ade"] is not None:
             if self.scene_joint:
                 stats["min_ade_sum"] += metrics["min_ade"][
-                    indices, metrics["scene_ade_mode"]
+                    indices, metrics["scene_mode"]
                 ].sum(dtype=torch.float64)
                 stats["min_fde_sum"] += metrics["min_fde"][
-                    indices, metrics["scene_fde_mode"]
+                    indices, metrics["scene_mode"]
                 ].sum(dtype=torch.float64)
                 stats["num_multimodal_points"] += int(
                     metrics["valid_lengths"][indices].sum()

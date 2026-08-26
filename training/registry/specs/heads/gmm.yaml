@@ -6,8 +6,7 @@ description: Trajectory-level mixture of full-covariance bivariate Gaussians.
 
 params:
   pred_len: {type: int, required: true}
-  num_modes: {type: int, default: 6}
-  min_std: {type: float, default: 0.001}
+  min_std: {type: float, default: 0.05}
   min_log_std: {type: float, default: -5.0}
   max_log_std: {type: float, default: 5.0}
   rho_epsilon: {type: float, default: 0.0001}

@@ -3,16 +3,17 @@
 
 """Reusable trajectory-history encoders and future-feature decoders."""
 
-from .autoregressive_lstm_decoder import AutoregressiveLSTMDecoder
-from .base import TrajectoryEncoder
-from .direct_mlp_decoder import DirectMLPDecoder
-from .lstm_encoder import LSTMTrajectoryEncoder
-from .mlp_encoder import MLPTrajectoryEncoder
-from .mm_transformer_encoder import MMTransformerTrajectoryEncoder
+from .decoders import AutoregressiveLSTMDecoder, MLPDecoder
+from .encoders import (
+    LSTMTrajectoryEncoder,
+    MLPTrajectoryEncoder,
+    MMTransformerTrajectoryEncoder,
+    TrajectoryEncoder,
+)
 
 __all__ = [
     "AutoregressiveLSTMDecoder",
-    "DirectMLPDecoder",
+    "MLPDecoder",
     "TrajectoryEncoder",
     "LSTMTrajectoryEncoder",
     "MLPTrajectoryEncoder",

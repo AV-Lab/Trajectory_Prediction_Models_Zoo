@@ -15,8 +15,9 @@ The accumulator expects:
 
 | Input | Shape | Meaning |
 | --- | --- | --- |
-| `trajectories` | `[N, 1, T, 2]` | Gaussian position means. |
-| `covariances` | `[N, 1, T, 2, 2]` | Full position covariance matrices. |
+| `trajectories` | `[N, K, T, 2]` | Gaussian position means ordered by descending probability. |
+| `probabilities` | `[N, K]` | Normalized mode probabilities. |
+| `covariances` | `[N, K, T, 2, 2]` | Full position covariance matrices. |
 | `target` | `[N, T, 2]` | Ground-truth future positions. |
 | `mask` | `[N, T]` | Valid future points. An omitted mask means every step is valid. |
 
@@ -33,9 +34,27 @@ $$
 The diagonal contains variances, not standard deviations. Covariances must
 already describe absolute predicted positions after postprocessing.
 
-The current calibration implementation evaluates only `K = 1`. If a model
-returns multiple modes, calibration is skipped because calibration of a
-Gaussian mixture requires a separately defined metric.
+For multimodal predictions, predictive NLL evaluates all returned modes.
+ECE and MSNE are reported both for the highest-probability mode and for a
+ground-truth-selected best-mode diagnostic.
+
+## Predictive negative log-likelihood
+
+For mode probability $\pi_k$, the likelihood of one complete valid future is:
+
+$$
+p(y)=
+\sum_k \pi_k
+\prod_{t\in\mathcal V}
+\mathcal N(y_t;\mu_{kt},\Sigma_{kt}).
+$$
+
+TrajZoo uses the same calculation for one Gaussian (`K=1`) and a Gaussian
+mixture (`K>1`). It computes the expression in log space with `logsumexp`, then divides
+the negative log-likelihood by the number of valid future points. This keeps
+scores comparable when partial futures have different lengths. Lower is
+better. When `num_modes` retains only part of a checkpoint's output, Predictor
+renormalizes the retained probabilities before evaluation.
 
 ## Squared Mahalanobis error
 
@@ -162,9 +181,48 @@ prediction horizon is shorter than one second, or when no track is valid at
 that step. Partial trajectories contribute to `overall` and use their own
 last valid point for `at_final`.
 
-The top-level `mean_mahalanobis_squared` and
-`mean_normalized_mahalanobis` fields repeat the corresponding overall values
-for convenient summary reporting.
+## Multimodal calibration selections
+
+For `K>1`, TrajZoo reports two complementary calibration views:
+
+| Result | Mode selection |
+| --- | --- |
+| `top1` | Highest-probability mode returned at index zero. |
+| `best_mode.overall` | Minimum-FDE mode, evaluated over the complete track. |
+| `best_mode.at_1s` | The same minimum-FDE mode, evaluated at one second. |
+| `best_mode.at_final` | The same minimum-FDE mode, evaluated at the final step. |
+
+Top-1 calibration measures the uncertainty attached to the model's actual
+first choice. Best-mode calibration is an oracle diagnostic: it asks whether
+the covariance of a mode that matches the realized future is sensible. It
+must not be interpreted as deployable calibration. For `K=1`, `best_mode` is
+`null` because it would duplicate `top1`.
+
+The public result structure is:
+
+```text
+calibration
+├── predictive_nll
+├── top1
+│   ├── overall
+│   ├── at_1s
+│   └── at_final
+├── best_mode
+│   ├── overall
+│   ├── at_1s
+│   └── at_final
+└── diagnostics
+    ├── top1_mahalanobis_squared
+    ├── best_mode_mahalanobis_squared
+    ├── top1_standard_deviation
+    └── best_mode_standard_deviation
+```
+
+The diagnostic fields contain exact distribution quantiles. Standard
+deviations are the square roots of the covariance eigenvalues, so they
+describe the narrow and wide axes of the uncertainty ellipse. They are useful
+for distinguishing a generally mis-scaled distribution from a small tail of
+near-zero covariance predictions. Mahalanobis diagnostics remain unclipped.
 
 ## Category breakdowns
 
@@ -187,5 +245,6 @@ overconfident. Consequently:
 - inspect overall and horizon-specific results;
 - do not clip covariance merely to improve plots;
 - do not interpret chi-square thresholds as distances in metres;
-- do not apply these single-Gaussian metrics directly to multimodal mixtures.
-
+- use Top-1 ECE/MSNE for the model's selected trajectory;
+- use best-mode ECE/MSNE only as an oracle diagnostic;
+- use predictive NLL to evaluate the complete returned distribution.

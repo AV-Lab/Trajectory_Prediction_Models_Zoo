@@ -21,7 +21,7 @@ compatibility:
   dataloaders: [track]
   preprocessors: [displacement]
   trajectory_encoders: [lstm, mlp]
-  postprocessors: [trajectory]
+  postprocessors: [position]
   heads: [point, gaussian, bivariate_gaussian]
   losses: [weighted_sum]
   map: {preprocessors: [], encoders: []}

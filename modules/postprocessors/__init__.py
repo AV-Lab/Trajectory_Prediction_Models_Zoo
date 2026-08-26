@@ -1,11 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-from .absolute import AbsolutePostprocessor
-
-__all__ = ["AbsolutePostprocessor"]
-from .absolute import AbsolutePostprocessor
+from .position import PositionPostprocessor
 from .translation import TranslationPostprocessor
 
-
-__all__ = ["AbsolutePostprocessor", "TranslationPostprocessor"]
+__all__ = ["PositionPostprocessor", "TranslationPostprocessor"]

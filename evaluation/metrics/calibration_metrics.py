@@ -1,390 +1,321 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-
 import math
-
 import torch
 
+HORIZONS = ("overall", "at_1s", "at_final")
+MAHALANOBIS_QUANTILES = (0.5, 0.9, 0.95, 0.99, 0.999, 1.0)
+STANDARD_DEVIATION_QUANTILES = (0.0, 0.01, 0.05, 0.5, 0.9, 0.95, 0.99, 1.0)
 
-def chi_square_thresholds(confidence_levels):
-    """Return 2D chi-square thresholds for requested confidence levels.
 
-    Args:
-        confidence_levels (Sequence[float]): Probabilities strictly in ``(0,1)``.
-
-    Returns:
-        Tensor: Squared-Mahalanobis thresholds shaped ``[C]``.
-    """
-    return torch.tensor(
-        [-2.0 * math.log(1.0 - level) for level in confidence_levels],
-        dtype=torch.float64,
-    )
+def chi_square_thresholds(levels):
+    """Return two-dimensional chi-square thresholds for confidence levels."""
+    return torch.tensor([-2.0 * math.log(1.0 - x) for x in levels], dtype=torch.float64)
 
 
 def squared_mahalanobis_error(mean, covariance, target, mask, eps):
-    """Compute squared Mahalanobis error only at valid future points.
-
-    Args:
-        mean (Tensor): Predicted positions shaped ``[N,T,2]``.
-        covariance (Tensor): Position covariances shaped ``[N,T,2,2]``.
-        target (Tensor): Ground-truth positions shaped ``[N,T,2]``.
-        mask (Tensor): Boolean validity mask shaped ``[N,T]``.
-        eps (float): Diagonal covariance stabilization value.
-
-    Returns:
-        Tensor: Squared Mahalanobis errors shaped ``[N,T]``. Masked entries
-            contain zero and must remain excluded by ``mask``.
-    """
+    """Return squared Mahalanobis errors shaped ``[N,T]``."""
     difference = target[..., :2] - mean[..., :2]
-    valid_difference = difference[mask]
-    valid_covariance = covariance[mask]
-    identity = torch.eye(
-        2,
-        device=valid_covariance.device,
-        dtype=valid_covariance.dtype,
-    )
+    identity = torch.eye(2, device=mean.device, dtype=mean.dtype)
     solved = torch.linalg.solve(
-        valid_covariance + eps * identity,
-        valid_difference.unsqueeze(-1),
+        covariance[mask] + eps * identity, difference[mask].unsqueeze(-1)
     ).squeeze(-1)
-    valid_values = (valid_difference * solved).sum(dim=-1)
-    values = torch.zeros(mask.shape, device=mean.device, dtype=mean.dtype)
-    values[mask] = valid_values
-    return values
+    result = torch.zeros(mask.shape, device=mean.device, dtype=mean.dtype)
+    result[mask] = (difference[mask] * solved).sum(-1)
+    return result
 
 
-def empirical_coverage(mahalanobis_squared, thresholds):
-    """Count values contained by every chi-square confidence region.
-
-    Args:
-        mahalanobis_squared (Tensor): Valid squared errors shaped ``[P]``.
-        thresholds (Tensor): Chi-square thresholds shaped ``[C]``.
-
-    Returns:
-        Tensor: Success counts shaped ``[C]``.
-    """
-    return (
-        mahalanobis_squared.unsqueeze(-1)
-        <= thresholds.to(
-            device=mahalanobis_squared.device,
-            dtype=mahalanobis_squared.dtype,
-        )
-    ).sum(dim=0)
-
-
-def expected_calibration_error(confidence, coverage):
-    """Return the mean absolute difference between confidence and coverage.
-
-    Args:
-        confidence (Tensor): Expected confidence levels shaped ``[C]``.
-        coverage (Tensor): Empirical coverage values shaped ``[C]``.
-
-    Returns:
-        Tensor: Scalar expected calibration error.
-    """
-    return torch.abs(coverage - confidence).mean()
-
-
-def mean_normalized_squared_error(mahalanobis_sum, count, dimensions=2):
-    """Return mean squared Mahalanobis error normalized by dimension.
-
-    Args:
-        mahalanobis_sum (Tensor): Sum of valid squared Mahalanobis errors.
-        count (int): Number of accumulated valid errors.
-        dimensions (int): Dimensionality of the Gaussian output space.
-
-    Returns:
-        Tensor: Scalar MSNE value.
-    """
-    return mahalanobis_sum / (count * dimensions)
+def predictive_nll(trajectories, covariances, probabilities, target, mask, eps):
+    """Return trajectory-level predictive NLL normalized by valid length."""
+    n, k = trajectories.shape[:2]
+    if probabilities is None:
+        if k != 1:
+            raise ValueError("Multimodal Gaussian predictions require probabilities.")
+        probabilities = torch.ones(n, 1, device=trajectories.device, dtype=trajectories.dtype)
+    else:
+        probabilities = probabilities.to(trajectories)
+        probabilities = probabilities / probabilities.sum(1, keepdim=True)
+    difference = target[:, None, :, :2] - trajectories[..., :2]
+    identity = torch.eye(2, device=trajectories.device, dtype=trajectories.dtype)
+    covariance = covariances + eps * identity
+    sign, logdet = torch.linalg.slogdet(covariance)
+    if torch.any(sign[mask[:, None, :].expand_as(sign)] <= 0):
+        raise ValueError("Gaussian covariances must be positive definite.")
+    solved = torch.linalg.solve(covariance, difference.unsqueeze(-1)).squeeze(-1)
+    mahalanobis = (difference * solved).sum(-1)
+    log_density = -0.5 * (2 * math.log(2 * math.pi) + logdet + mahalanobis)
+    mode_log_likelihood = torch.where(mask[:, None, :], log_density, 0.0).sum(-1)
+    log_likelihood = torch.logsumexp(
+        probabilities.clamp_min(eps).log() + mode_log_likelihood, dim=1
+    )
+    lengths = mask.sum(-1)
+    result = -log_likelihood / lengths.clamp_min(1)
+    return torch.where(lengths > 0, result, torch.full_like(result, float("nan")))
 
 
 def final_valid_values(values, mask):
-    """Select values and track indices at every track's final valid timestep.
-
-    Args:
-        values (Tensor): Per-timestep values shaped ``[N,T]``.
-        mask (Tensor): Boolean validity mask shaped ``[N,T]``.
-
-    Returns:
-        tuple[Tensor, Tensor]: Selected values and their source track indices.
-    """
-    valid_tracks = mask.any(dim=-1)
-    tracks = torch.nonzero(valid_tracks, as_tuple=False).flatten()
-    time_indices = torch.arange(mask.size(-1), device=mask.device)
-    final_indices = torch.where(
-        mask,
-        time_indices.unsqueeze(0),
-        torch.zeros_like(mask, dtype=torch.long),
-    ).max(dim=-1).values
-    return values[tracks, final_indices[tracks]], tracks
+    """Return final valid values and their track indices."""
+    tracks = torch.nonzero(mask.any(-1), as_tuple=False).flatten()
+    times = torch.arange(mask.size(1), device=mask.device)
+    final = torch.where(mask, times[None], 0).max(-1).values
+    return values[tracks, final[tracks]], tracks
 
 
 def values_at_seconds(values, mask, seconds, fps):
-    """Select valid values and track indices at a requested horizon.
-
-    Args:
-        values (Tensor): Per-timestep values shaped ``[N,T]``.
-        mask (Tensor): Boolean validity mask shaped ``[N,T]``.
-        seconds (float): Future horizon in seconds.
-        fps (float or None): Prediction sampling frequency.
-
-    Returns:
-        tuple[Tensor, Tensor] or None: Values and source track indices, or None
-            when the requested horizon lies outside the prediction.
-    """
+    """Return valid values and track indices at a requested horizon."""
     if fps is None:
         return None
-    index = int(round(float(seconds) * fps)) - 1
-    if index < 0 or index >= values.size(-1):
+    index = int(round(seconds * fps)) - 1
+    if index < 0 or index >= values.size(1):
         return None
     tracks = torch.nonzero(mask[:, index], as_tuple=False).flatten()
     return values[tracks, index], tracks
 
 
 class UncertaintyMetricsAccumulator:
-    """Accumulate Gaussian calibration overall and by aligned agent labels."""
+    """Accumulate predictive likelihood and Gaussian calibration metrics."""
 
     def __init__(self, confidence_levels=None, eps=1e-6, sample_fps=None):
-        """Initialize calibration settings and empty running statistics.
-
-        Args:
-            confidence_levels (Sequence[float] or None): Evaluated Gaussian
-                confidence levels; defaults to 0.1 through 0.9.
-            eps (float): Diagonal covariance stabilization value.
-            sample_fps (float or None): Frequency used for the 1-second report.
-
-        Returns:
-            None.
-        """
-        if confidence_levels is None:
-            confidence_levels = [index / 10.0 for index in range(1, 10)]
-        self.confidence_levels = tuple(float(level) for level in confidence_levels)
+        """Initialize metric settings and empty stores."""
+        self.confidence_levels = tuple(confidence_levels or [i / 10 for i in range(1, 10)])
         self.eps = float(eps)
         self.sample_fps = None if sample_fps is None else float(sample_fps)
         self._validate_parameters()
         self.thresholds = chi_square_thresholds(self.confidence_levels)
         self.overall = self._empty_stats()
-        self.category_stats = {}
-        self.raw_class_stats = {}
+        self.category_stats, self.raw_class_stats = {}, {}
+        self.diagnostics = {
+            "top1_mahalanobis_squared": [],
+            "top1_standard_deviation": [],
+            "best_mode_mahalanobis_squared": [],
+            "best_mode_standard_deviation": [],
+        }
 
     def update(self, prediction, target, mask=None, categories=None, raw_classes=None):
-        """Compute one batch of Gaussian calibration statistics.
-
-        Args:
-            prediction (dict): Unified prediction dictionary.
-            target (Tensor): Ground-truth positions shaped ``[N,T,2]``.
-            mask (Tensor or None): Valid future points shaped ``[N,T]``.
-            categories (Sequence or None): Canonical category per track.
-            raw_classes (Sequence or None): Optional native class per track.
-
-        Returns:
-            None.
-        """
-        trajectories = prediction["trajectories"]
-        covariances = prediction["covariances"]
-        if covariances is None or trajectories.size(-3) != 1:
+        """Accumulate one aligned prediction and ground-truth batch."""
+        trajectories, covariances = prediction["trajectories"], prediction["covariances"]
+        if covariances is None:
             return
-
-        mean = trajectories.select(dim=-3, index=0)
-        covariance = covariances.select(dim=-4, index=0).to(
-            device=mean.device, dtype=mean.dtype
-        )
-        target = target.to(device=mean.device, dtype=mean.dtype)
-        mask = self._mask(mask, mean)
-        self._validate_labels(categories, raw_classes, mean.size(0))
+        target, covariances = target.to(trajectories), covariances.to(trajectories)
+        mask = self._mask(mask, trajectories[:, 0])
+        self._validate_labels(categories, raw_classes, trajectories.size(0))
         if not mask.any():
             return
-
-        mahalanobis = squared_mahalanobis_error(
-            mean, covariance, target, mask, self.eps
+        nll = predictive_nll(
+            trajectories, covariances, prediction.get("probabilities"), target, mask, self.eps
         )
-        selections = self._horizon_selections(mahalanobis, mask)
-        self._accumulate_selections(self.overall, selections)
-        self._accumulate_label_groups(
-            self.category_stats, categories, selections, mahalanobis, mask
+        top1 = squared_mahalanobis_error(
+            trajectories[:, 0], covariances[:, 0], target, mask, self.eps
         )
-        self._accumulate_label_groups(
-            self.raw_class_stats, raw_classes, selections, mahalanobis, mask
-        )
+        top1_selections = self._selections(top1, top1, mask)
+        self._store_diagnostics("top1", top1, covariances[:, 0], mask)
+        best_mode = best_selections = None
+        if trajectories.size(1) > 1:
+            best_mode, best_covariance = self._best_mode(
+                trajectories, covariances, target, mask
+            )
+            best_selections = self._selections(best_mode, best_mode, mask)
+            self._store_diagnostics(
+                "best_mode", best_mode, best_covariance, mask
+            )
+        self._accumulate(self.overall, top1_selections, best_selections, nll)
+        for storage, labels in ((self.category_stats, categories), (self.raw_class_stats, raw_classes)):
+            self._accumulate_labels(
+                storage, labels, top1, best_mode, mask, nll
+            )
 
     def compute(self):
-        """Return overall calibration statistics."""
-        return {"calibration": self._compute_stats(self.overall)}
+        """Return overall uncertainty metrics."""
+        calibration = self._compute_stats(self.overall)
+        calibration["diagnostics"] = self._compute_diagnostics()
+        return {"calibration": calibration}
 
     def compute_by_category(self):
-        """Return calibration grouped by canonical agent category."""
+        """Return metrics grouped by canonical category."""
         return self._compute_groups(self.category_stats)
 
     def compute_by_raw_class(self):
-        """Return calibration grouped by available native agent class."""
+        """Return metrics grouped by native class."""
         return self._compute_groups(self.raw_class_stats)
 
     def save_plot(self, output_path):
-        """Save the overall reliability curve and return its output path."""
+        """Save top-1 and optional best-mode reliability curves."""
         calibration = self._compute_stats(self.overall)
         if calibration is None:
             return None
-
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-
-        fig, axis = plt.subplots(figsize=(5.5, 5.0), constrained_layout=True)
-        axis.plot([0.0, 1.0], [0.0, 1.0], "k--", linewidth=1.5, label="ideal")
-        axis.plot(
-            calibration["overall"]["confidence"],
-            calibration["overall"]["coverage"],
-            color="red", marker="o", linewidth=2.0, label="model",
-        )
-        axis.set(xlim=(0.0, 1.0), ylim=(0.0, 1.0),
-                 xlabel="Expected confidence", ylabel="Empirical coverage",
-                 title="Gaussian Calibration")
-        axis.grid(True, alpha=0.25)
-        axis.legend()
-        fig.savefig(output_path, dpi=200)
-        plt.close(fig)
+        figure, axis = plt.subplots(figsize=(5.5, 5), constrained_layout=True)
+        axis.plot([0, 1], [0, 1], "k--", label="ideal")
+        self._plot_curve(axis, calibration["top1"]["overall"], "top-1", "red", "-")
+        if calibration["best_mode"] is not None:
+            self._plot_curve(axis, calibration["best_mode"]["overall"], "best mode", "blue", "--")
+        axis.set(xlim=(0, 1), ylim=(0, 1), xlabel="Expected confidence",
+                 ylabel="Empirical coverage", title="Gaussian Calibration")
+        axis.grid(True, alpha=.25); axis.legend(); figure.savefig(output_path, dpi=200)
+        plt.close(figure)
         return str(output_path)
 
-    def _horizon_selections(self, mahalanobis, mask):
-        """Return overall, one-second, and final Mahalanobis selections."""
-        final_values, final_tracks = final_valid_values(mahalanobis, mask)
-        at_one_second = values_at_seconds(
-            mahalanobis, mask, 1.0, self.sample_fps
-        )
-        return {
-            "overall": (mahalanobis[mask], None),
-            "at_1s": at_one_second,
-            "at_final": (final_values, final_tracks),
-        }
+    @staticmethod
+    def _plot_curve(axis, values, label, color, linestyle):
+        axis.plot(values["confidence"], values["coverage"], marker="o",
+                  linewidth=2, label=label, color=color, linestyle=linestyle)
 
-    def _accumulate_label_groups(
-        self, storage, labels, selections, mahalanobis, mask
-    ):
-        """Accumulate precomputed horizon values for each available label."""
+    def _best_mode(self, trajectories, covariances, target, mask):
+        """Return Mahalanobis grids and covariances for the minimum-FDE mode."""
+        times = torch.arange(mask.size(1), device=mask.device)
+        final = torch.where(mask, times[None], 0).max(-1).values
+        tracks = torch.arange(trajectories.size(0), device=trajectories.device)
+        final_predictions = trajectories[tracks, :, final, :2]
+        fde_modes = torch.linalg.vector_norm(
+            final_predictions - target[tracks, final, :2,].unsqueeze(1), dim=-1
+        ).argmin(1)
+        mahalanobis = squared_mahalanobis_error(
+            trajectories[tracks, fde_modes],
+            covariances[tracks, fde_modes],
+            target,
+            mask,
+            self.eps,
+        )
+        return mahalanobis, covariances[tracks, fde_modes]
+
+    def _store_diagnostics(self, name, mahalanobis, covariance, mask):
+        """Store valid Mahalanobis errors and covariance-axis scales."""
+        eigenvalues = torch.linalg.eigvalsh(covariance[mask]).clamp_min(0.0)
+        standard_deviations = eigenvalues.sqrt().reshape(-1)
+        self.diagnostics[f"{name}_mahalanobis_squared"].append(
+            mahalanobis[mask].detach().cpu().to(torch.float64)
+        )
+        self.diagnostics[f"{name}_standard_deviation"].append(
+            standard_deviations.detach().cpu().to(torch.float64)
+        )
+
+    def _compute_diagnostics(self):
+        """Return exact quantiles for Mahalanobis errors and Gaussian scales."""
+        result = {}
+        for name, chunks in self.diagnostics.items():
+            if not chunks:
+                result[name] = None
+                continue
+            values = torch.cat(chunks)
+            quantiles = (
+                STANDARD_DEVIATION_QUANTILES
+                if name.endswith("standard_deviation")
+                else MAHALANOBIS_QUANTILES
+            )
+            levels = torch.tensor(quantiles, dtype=values.dtype)
+            result[name] = {
+                "quantiles": list(quantiles),
+                "values": torch.quantile(values, levels).tolist(),
+            }
+        return result
+
+    def _selections(self, ade_values, fde_values, mask):
+        """Select overall, one-second, and final calibration values."""
+        final, tracks = final_valid_values(fde_values, mask)
+        return {"overall": (ade_values[mask], None),
+                "at_1s": values_at_seconds(ade_values, mask, 1.0, self.sample_fps),
+                "at_final": (final, tracks)}
+
+    def _accumulate_labels(self, storage, labels, top1, best_mode, mask, nll):
+        """Accumulate results independently for every available label."""
         if labels is None:
             return
-        grouped_tracks = {}
+        groups = {}
         for index, label in enumerate(labels):
             if label is not None:
-                grouped_tracks.setdefault(str(label), []).append(index)
-
-        for label, track_list in grouped_tracks.items():
-            tracks = torch.tensor(track_list, dtype=torch.long, device=mask.device)
-            track_mask = torch.zeros(mask.size(0), dtype=torch.bool, device=mask.device)
-            track_mask[tracks] = True
-            group_selections = {
-                "overall": (mahalanobis[track_mask.unsqueeze(-1) & mask], None),
-                "at_1s": self._select_group_horizon(selections["at_1s"], track_mask),
-                "at_final": self._select_group_horizon(
-                    selections["at_final"], track_mask
-                ),
-            }
-            self._accumulate_selections(
-                storage.setdefault(label, self._empty_stats()), group_selections
+                groups.setdefault(str(label), []).append(index)
+        for label, indices in groups.items():
+            selected = torch.zeros(mask.size(0), dtype=torch.bool, device=mask.device)
+            selected[indices] = True
+            group_mask = mask & selected[:, None]
+            top1_selections = self._selections(top1, top1, group_mask)
+            best_selections = None
+            if best_mode is not None:
+                best_selections = self._selections(
+                    best_mode, best_mode, group_mask
+                )
+            self._accumulate(
+                storage.setdefault(label, self._empty_stats()),
+                top1_selections, best_selections, nll[selected]
             )
 
-    @staticmethod
-    def _select_group_horizon(selection, track_mask):
-        """Filter one optional horizon selection by source-track membership."""
-        if selection is None:
-            return None
-        values, tracks = selection
-        return values[track_mask[tracks]], tracks[track_mask[tracks]]
+    def _accumulate(self, stats, top1, best, nll):
+        """Add one batch to a statistics store."""
+        self._accumulate_selections(stats["top1"], top1)
+        if best is not None:
+            self._accumulate_selections(stats["best_mode"], best)
+            stats["multimodal"] = True
+        nll = nll[torch.isfinite(nll)]
+        if nll.numel():
+            stats["nll_sum"] += nll.sum(dtype=torch.float64).cpu()
+            stats["nll_count"] += nll.numel()
 
     def _accumulate_selections(self, stats, selections):
-        """Add all available horizon selections to one statistics store."""
         for horizon, selection in selections.items():
             if selection is not None:
-                self._accumulate_values(stats[horizon], selection[0])
-
-    def _accumulate_values(self, stats, values):
-        """Add finite Mahalanobis values to one horizon's statistics."""
-        values = values[torch.isfinite(values)]
-        if values.numel() == 0:
-            return
-        stats["sum"] += values.sum(dtype=torch.float64)
-        stats["success_counts"] += empirical_coverage(values, self.thresholds)
-        stats["count"] += int(values.numel())
-
-    def _compute_groups(self, grouped_stats):
-        """Convert each label group's state into the public result contract."""
-        return {
-            label: {"calibration": self._compute_stats(stats)}
-            for label, stats in sorted(grouped_stats.items())
-        }
+                values = selection[0]
+                values = values[torch.isfinite(values)]
+                if values.numel():
+                    entry = stats[horizon]
+                    entry["sum"] += values.sum(dtype=torch.float64).cpu()
+                    thresholds = self.thresholds.to(values)
+                    entry["success"] += (values[:, None] <= thresholds).sum(0).cpu()
+                    entry["count"] += values.numel()
 
     def _compute_stats(self, stats):
-        """Convert one accumulated statistics store into calibration metrics."""
-        if stats["overall"]["count"] == 0:
+        if not stats["top1"]["overall"]["count"]:
             return None
-        mean_mahalanobis = stats["overall"]["sum"] / stats["overall"]["count"]
         return {
-            "overall": self._compute_horizon(stats["overall"]),
-            "at_1s": self._compute_horizon(stats["at_1s"]),
-            "at_final": self._compute_horizon(stats["at_final"]),
-            "mean_mahalanobis_squared": mean_mahalanobis.item(),
-            "mean_normalized_mahalanobis": mean_normalized_squared_error(
-                stats["overall"]["sum"],
-                stats["overall"]["count"],
-            ).item(),
+            "predictive_nll": (stats["nll_sum"] / stats["nll_count"]).item(),
+            "top1": self._compute_horizons(stats["top1"]),
+            "best_mode": self._compute_horizons(stats["best_mode"]) if stats["multimodal"] else None,
         }
+
+    def _compute_horizons(self, stats):
+        return {name: self._compute_horizon(stats[name]) for name in HORIZONS}
 
     def _compute_horizon(self, stats):
-        """Convert one horizon's accumulated counts into coverage and ECE."""
-        if stats["count"] == 0:
+        if not stats["count"]:
             return None
         confidence = torch.tensor(self.confidence_levels, dtype=torch.float64)
-        coverage = stats["success_counts"].to(torch.float64) / stats["count"]
-        mean_mahalanobis = stats["sum"] / stats["count"]
-        return {
-            "kind": "gaussian",
-            "num_points": stats["count"],
-            "confidence": confidence.tolist(),
-            "coverage": coverage.tolist(),
-            "thresholds": self.thresholds.tolist(),
-            "ece": expected_calibration_error(confidence, coverage).item(),
-            "mean_mahalanobis_squared": mean_mahalanobis.item(),
-            "mean_normalized_mahalanobis": mean_normalized_squared_error(
-                stats["sum"], stats["count"]
-            ).item(),
-        }
+        coverage = stats["success"].double() / stats["count"]
+        mean = stats["sum"] / stats["count"]
+        return {"kind": "gaussian", "num_points": int(stats["count"]),
+                "confidence": confidence.tolist(), "coverage": coverage.tolist(),
+                "thresholds": self.thresholds.tolist(),
+                "ece": torch.abs(coverage - confidence).mean().item(),
+                "mean_mahalanobis_squared": mean.item(),
+                "mean_normalized_mahalanobis": (mean / 2).item()}
+
+    def _compute_groups(self, groups):
+        return {label: {"calibration": self._compute_stats(stats)}
+                for label, stats in sorted(groups.items())}
+
+    def _empty_stats(self):
+        def horizons():
+            return {name: {"success": torch.zeros(len(self.confidence_levels), dtype=torch.long),
+                           "sum": torch.tensor(0., dtype=torch.float64), "count": 0}
+                    for name in HORIZONS}
+        return {"top1": horizons(), "best_mode": horizons(),
+                "nll_sum": torch.tensor(0., dtype=torch.float64),
+                "nll_count": 0, "multimodal": False}
 
     def _validate_parameters(self):
-        """Validate confidence, stabilization, and sampling parameters."""
-        if not self.confidence_levels:
-            raise ValueError("confidence_levels must not be empty.")
-        if any(not 0.0 < level < 1.0 for level in self.confidence_levels):
+        if not self.confidence_levels or any(not 0 < x < 1 for x in self.confidence_levels):
             raise ValueError("confidence_levels must lie strictly between zero and one.")
-        if self.eps <= 0.0:
-            raise ValueError("eps must be positive.")
-        if self.sample_fps is not None and self.sample_fps <= 0.0:
-            raise ValueError("sample_fps must be positive when provided.")
+        if self.eps <= 0 or (self.sample_fps is not None and self.sample_fps <= 0):
+            raise ValueError("eps and sample_fps must be positive.")
 
     @staticmethod
-    def _validate_labels(categories, raw_classes, num_tracks):
-        """Validate optional label counts against the track dimension."""
-        if categories is not None and len(categories) != num_tracks:
-            raise ValueError("categories must align with the prediction tracks.")
-        if raw_classes is not None and len(raw_classes) != num_tracks:
-            raise ValueError("raw_classes must align with the prediction tracks.")
+    def _validate_labels(categories, raw_classes, count):
+        if categories is not None and len(categories) != count:
+            raise ValueError("categories must align with prediction tracks.")
+        if raw_classes is not None and len(raw_classes) != count:
+            raise ValueError("raw_classes must align with prediction tracks.")
 
     @staticmethod
     def _mask(mask, mean):
-        """Return the supplied mask or an all-valid mask aligned with mean."""
         if mask is None:
             return torch.ones(mean.shape[:-1], dtype=torch.bool, device=mean.device)
         return mask.to(device=mean.device, dtype=torch.bool)
-
-    def _empty_stats(self):
-        """Return independent overall, one-second, and final statistics."""
-        return {
-            horizon: {
-                "success_counts": torch.zeros(
-                    len(self.confidence_levels), dtype=torch.long
-                ),
-                "sum": torch.tensor(0.0, dtype=torch.float64),
-                "count": 0,
-            }
-            for horizon in ("overall", "at_1s", "at_final")
-        }

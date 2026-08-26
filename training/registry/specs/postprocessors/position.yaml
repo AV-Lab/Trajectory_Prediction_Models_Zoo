@@ -1,7 +1,7 @@
 component_type: postprocessor
-name: trajectory
+name: position
 aliases: []
-class_path: modules.postprocessors.absolute.AbsolutePostprocessor
+class_path: modules.postprocessors.position.PositionPostprocessor
 description: Converts displacement means and optional covariances into absolute position distributions.
 
 params: {}

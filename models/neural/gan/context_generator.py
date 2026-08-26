@@ -7,7 +7,7 @@ import math
 import torch
 import torch.nn as nn
 
-from models.components.trajectory import AutoregressiveLSTMDecoder, DirectMLPDecoder
+from models.components.trajectory import AutoregressiveLSTMDecoder, MLPDecoder
 
 
 class ContextGenerator(nn.Module):
@@ -81,7 +81,7 @@ class ContextGenerator(nn.Module):
                 embed_input=False,
             )
         else:
-            self.decoder = DirectMLPDecoder(
+            self.decoder = MLPDecoder(
                 input_dim=self.decoder_hidden_dim,
                 feature_dim=self.decoder_hidden_dim,
                 pred_len=self.pred_len,

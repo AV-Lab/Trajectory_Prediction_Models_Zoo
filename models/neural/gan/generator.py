@@ -5,7 +5,7 @@
 import torch
 import torch.nn as nn
 
-from models.components.trajectory import AutoregressiveLSTMDecoder, DirectMLPDecoder
+from models.components.trajectory import AutoregressiveLSTMDecoder, MLPDecoder
 
 
 class BaseGenerator(nn.Module):
@@ -242,7 +242,7 @@ class DirectGenerator(BaseGenerator):
             noise_type=noise_type,
             noise_mix_type=noise_mix_type,
         )
-        self.decoder = DirectMLPDecoder(
+        self.decoder = MLPDecoder(
             input_dim=self.decoder_hidden_dim,
             feature_dim=self.decoder_hidden_dim,
             pred_len=self.pred_len,

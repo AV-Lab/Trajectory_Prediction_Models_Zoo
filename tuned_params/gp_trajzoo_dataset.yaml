@@ -1,0 +1,6 @@
+components:
+  model:
+    name: gp
+    params:
+      matern_nu: 2.5
+      smooth_kernel: rbf

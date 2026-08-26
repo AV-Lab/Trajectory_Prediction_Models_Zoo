@@ -10,6 +10,7 @@ from .conversion import (
     parse_int,
 )
 from .map_geometry import finite_xy, polygon_exterior_xy, resample_polyline
+from .neural import build_mlp
 from .sequence_lengths import (
     resolve_minimum_sequence_length,
     resolve_sequence_length,
@@ -30,6 +31,7 @@ from .dynamics import (
 __all__ = [
     "CANONICAL_CLASSES",
     "UNKNOWN",
+    "build_mlp",
     "first_non_null",
     "finite_xy",
     "homogeneous_transform",

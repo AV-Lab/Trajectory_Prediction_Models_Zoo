@@ -4,13 +4,12 @@
 import torch
 
 
-class AbsolutePostprocessor:
+class PositionPostprocessor:
     """Reconstruct absolute position distributions from displacement distributions.
 
-    The coordinate dimension is inferred from ``last_position``. Any trailing
-    prediction channels are returned unchanged. For dictionary inputs,
-    optional per-step displacement ``covariances`` are cumulatively summed
-    under the independent-increment assumption.
+    Displacement trajectories are cumulatively summed from ``last_position``.
+    Optional per-step displacement covariances are cumulatively summed under
+    the independent-increment assumption. Mode probabilities are unchanged.
     """
 
     def process(self, pred, last_position):
@@ -18,49 +17,42 @@ class AbsolutePostprocessor:
         Convert model outputs into absolute future trajectories.
 
         Args:
-            pred (torch.Tensor or dict): A tensor ``[..., T, C]`` whose first
-                ``D`` channels are displacements, or a dictionary containing
-                ``pred_trajs`` and optional displacement ``covariances`` with
-                shape ``[..., T, D, D]``. ``D`` is inferred from
-                ``last_position``.
+            pred (dict): Unified prediction containing ``trajectories`` shaped
+                ``[N,K,T,D]``, ``probabilities`` shaped ``[N,K]``, and optional
+                ``covariances`` shaped ``[N,K,T,D,D]``.
             last_position (torch.Tensor or Sequence): The last observed absolute
                 position, ``[N, D]`` or ``[D]``, broadcast across time and modes.
 
         Returns:
-            torch.Tensor or dict: The same structure as the input, with
-                coordinates converted to absolute and optional displacement
-                covariances converted to positional covariances. Other fields
-                are unchanged.
+            dict: Unified prediction with absolute trajectories and positional
+                covariances. Probabilities are unchanged.
         """
-        if isinstance(pred, dict):
-            processed = dict(pred)
-            processed["pred_trajs"] = self.process(pred["pred_trajs"], last_position)
-            if pred.get("covariances") is not None:
-                processed["covariances"] = self._to_position_covariances(
-                    pred["covariances"],
-                    processed["pred_trajs"],
-                    last_position,
-                )
-            return processed
-
-        if not isinstance(pred, torch.Tensor):
-            pred = torch.as_tensor(pred, dtype=torch.float32)
-
+        if not isinstance(pred, dict):
+            raise TypeError("PositionPostprocessor expects a prediction dictionary.")
+        trajectories = pred["trajectories"]
+        probabilities = pred["probabilities"]
+        covariances = pred["covariances"]
         anchor = torch.as_tensor(last_position)
         if anchor.dim() < 1 or anchor.size(-1) < 1:
             raise ValueError("last_position must have shape [D] or [N, D].")
         dimension = anchor.size(-1)
-        if pred.size(-1) < dimension:
+        if trajectories.size(-1) != dimension:
             raise ValueError(
-                "Prediction has fewer channels than the coordinate dimension."
+                "Trajectory and anchor coordinate dimensions must match."
             )
-
-        coords = pred[..., :dimension]
-        absolute_coords = self._to_absolute(coords, last_position)
-
-        if pred.shape[-1] > dimension:
-            return torch.cat([absolute_coords, pred[..., dimension:]], dim=-1)
-        return absolute_coords
+        absolute = self._to_absolute(trajectories, last_position)
+        position_covariances = None
+        if covariances is not None:
+            position_covariances = self._to_position_covariances(
+                covariances,
+                absolute,
+                last_position,
+            )
+        return {
+            "trajectories": absolute,
+            "probabilities": probabilities,
+            "covariances": position_covariances,
+        }
 
     @staticmethod
     def _to_absolute(coords, last_position):
@@ -117,7 +109,7 @@ class AbsolutePostprocessor:
         expected_shape = trajectories.shape[:-1] + (dimension, dimension)
         if covariances.shape != expected_shape:
             raise ValueError(
-                "covariances must align with pred_trajs and have shape "
+                "covariances must align with trajectories and have shape "
                 "[..., T, D, D]."
             )
         return torch.cumsum(covariances, dim=-3)

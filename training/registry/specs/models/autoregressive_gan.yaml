@@ -28,7 +28,7 @@ compatibility:
   dataloaders: [track]
   preprocessors: [displacement]
   trajectory_encoders: [lstm, mlp]
-  postprocessors: [trajectory]
+  postprocessors: [position]
   heads: [point]
   losses: [adversarial_variety]
   map:

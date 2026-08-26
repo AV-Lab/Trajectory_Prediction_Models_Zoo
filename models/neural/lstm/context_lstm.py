@@ -8,79 +8,39 @@ import torch
 import torch.nn as nn
 
 from models.base_model import BaseModel
-from models.components.trajectory import DirectMLPDecoder
-
-
-def _make_mlp(
-    input_dim,
-    output_dim,
-    hidden_dim,
-    num_layers,
-    dropout,
-):
-    """Build an MLP with ReLU activations and optional hidden dropout.
-
-    Args:
-        input_dim: Number of input features.
-        output_dim: Number of output features.
-        hidden_dim: Number of features in each hidden layer.
-        num_layers: Total number of linear layers.
-        dropout: Dropout probability after hidden activations.
-
-    Returns:
-        A linear layer when ``num_layers`` is one, otherwise an MLP.
-    """
-    hidden_dim = int(hidden_dim if hidden_dim is not None else input_dim)
-    num_layers = int(num_layers)
-    if num_layers < 1:
-        raise ValueError("decoder_num_layers must be at least 1.")
-    if num_layers == 1:
-        return nn.Linear(input_dim, output_dim)
-
-    layers = []
-    current_dim = input_dim
-    for _ in range(num_layers - 1):
-        layers.extend([nn.Linear(current_dim, hidden_dim), nn.ReLU()])
-        if dropout > 0.0:
-            layers.append(nn.Dropout(dropout))
-        current_dim = hidden_dim
-    layers.append(nn.Linear(current_dim, output_dim))
-    return nn.Sequential(*layers)
+from models.components.trajectory import MLPDecoder
+from utils.neural import build_mlp
 
 
 class ContextLSTM(BaseModel):
-    """Context-aware multimodal trajectory predictor operating in world axes.
+    """Direct LSTM predictor with independently optional scene context.
 
-    The model processes every valid agent in a scene. A shared LSTM first
-    encodes each agent's observed displacement sequence. Its final hidden
-    state becomes a query over map tokens produced by the configured map
-    preprocessor and encoder. When interaction components are configured,
-    their per-agent representation is concatenated with the motion and map
-    representations. A fusion layer then produces the state used to decode
-    multiple future displacement hypotheses and their confidence scores.
+    A registered trajectory encoder processes every valid agent history. Map
+    and interaction branches may be configured independently, together, or
+    omitted. Available context vectors are concatenated with motion and fused
+    before direct decoding over the complete future horizon.
 
-    Trajectories, map geometry, and interaction features remain in the world
-    coordinate orientation. The postprocessor anchors predicted displacements
-    at each agent's last observed position to produce absolute trajectories.
+    Displacement preprocessing pairs with position postprocessing; relative
+    position preprocessing pairs with translation postprocessing. Point,
+    Gaussian, bivariate-Gaussian, and trajectory-level GMM heads follow the
+    same contracts as the trajectory-only LSTM.
 
     Raw input follows the scene layout: ``batch["objects"]`` contains one
     object list per scene and ``batch["samples"]`` contains corresponding map
     data. ``preprocess`` creates padded ``[B, N, ...]`` tensors and masks.
-    ``forward`` returns multimodal predictions shaped
-    ``[B, N, K, pred_len, output_dim]`` plus mode confidences and map
-    attention weights.
+    ``predict`` removes scene padding and returns the unified trajectory,
+    probability, covariance, and track-ID dictionary.
     """
 
     def __init__(
         self,
         prediction_head,
+        trajectory_encoder,
         map_encoder,
         obs_len,
         pred_len,
         input_dim,
-        embedding_dim,
         hidden_dim,
-        num_layers,
         dropout,
         num_modes,
         decoder_hidden_dim,
@@ -95,13 +55,12 @@ class ContextLSTM(BaseModel):
 
         Args:
             prediction_head: Converts decoder features into trajectory values.
+            trajectory_encoder: Encodes masked agent histories.
             map_encoder: Encodes preprocessed map features into map tokens.
             obs_len: Number of observed trajectory states.
             pred_len: Number of future states to predict.
             input_dim: Coordinate or displacement feature dimension.
-            embedding_dim: LSTM input-embedding dimension.
-            hidden_dim: LSTM and fused-context dimension.
-            num_layers: Number of stacked LSTM layers.
+            hidden_dim: Fused-context and decoder dimension.
             dropout: Dropout probability used by the LSTM and decoder MLPs.
             num_modes: Number of trajectory hypotheses per agent.
             decoder_hidden_dim: Hidden dimension of decoder MLPs.
@@ -119,53 +78,57 @@ class ContextLSTM(BaseModel):
             preprocessor=preprocessor,
             postprocessor=postprocessor,
         )
-        if prediction_head is None:
-            raise ValueError("ContextLSTM requires a prediction_head.")
-        if map_encoder is None:
-            raise ValueError("ContextLSTM requires a map_encoder.")
-        if map_preprocessor is None:
-            raise ValueError("ContextLSTM requires a map_preprocessor.")
-
         self.input_dim = int(input_dim)
-        self.embedding_dim = int(embedding_dim)
         self.hidden_dim = int(hidden_dim)
-        self.num_layers = int(num_layers)
         self.dropout = float(dropout)
         self.obs_len = int(obs_len)
         self.pred_len = int(pred_len)
-        self.num_modes = int(num_modes)
+        self.requested_num_modes = int(num_modes)
         self.prediction_head = prediction_head
+        self.trajectory_encoder = trajectory_encoder
         self.map_encoder = map_encoder
         self.map_preprocessor = map_preprocessor
-        self.map_preprocessor.rotate_to_target_heading = False
         self.interaction_preprocessor = interaction_preprocessor
         self.interaction_encoder = interaction_encoder
-        self.output_dim = prediction_head.output_dim
-
+        self.output_dim = (
+            None if prediction_head is None else prediction_head.output_dim
+        )
+        self.trajectory_level_head = bool(
+            getattr(self.prediction_head, "trajectory_level", False)
+        )
+        self.single_mode_head = bool(
+            getattr(self.prediction_head, "requires_single_mode", False)
+        )
+        self.num_modes = int(
+            self.prediction_head.num_modes
+            if self.trajectory_level_head
+            else self.requested_num_modes
+        )
+        self._validate_parameters()
         self._validate_map_dimensions()
 
-        self.input_embedding = nn.Sequential(
-            nn.Linear(self.input_dim, self.embedding_dim),
-            nn.ReLU(),
+        encoder_dim = int(self.trajectory_encoder.embedding_dim)
+        self.motion_projection = (
+            nn.Identity()
+            if encoder_dim == self.hidden_dim
+            else nn.Linear(encoder_dim, self.hidden_dim)
         )
-        self.encoder = nn.LSTM(
-            input_size=self.embedding_dim,
-            hidden_size=self.hidden_dim,
-            num_layers=self.num_layers,
-            batch_first=True,
-            dropout=self.dropout if self.num_layers > 1 else 0.0,
-        )
-
-        self.map_dim = int(
-            getattr(map_encoder, "embedding_dim", self.hidden_dim)
+        self.map_dim = (
+            0
+            if self.map_encoder is None
+            else int(getattr(self.map_encoder, "embedding_dim", self.hidden_dim))
         )
         self.interaction_dim = (
             0
             if interaction_encoder is None
             else int(interaction_encoder.embedding_dim)
         )
-        self.map_query = nn.Linear(self.hidden_dim, self.map_dim)
-        self.map_key = nn.Linear(self.map_dim + 2, self.map_dim)
+        self.map_query = (
+            None if self.map_dim == 0 else nn.Linear(self.hidden_dim, self.map_dim)
+        )
+        self.map_key = (
+            None if self.map_dim == 0 else nn.Linear(self.map_dim + 2, self.map_dim)
+        )
         self.context_fusion = nn.Sequential(
             nn.Linear(
                 self.hidden_dim + self.map_dim + self.interaction_dim,
@@ -174,22 +137,63 @@ class ContextLSTM(BaseModel):
             nn.ReLU(),
         )
 
-        self.direct_decoder = DirectMLPDecoder(
-            input_dim=self.hidden_dim,
-            feature_dim=self.hidden_dim,
-            pred_len=self.pred_len,
-            num_modes=self.num_modes,
-            hidden_dim=decoder_hidden_dim,
-            num_layers=decoder_num_layers,
-            dropout=self.dropout,
-        )
-        self.confidence_head = _make_mlp(
-            input_dim=self.hidden_dim,
-            output_dim=self.num_modes,
-            hidden_dim=decoder_hidden_dim,
-            num_layers=decoder_num_layers,
-            dropout=self.dropout,
-        )
+        if self.trajectory_level_head:
+            self.decoder = None
+            self.confidence_head = None
+        else:
+            self.decoder = MLPDecoder(
+                input_dim=self.hidden_dim,
+                feature_dim=self.hidden_dim,
+                pred_len=self.pred_len,
+                num_modes=self.num_modes,
+                hidden_dim=decoder_hidden_dim,
+                num_layers=decoder_num_layers,
+                dropout=self.dropout,
+            )
+            self.confidence_head = (
+                build_mlp(
+                    input_dim=self.hidden_dim,
+                    output_dim=self.num_modes,
+                    hidden_dim=decoder_hidden_dim,
+                    num_layers=decoder_num_layers,
+                    dropout=self.dropout,
+                )
+                if self.num_modes > 1
+                else None
+            )
+
+    def _validate_parameters(self):
+        """Validate model components, dimensions, and optional branch pairs."""
+        if self.prediction_head is None:
+            raise ValueError("ContextLSTM requires a prediction_head.")
+        if self.trajectory_encoder is None:
+            raise ValueError("ContextLSTM requires a trajectory_encoder.")
+        if self.preprocessor is None or self.postprocessor is None:
+            raise ValueError("ContextLSTM requires trajectory preprocessing and postprocessing.")
+        if (self.map_preprocessor is None) != (self.map_encoder is None):
+            raise ValueError("Map preprocessor and encoder must be configured together.")
+        if (self.interaction_preprocessor is None) != (self.interaction_encoder is None):
+            raise ValueError(
+                "Interaction preprocessor and encoder must be configured together."
+            )
+        if self.obs_len < 2 or self.pred_len < 1:
+            raise ValueError("obs_len must be at least 2 and pred_len must be positive.")
+        if self.input_dim < 1 or self.hidden_dim < 1:
+            raise ValueError("input_dim and hidden_dim must be positive.")
+        if int(self.trajectory_encoder.input_dim) != self.input_dim:
+            raise ValueError("trajectory_encoder.input_dim must match model input_dim.")
+        encoder_obs_len = getattr(self.trajectory_encoder, "obs_len", None)
+        expected_obs_len = self.obs_len + int(self.preprocessor.sequence_length_offset)
+        if encoder_obs_len is not None and int(encoder_obs_len) != expected_obs_len:
+            raise ValueError("trajectory_encoder.obs_len does not match preprocessing.")
+        if not 0.0 <= self.dropout < 1.0:
+            raise ValueError("dropout must be in [0, 1).")
+        if self.single_mode_head and self.requested_num_modes != 1:
+            raise ValueError(
+                f"{type(self.prediction_head).__name__} requires num_modes=1."
+            )
+        if self.num_modes < 1:
+            raise ValueError("num_modes must be at least 1.")
 
     def _validate_map_dimensions(self):
         """Ensure map preprocessing and encoding use compatible dimensions.
@@ -200,6 +204,8 @@ class ContextLSTM(BaseModel):
         Returns:
             None.
         """
+        if self.map_encoder is None:
+            return
         map_num_points = getattr(self.map_encoder, "num_points", None)
         preprocessor_num_points = getattr(
             self.map_preprocessor,
@@ -239,18 +245,18 @@ class ContextLSTM(BaseModel):
             batch: Scene dictionary containing ``objects`` and ``samples``.
 
         Returns:
-            A copy of ``batch`` with ``input``, ``output``, and ``metadata``
-            dictionaries used by the model, losses, and evaluation pipeline.
+            Minimal ``input``, ``output``, and ``metadata`` dictionaries used
+            by the model, losses, and evaluation pipeline.
         """
         if not isinstance(batch, dict):
             raise TypeError("ContextLSTM.preprocess expects a batch dict.")
-        if batch.get("layout") != "scene":
+        if batch["layout"] != "scene":
             raise ValueError("ContextLSTM expects the scene layout.")
 
         raw_scenes, scenes, selected_indices = self._select_scene_objects(
             batch
         )
-        samples = batch.get("samples", [])
+        samples = batch["samples"]
         batch_size = len(scenes)
         max_agents = max(
             max((len(objects) for objects in scenes), default=0),
@@ -262,52 +268,43 @@ class ContextLSTM(BaseModel):
             batch_size,
             max_agents,
         )
-        map_features = self._prepare_map_features(
-            scenes,
-            samples,
-            max_agents,
+        map_features = (
+            None
+            if self.map_preprocessor is None
+            else self._prepare_map_features(scenes, samples, max_agents)
         )
         num_agents = [len(objects) for objects in scenes]
         interaction_features = self._prepare_interaction_features(
             tensors["last_position"],
-            tensors["obs_disp"],
+            tensors["obs_traj"],
             agent_mask,
             num_agents,
         )
 
         model_input = {
-            "obs_traj": tensors["obs_traj"],
-            "obs_disp": tensors["obs_disp"],
-            "obs_mask": tensors["obs_mask"],
+            "observation": tensors["observation"],
+            "observation_mask": tensors["observation_mask"],
             "agent_mask": agent_mask,
             "last_position": tensors["last_position"],
             "target_agent": target_agent,
-            "map_features": map_features,
-            "pred_len": self.pred_len,
         }
+        if map_features is not None:
+            model_input["map_features"] = map_features
         if interaction_features is not None:
             model_input["interaction_features"] = interaction_features
 
-        model_batch = dict(batch)
-        model_batch["input"] = model_input
-        model_batch["output"] = {
-            "target": tensors["future_disp"],
-            "mask": tensors["future_mask"],
-            "future_traj": tensors["future_traj"],
-            "future_disp": tensors["future_disp"],
-            "future_mask": tensors["future_mask"],
-            "last_position": tensors["last_position"],
-            "target_agent": target_agent,
-            "agent_mask": agent_mask,
+        return {
+            "input": model_input,
+            "output": {
+                "target": tensors["target"],
+                "mask": tensors["future_mask"],
+                "target_agent": target_agent,
+                "agent_mask": agent_mask,
+            },
+            "metadata": self._build_metadata(
+                batch, raw_scenes, scenes, selected_indices, num_agents
+            ),
         }
-        model_batch["metadata"] = self._build_metadata(
-            batch,
-            raw_scenes,
-            scenes,
-            selected_indices,
-            num_agents,
-        )
-        return model_batch
 
     @staticmethod
     def _select_scene_objects(batch):
@@ -320,7 +317,7 @@ class ContextLSTM(BaseModel):
             A tuple of the original scene lists, filtered scene lists, and the
             selected objects' indices within their original scenes.
         """
-        raw_scenes = batch.get("objects", [])
+        raw_scenes = batch["objects"]
         selected_indices = [
             [
                 object_index
@@ -347,31 +344,28 @@ class ContextLSTM(BaseModel):
             A tuple containing the trajectory tensor dictionary, valid-agent
             mask, and target-agent mask.
         """
+        observation_len = self.obs_len + int(
+            self.preprocessor.sequence_length_offset
+        )
         tensors = {
+            "observation": torch.zeros(
+                batch_size, max_agents, observation_len, self.input_dim
+            ),
+            "observation_mask": torch.zeros(
+                batch_size, max_agents, observation_len, dtype=torch.bool
+            ),
             "obs_traj": torch.zeros(
                 batch_size,
                 max_agents,
                 self.obs_len,
                 self.input_dim,
             ),
-            "obs_disp": torch.zeros(
-                batch_size,
-                max_agents,
-                self.obs_len - 1,
-                self.input_dim,
-            ),
-            "obs_mask": torch.zeros(
-                batch_size,
-                max_agents,
-                self.obs_len,
-                dtype=torch.bool,
-            ),
             "last_position": torch.zeros(
                 batch_size,
                 max_agents,
                 self.input_dim,
             ),
-            "future_disp": torch.zeros(
+            "target": torch.zeros(
                 batch_size,
                 max_agents,
                 self.pred_len,
@@ -384,9 +378,6 @@ class ContextLSTM(BaseModel):
                 dtype=torch.bool,
             ),
         }
-        tensors["future_traj"] = torch.zeros_like(
-            tensors["future_disp"]
-        )
         agent_mask = torch.zeros(
             batch_size,
             max_agents,
@@ -397,9 +388,9 @@ class ContextLSTM(BaseModel):
         for scene_index, objects in enumerate(scenes):
             for agent_index, obj in enumerate(objects):
                 processed = self.preprocessor.process(
-                    past_traj=obj.get("past_traj", []),
-                    current_state=obj.get("current_state"),
-                    future_traj=obj.get("future_traj"),
+                    past_traj=obj["past_traj"],
+                    current_state=obj["current_state"],
+                    future_traj=obj["future_traj"],
                     obs_len=self.obs_len,
                     pred_len=self.pred_len,
                 )
@@ -417,8 +408,8 @@ class ContextLSTM(BaseModel):
                 )
         return tensors, agent_mask, target_agent
 
-    @staticmethod
     def _assign_agent_features(
+        self,
         tensors,
         scene_index,
         agent_index,
@@ -435,11 +426,18 @@ class ContextLSTM(BaseModel):
         Returns:
             None.
         """
-        for key in ("obs_traj", "obs_disp", "obs_mask", "last_position"):
-            tensors[key][scene_index, agent_index] = processed[key]
-        if "future_disp" in processed:
-            for key in ("future_disp", "future_traj", "future_mask"):
-                tensors[key][scene_index, agent_index] = processed[key]
+        observation = processed[self.preprocessor.observation_field]
+        observation_mask = processed["obs_mask"]
+        if observation.size(0) != observation_mask.size(0):
+            observation_mask = observation_mask[1:] & observation_mask[:-1]
+        tensors["observation"][scene_index, agent_index] = observation
+        tensors["observation_mask"][scene_index, agent_index] = observation_mask
+        tensors["obs_traj"][scene_index, agent_index] = processed["obs_traj"]
+        tensors["last_position"][scene_index, agent_index] = processed["last_position"]
+        target_field = self.preprocessor.target_field
+        if target_field in processed:
+            tensors["target"][scene_index, agent_index] = processed[target_field]
+            tensors["future_mask"][scene_index, agent_index] = processed["future_mask"]
 
     @staticmethod
     def _build_metadata(
@@ -462,20 +460,14 @@ class ContextLSTM(BaseModel):
             A metadata dictionary for evaluation and result alignment.
         """
         return {
-            "sample_ids": batch.get("sample_ids", []),
-            "scene_ids": batch.get("scene_ids", []),
+            "sample_ids": batch["sample_ids"],
+            "scene_ids": batch["scene_ids"],
             "track_ids": [
-                [obj.get("track_id") for obj in objects]
+                [obj["track_id"] for obj in objects]
                 for objects in scenes
             ],
             "class_names": [
-                [
-                    obj.get(
-                        "agent_class",
-                        obj.get("class", "unknown"),
-                    )
-                    for obj in objects
-                ]
+                [obj["agent_class"] for obj in objects]
                 for objects in scenes
             ],
             "selected_indices": selected_indices,
@@ -565,7 +557,7 @@ class ContextLSTM(BaseModel):
     def _prepare_interaction_features(
         self,
         last_position,
-        obs_disp,
+        obs_traj,
         agent_mask,
         num_agents,
     ):
@@ -573,8 +565,8 @@ class ContextLSTM(BaseModel):
 
         Args:
             last_position: Agent positions shaped ``[B, N, input_dim]``.
-            obs_disp: Observed displacements shaped
-                ``[B, N, obs_len - 1, input_dim]``.
+            obs_traj: Observed positions shaped
+                ``[B, N, obs_len, input_dim]``.
             agent_mask: Valid-agent mask shaped ``[B, N]``.
             num_agents: Unpadded agent count for each scene.
 
@@ -584,12 +576,13 @@ class ContextLSTM(BaseModel):
         """
         if self.interaction_preprocessor is None:
             return None
+        latest_displacement = obs_traj[:, :, -1] - obs_traj[:, :, -2]
         per_scene = []
         for scene_index, count in enumerate(num_agents):
             features = self.interaction_preprocessor(
                 positions=last_position[scene_index, :count],
                 agent_mask=agent_mask[scene_index, :count],
-                displacements=obs_disp[scene_index, :count, -1],
+                displacements=latest_displacement[scene_index, :count],
             )
             per_scene.append({
                 key: value
@@ -606,25 +599,21 @@ class ContextLSTM(BaseModel):
         """Encode each agent's observed motion sequence.
 
         Args:
-            inputs: Model-input dictionary containing ``obs_disp`` or
-                ``obs_traj`` shaped ``[B, N, T, input_dim]``.
+            inputs: Model-input dictionary containing ``observation`` and its
+                aligned validity mask.
 
         Returns:
-            A tuple containing the LSTM hidden-state stack, batch size, and
-            padded agent count.
+            Motion embeddings shaped ``[B,N,hidden_dim]``.
         """
-        obs_input = inputs.get("obs_disp")
-        if obs_input is None:
-            obs_input = inputs["obs_traj"]
-        batch_size, num_agents = obs_input.shape[:2]
-        flat = obs_input.reshape(
-            batch_size * num_agents,
-            obs_input.size(2),
-            self.input_dim,
+        observation = inputs["observation"]
+        observation_mask = inputs["observation_mask"]
+        if observation.dim() != 4 or observation.size(-1) != self.input_dim:
+            raise ValueError("observation must have shape [B,N,T,input_dim].")
+        if observation_mask.shape != observation.shape[:-1]:
+            raise ValueError("observation_mask must have shape [B,N,T].")
+        return self.motion_projection(
+            self.trajectory_encoder(observation, observation_mask)
         )
-        embedded = self.input_embedding(flat)
-        _, (hidden, _) = self.encoder(embedded)
-        return hidden, batch_size, num_agents
 
     def _encode_map(self, motion_hidden, inputs):
         """Encode map tensors and attend to them from each motion state.
@@ -637,7 +626,9 @@ class ContextLSTM(BaseModel):
         Returns:
             A tuple of per-agent map context and map-attention weights.
         """
-        map_features = inputs.get("map_features")
+        if self.map_encoder is None:
+            return None, None
+        map_features = inputs["map_features"]
         if not isinstance(map_features, dict):
             raise TypeError(
                 "inputs['map_features'] must be a tensor dictionary."
@@ -649,12 +640,11 @@ class ContextLSTM(BaseModel):
                 "(map_tokens, map_mask, map_positions)."
             )
         map_tokens, map_mask, map_positions = encoded_map
-        agent_mask = inputs.get("agent_mask")
-        if agent_mask is not None:
-            map_mask = map_mask & agent_mask.to(
-                device=map_mask.device,
-                dtype=torch.bool,
-            ).unsqueeze(-1)
+        agent_mask = inputs["agent_mask"]
+        map_mask = map_mask & agent_mask.to(
+            device=map_mask.device,
+            dtype=torch.bool,
+        ).unsqueeze(-1)
         return self._attend_map(
             motion_hidden,
             map_tokens,
@@ -721,7 +711,7 @@ class ContextLSTM(BaseModel):
         """
         if self.interaction_encoder is None:
             return None
-        interaction_features = inputs.get("interaction_features")
+        interaction_features = inputs["interaction_features"]
         if not isinstance(interaction_features, dict):
             raise TypeError(
                 "inputs['interaction_features'] must be a tensor dictionary."
@@ -739,27 +729,24 @@ class ContextLSTM(BaseModel):
             )
         return interaction_context
 
-    def _encode_and_fuse(self, inputs):
-        """Fuse motion, map, and optional interaction representations.
+    def _fuse_context(self, inputs):
+        """Fuse motion with independently optional map and interaction context.
 
         Args:
             inputs: Preprocessed model-input dictionary.
 
         Returns:
-            A tuple containing the fused LSTM hidden-state stack, batch size,
-            padded agent count, and map-attention weights.
+            Fused agent embeddings and optional map-attention weights.
         """
-        hidden, batch_size, num_agents = self._encode_motion(inputs)
-        motion_hidden = hidden[-1].reshape(
-            batch_size,
-            num_agents,
-            self.hidden_dim,
-        )
+        motion_hidden = self._encode_motion(inputs)
+        batch_size, num_agents = motion_hidden.shape[:2]
         map_context, map_attention = self._encode_map(
             motion_hidden,
             inputs,
         )
-        contexts = [motion_hidden, map_context]
+        contexts = [motion_hidden]
+        if map_context is not None:
+            contexts.append(map_context)
         interaction_context = self._encode_interaction(
             inputs,
             batch_size,
@@ -769,19 +756,12 @@ class ContextLSTM(BaseModel):
             contexts.append(interaction_context)
 
         fused = self.context_fusion(torch.cat(contexts, dim=-1))
-        agent_mask = inputs.get("agent_mask")
-        if agent_mask is not None:
-            fused = fused * agent_mask.to(
-                device=fused.device,
-                dtype=fused.dtype,
-            ).unsqueeze(-1)
-
-        fused_hidden = hidden.clone()
-        fused_hidden[-1] = fused.reshape(
-            batch_size * num_agents,
-            self.hidden_dim,
-        )
-        return fused_hidden, batch_size, num_agents, map_attention
+        agent_mask = inputs["agent_mask"]
+        fused = fused * agent_mask.to(
+            device=fused.device,
+            dtype=fused.dtype,
+        ).unsqueeze(-1)
+        return fused, map_attention
 
     def postprocess(self, raw_output, model_input):
         """Convert raw predictions to the configured output format.
@@ -794,12 +774,54 @@ class ContextLSTM(BaseModel):
             Postprocessed prediction dictionary, or ``raw_output`` when no
             postprocessor is configured.
         """
-        if self.postprocessor is None:
-            return raw_output
-        return self.postprocessor.process(
-            raw_output,
-            model_input["last_position"],
+        if isinstance(raw_output, dict) and "mode_means" in raw_output:
+            prediction = {
+                "trajectories": raw_output["mode_means"],
+                "probabilities": raw_output["mode_probabilities"],
+                "covariances": raw_output["mode_covariances"],
+            }
+        elif isinstance(raw_output, dict):
+            prediction = {
+                "trajectories": raw_output["pred_trajs"],
+                "probabilities": raw_output["confidences"],
+                "covariances": None,
+            }
+        else:
+            trajectories = raw_output[..., : self.input_dim].unsqueeze(-3)
+            covariances = None
+            if raw_output.size(-1) == 4:
+                covariances = torch.diag_embed(
+                    torch.exp(raw_output[..., 2:4])
+                ).unsqueeze(-4)
+            elif raw_output.size(-1) == 5:
+                variance_x = torch.exp(raw_output[..., 2])
+                variance_y = torch.exp(raw_output[..., 3])
+                covariance_xy = raw_output[..., 4] * torch.sqrt(
+                    variance_x * variance_y
+                )
+                covariances = torch.stack(
+                    [variance_x, covariance_xy, covariance_xy, variance_y],
+                    dim=-1,
+                ).reshape(*raw_output.shape[:-1], 2, 2).unsqueeze(-4)
+            elif raw_output.size(-1) != self.input_dim:
+                raise ValueError(
+                    "ContextLSTM output has an unsupported channel dimension."
+                )
+            prediction = {
+                "trajectories": trajectories,
+                "probabilities": torch.ones(
+                    trajectories.shape[:-2],
+                    device=trajectories.device,
+                    dtype=trajectories.dtype,
+                ),
+                "covariances": covariances,
+            }
+        output = self.postprocessor.process(
+            prediction, model_input["last_position"]
         )
+        if isinstance(raw_output, dict) and "map_attention" in raw_output:
+            output["map_attention"] = raw_output["map_attention"]
+        return output
 
     @classmethod
     def _move_to_device(cls, value, device):
@@ -839,13 +861,19 @@ class ContextLSTM(BaseModel):
             sample: Scene dictionary containing objects and map data.
 
         Returns:
-            A dictionary containing absolute trajectory hypotheses,
-            probabilities, and ``None`` covariances.
+            Absolute trajectory hypotheses, probabilities, optional
+            covariances, aligned track IDs, and optional map attention.
         """
         batch = {
             "layout": "scene",
-            "objects": [sample.get("objects", [])],
+            "objects": [sample["objects"]],
             "samples": [sample],
+            "sample_ids": [
+                sample["sample_id"]
+                if "sample_id" in sample
+                else sample["scenario_id"]
+            ],
+            "scene_ids": [sample["scene_id"]],
         }
         model_batch = self.preprocess(batch)
         device = next(self.parameters()).device
@@ -855,11 +883,24 @@ class ContextLSTM(BaseModel):
         )
         raw_output = self.forward(model_input)
         output = self.postprocess(raw_output, model_input)
-        return {
-            "trajectories": output["pred_trajs"],
-            "probabilities": output["confidences"],
-            "covariances": None,
+        valid_agents = model_input["agent_mask"]
+        prediction = {
+            "trajectories": output["trajectories"][valid_agents],
+            "probabilities": (
+                None
+                if output["probabilities"] is None
+                else output["probabilities"][valid_agents]
+            ),
+            "covariances": (
+                None
+                if output["covariances"] is None
+                else output["covariances"][valid_agents]
+            ),
+            "track_ids": model_batch["metadata"]["track_ids"][0],
         }
+        if "map_attention" in output and output["map_attention"] is not None:
+            prediction["map_attention"] = output["map_attention"][valid_agents]
+        return self._move_to_device(prediction, torch.device("cpu"))
 
     def forward(self, inputs):
         """Decode multimodal trajectories and confidence scores.
@@ -869,50 +910,26 @@ class ContextLSTM(BaseModel):
                 optional interaction tensors.
 
         Returns:
-            A dictionary containing predicted displacements ``pred_trajs``,
-            confidence logits, normalized confidences, and map-attention
-            weights.
+            Trajectory-level head output, one per-step head tensor, or a
+            multimodal point prediction with confidence scores.
         """
-        pred_len = int(inputs.get("pred_len", self.pred_len))
-        if pred_len != self.pred_len:
-            raise ValueError(
-                "ContextLSTM pred_len must match its configured horizon."
-            )
-
-        hidden, batch_size, num_agents, map_attention = (
-            self._encode_and_fuse(inputs)
-        )
-        latent = hidden[-1]
-        features = self.direct_decoder(latent)
-        pred_trajs = self.prediction_head(features).reshape(
-            batch_size,
-            num_agents,
-            self.num_modes,
-            self.pred_len,
-            -1,
-        )
-        conf_logits = self.confidence_head(latent).reshape(
-            batch_size,
-            num_agents,
-            self.num_modes,
-        )
+        latent, map_attention = self._fuse_context(inputs)
+        if self.trajectory_level_head:
+            output = self.prediction_head(latent)
+            output["map_attention"] = map_attention
+            return output
+        features = self.decoder(latent)
+        pred_trajs = self.prediction_head(features)
+        if self.num_modes == 1:
+            return pred_trajs.squeeze(-3)
+        conf_logits = self.confidence_head(latent)
         confidences = torch.softmax(conf_logits, dim=-1)
-        agent_mask = inputs.get("agent_mask")
-        if agent_mask is not None:
-            trajectory_mask = agent_mask.to(
-                device=pred_trajs.device,
-                dtype=pred_trajs.dtype,
-            ).unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
-            confidence_mask = agent_mask.to(
-                device=conf_logits.device,
-                dtype=conf_logits.dtype,
-            ).unsqueeze(-1)
-            pred_trajs = pred_trajs * trajectory_mask
-            conf_logits = conf_logits * confidence_mask
-            confidences = confidences * confidence_mask
+        agent_mask = inputs["agent_mask"]
+        trajectory_mask = agent_mask.to(pred_trajs).unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
+        confidence_mask = agent_mask.to(conf_logits).unsqueeze(-1)
         return {
-            "pred_trajs": pred_trajs,
-            "conf_logits": conf_logits,
-            "confidences": confidences,
+            "pred_trajs": pred_trajs * trajectory_mask,
+            "conf_logits": conf_logits * confidence_mask,
+            "confidences": confidences * confidence_mask,
             "map_attention": map_attention,
         }

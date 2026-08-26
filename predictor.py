@@ -202,15 +202,16 @@ class Predictor:
         if probabilities.shape != trajectories.shape[:2]:
             raise ValueError("Prediction probabilities must have shape [N,K].")
 
-        if self.num_modes is None or self.num_modes == available_modes:
-            return prediction
-        if self.num_modes > available_modes:
+        selected_modes = (
+            available_modes if self.num_modes is None else self.num_modes
+        )
+        if selected_modes > available_modes:
             raise ValueError(
                 f"num_modes={self.num_modes} exceeds the {available_modes} "
                 "modes produced by the checkpoint."
             )
 
-        mode_indices = probabilities.topk(self.num_modes, dim=1).indices
+        mode_indices = probabilities.topk(selected_modes, dim=1).indices
         trajectory_indices = mode_indices[:, :, None, None].expand(
             -1, -1, trajectories.size(2), trajectories.size(3)
         )

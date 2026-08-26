@@ -401,8 +401,9 @@ class GP(BaseModel):
 
         parameter = next(self.parameters())
         raw_output = {
-            "pred_traj": torch.stack(means),
-            "covariance": torch.stack(covariances),
+            "trajectories": torch.stack(means).unsqueeze(1),
+            "probabilities": None,
+            "covariances": torch.stack(covariances).unsqueeze(1),
         }
         model_input = {
             "last_position": inputs["last_position"].to(
@@ -411,11 +412,10 @@ class GP(BaseModel):
             ),
         }
         output = self.postprocess(raw_output, model_input)
-        prediction = output["pred_traj"].unsqueeze(-3)
         return {
-            "trajectories": prediction,
-            "probabilities": None,
-            "covariances": output["covariance"].unsqueeze(-4),
+            "trajectories": output["trajectories"],
+            "probabilities": output["probabilities"],
+            "covariances": output["covariances"],
             "track_ids": inputs["track_ids"],
         }
 

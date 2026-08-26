@@ -29,7 +29,7 @@ compatibility:
   preprocessors: [displacement]
   heads: [point]
   losses: [multimodal_min_k]
-  postprocessors: [trajectory]
+  postprocessors: [position]
   map:
     preprocessors: [vector_map]
     encoders: [vector_map]

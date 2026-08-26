@@ -25,7 +25,7 @@ compatibility:
   dataloaders: [scene]
   preprocessors: [displacement]
   trajectory_encoders: [lstm]
-  postprocessors: [trajectory]
+  postprocessors: [position]
   heads: [point]
   losses: [matf_objective]
   map:

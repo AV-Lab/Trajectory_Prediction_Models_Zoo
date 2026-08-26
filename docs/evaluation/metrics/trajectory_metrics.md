@@ -37,8 +37,8 @@ prediction in this order:
 3. If probabilities are absent, use mode zero.
 
 This is different from `minADE` and `minFDE`, which use ground truth to select
-the geometrically best mode and therefore measure sample-set coverage rather
-than the quality of the model's ranked prediction.
+the trajectory with the smallest final error and therefore measure sample-set
+coverage rather than the quality of the model's ranked prediction.
 
 ## Average Displacement Error
 
@@ -101,28 +101,27 @@ the threshold increases.
 
 ## Minimum displacement errors
 
-For a multimodal prediction, per-track minimum errors are:
+For a multimodal prediction, TrajZoo first selects one complete trajectory:
 
 $$
-\operatorname{minADE}_n
-=
-\min_k \operatorname{ADE}_{nk},
+k_n^*=\arg\min_k\operatorname{FDE}_{nk}.
 $$
 
+Both minimum metrics use that same trajectory:
+
 $$
-\operatorname{minFDE}_n
-=
-\min_k \operatorname{FDE}_{nk}.
+\operatorname{minADE}_n=\operatorname{ADE}_{n,k_n^*},
+\qquad
+\operatorname{minFDE}_n=\operatorname{FDE}_{n,k_n^*}.
 $$
 
-The reported values average these minima over tracks. The best ADE and FDE
-modes may be different.
+The reported values average these errors over tracks. This follows the official
+Argoverse convention and prevents ADE and FDE from describing two different
+predicted trajectories.
 
 When `scene_joint=True`, one shared mode is selected for all tracks supplied
-in an update. Scene-minADE selects the mode with the smallest sum of valid
-point errors across those tracks. Scene-minFDE selects the mode with the
-smallest summed final error. This mode is then used for every track in that
-scene batch.
+in an update. The shared mode minimizes summed final error and is then used for
+both scene-minADE and scene-minFDE.
 
 ## Brier-minADE and Brier-minFDE
 
@@ -130,9 +129,7 @@ Brier variants penalize a model when the geometrically best mode receives low
 probability. Let
 
 $$
-k_n^{ADE}=\arg\min_k\operatorname{ADE}_{nk},
-\qquad
-k_n^{FDE}=\arg\min_k\operatorname{FDE}_{nk},
+k_n^*=\arg\min_k\operatorname{FDE}_{nk},
 $$
 
 and let $\pi_{nk}$ be the predicted probability of mode $k$. TrajZoo computes:
@@ -140,21 +137,21 @@ and let $\pi_{nk}$ be the predicted probability of mode $k$. TrajZoo computes:
 $$
 \operatorname{Brier\text{-}minADE}_n
 =
-\operatorname{ADE}_{n,k_n^{ADE}}
+\operatorname{ADE}_{n,k_n^*}
 +
-\left(1-\pi_{n,k_n^{ADE}}\right)^2,
+\left(1-\pi_{n,k_n^*}\right)^2,
 $$
 
 $$
 \operatorname{Brier\text{-}minFDE}_n
 =
-\operatorname{FDE}_{n,k_n^{FDE}}
+\operatorname{FDE}_{n,k_n^*}
 +
-\left(1-\pi_{n,k_n^{FDE}}\right)^2.
+\left(1-\pi_{n,k_n^*}\right)^2.
 $$
 
-The reported metrics are their means over tracks. They are produced only when
-mode probabilities are available. Lower is better.
+The reported metrics are their means over tracks. They are produced only for
+multimodal predictions (`K > 1`) with mode probabilities. Lower is better.
 
 ## Category breakdowns
 
@@ -166,4 +163,3 @@ All metrics are accumulated both overall and, when labels are available, by:
 Each group uses only tracks carrying that label. A missing raw class does not
 prevent the track from contributing to the overall or canonical-category
 results.
-

@@ -13,6 +13,10 @@ class DisplacementPreprocessor:
     metadata.
     """
 
+    observation_field = "obs_disp"
+    target_field = "future_disp"
+    sequence_length_offset = -1
+
     def _build_observation(self, past_traj, current_center, obs_len):
         """
         Assemble, pad, and mask the observation sequence (past + current), and

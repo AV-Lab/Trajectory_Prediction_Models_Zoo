@@ -33,14 +33,14 @@ from training.registry import list_component_names
 
 
 DEFAULT_COMPONENTS = {
-    "model": "lstm_autoregressive",
+    "model": "lstm",
     "trainer": "auto",
     "dataloader": "track",
     "head": "auto",
     "loss": "mse",
     "optimizer": "adam",
     "preprocessor": "displacement",
-    "postprocessor": "trajectory",
+    "postprocessor": "position",
     "scheduler": "none",
     "trajectory_encoder": "auto",
     "map_preprocessor": "none",

@@ -9,44 +9,8 @@ import torch.nn as nn
 
 from models.base_model import BaseModel
 from models.components.interaction.graph import GlobalPolylineAttention
-from models.components.trajectory import DirectMLPDecoder
-
-
-def _make_mlp(
-    input_dim,
-    output_dim,
-    hidden_dim,
-    num_layers,
-    dropout,
-):
-    """Build a decoder MLP.
-
-    Args:
-        input_dim: Number of input features.
-        output_dim: Number of output features.
-        hidden_dim: Hidden-layer width, or ``None`` to reuse ``input_dim``.
-        num_layers: Total number of linear layers.
-        dropout: Dropout probability after hidden activations.
-
-    Returns:
-        A linear layer for one layer, otherwise a sequential MLP.
-    """
-    hidden_dim = int(hidden_dim if hidden_dim is not None else input_dim)
-    num_layers = int(num_layers)
-    if num_layers < 1:
-        raise ValueError("decoder_num_layers must be at least 1.")
-    if num_layers == 1:
-        return nn.Linear(input_dim, output_dim)
-
-    layers = []
-    current_dim = input_dim
-    for _ in range(num_layers - 1):
-        layers.extend([nn.Linear(current_dim, hidden_dim), nn.ReLU()])
-        if dropout > 0.0:
-            layers.append(nn.Dropout(dropout))
-        current_dim = hidden_dim
-    layers.append(nn.Linear(current_dim, output_dim))
-    return nn.Sequential(*layers)
+from models.components.trajectory import MLPDecoder
+from utils.neural import build_mlp
 
 
 class VectorNetLSTM(BaseModel):
@@ -161,7 +125,7 @@ class VectorNetLSTM(BaseModel):
             nn.ReLU(),
         )
 
-        self.direct_decoder = DirectMLPDecoder(
+        self.direct_decoder = MLPDecoder(
             input_dim=self.hidden_dim,
             feature_dim=self.hidden_dim,
             pred_len=self.pred_len,
@@ -170,7 +134,7 @@ class VectorNetLSTM(BaseModel):
             num_layers=decoder_num_layers,
             dropout=self.dropout,
         )
-        self.confidence_head = _make_mlp(
+        self.confidence_head = build_mlp(
             input_dim=self.hidden_dim,
             output_dim=self.num_modes,
             hidden_dim=decoder_hidden_dim,

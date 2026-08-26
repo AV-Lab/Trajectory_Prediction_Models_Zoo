@@ -154,6 +154,11 @@ def build_config(args, raw_component_params, default_components):
             selected["trajectory_encoder"],
         )
     )
+    preprocessor_spec = (
+        None
+        if is_none_component(selected["preprocessor"])
+        else fetch_component("preprocessor", selected["preprocessor"])
+    )
     _inject_shared_sequence_lengths(
         component_params,
         obs_len,
@@ -161,6 +166,7 @@ def build_config(args, raw_component_params, default_components):
         model_spec,
         head_spec,
         trajectory_encoder_spec,
+        preprocessor_spec,
     )
     _inject_dataset_root(component_params["dataset"], args.data_path)
     _inject_map_data_flags(selected, component_params)
@@ -484,6 +490,15 @@ def validate_compatibility(cfg):
     dataloader_spec = fetch_component("dataloader", names["dataloader"])
     validate_compatible(dataloader_spec, "preprocessors", names["preprocessor"], "preprocessor")
 
+    if not is_none_component(names["preprocessor"]):
+        preprocessor_spec = fetch_component("preprocessor", names["preprocessor"])
+        validate_compatible(
+            preprocessor_spec,
+            "postprocessors",
+            names["postprocessor"],
+            "postprocessor",
+        )
+
     if not is_none_component(names["head"]) and not composite_loss:
         head_spec = fetch_component("head", names["head"])
         validate_compatible(head_spec, "losses", names["loss"], "loss")
@@ -658,6 +673,7 @@ def _inject_shared_sequence_lengths(
     model_spec,
     head_spec=None,
     trajectory_encoder_spec=None,
+    preprocessor_spec=None,
 ):
     """
     Push the top-level `--obs_len`/`--pred_len` into every component whose
@@ -674,6 +690,8 @@ def _inject_shared_sequence_lengths(
         head_spec (ComponentSpec or None): Selected prediction-head spec.
         trajectory_encoder_spec (ComponentSpec or None): Selected
             trajectory-history encoder spec.
+        preprocessor_spec (ComponentSpec or None): Selected trajectory
+            preprocessor defining the representation sequence-length offset.
 
     Returns:
         None
@@ -691,10 +709,9 @@ def _inject_shared_sequence_lengths(
         and "obs_len" in trajectory_encoder_spec.params
     ):
         offset = int(
-            trajectory_encoder_spec.metadata.get(
-                "sequence_length_offset",
-                0,
-            )
+            preprocessor_spec.metadata.get("sequence_length_offset", 0)
+            if preprocessor_spec is not None
+            else 0
         )
         encoder_obs_len = int(obs_len) + offset
         if encoder_obs_len <= 0:

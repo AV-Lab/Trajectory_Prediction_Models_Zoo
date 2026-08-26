@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 
 from models.base_model import BaseModel
-from models.components.trajectory import DirectMLPDecoder
+from models.components.trajectory import MLPDecoder
 
 
 class BaseGNN(BaseModel):
@@ -106,7 +106,7 @@ class BaseGNN(BaseModel):
         self.decoder_num_layers = int(decoder_num_layers)
         self.decoder_dropout = float(decoder_dropout)
         self._validate_parameters()
-        self.decoder = DirectMLPDecoder(
+        self.decoder = MLPDecoder(
             input_dim=self.hidden_dim,
             feature_dim=self.hidden_dim,
             pred_len=self.pred_len,
@@ -533,17 +533,18 @@ class BaseGNN(BaseModel):
         if raw.size(-1) == 2:
             return None
         if raw.size(-1) == 4:
-            variance = torch.exp(raw[..., 2:4].clamp(-20.0, 20.0))
+            variance = torch.exp(raw[..., 2:4])
             return torch.cumsum(torch.diag_embed(variance), dim=-3)
-        scale_x = torch.exp(raw[..., 2].clamp(-20.0, 20.0))
-        scale_y = torch.exp(raw[..., 3].clamp(-20.0, 20.0))
-        correlation = torch.tanh(raw[..., 4])
+        variance_x = torch.exp(raw[..., 2])
+        variance_y = torch.exp(raw[..., 3])
+        correlation = raw[..., 4]
+        covariance_xy = correlation * torch.sqrt(variance_x * variance_y)
         covariance = torch.stack(
             [
-                scale_x.square(),
-                correlation * scale_x * scale_y,
-                correlation * scale_x * scale_y,
-                scale_y.square(),
+                variance_x,
+                covariance_xy,
+                covariance_xy,
+                variance_y,
             ],
             dim=-1,
         ).reshape(*raw.shape[:-1], 2, 2)
@@ -614,4 +615,3 @@ class BaseGNN(BaseModel):
         prediction = self._format_prediction(raw_output, inputs)
         self.train(was_training)
         return prediction
-

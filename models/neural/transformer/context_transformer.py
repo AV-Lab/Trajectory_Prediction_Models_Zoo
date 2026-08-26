@@ -617,14 +617,15 @@ class ContextTransformer(BaseModel):
             return None
         if raw.size(-1) == 4:
             return torch.cumsum(
-                torch.diag_embed(torch.exp(raw[..., 2:4].clamp(-20.0, 20.0))),
+                torch.diag_embed(torch.exp(raw[..., 2:4])),
                 dim=-3,
             )
-        sx = torch.exp(raw[..., 2].clamp(-20.0, 20.0))
-        sy = torch.exp(raw[..., 3].clamp(-20.0, 20.0))
-        rho = torch.tanh(raw[..., 4])
+        variance_x = torch.exp(raw[..., 2])
+        variance_y = torch.exp(raw[..., 3])
+        rho = raw[..., 4]
+        covariance_xy = rho * torch.sqrt(variance_x * variance_y)
         covariance = torch.stack(
-            [sx.square(), rho * sx * sy, rho * sx * sy, sy.square()], dim=-1
+            [variance_x, covariance_xy, covariance_xy, variance_y], dim=-1
         ).reshape(*raw.shape[:-1], 2, 2)
         return torch.cumsum(covariance, dim=-3)
 

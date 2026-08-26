@@ -27,7 +27,7 @@ compatibility:
   trainers: [gradient]
   dataloaders: [scene]
   preprocessors: [displacement]
-  postprocessors: [trajectory]
+  postprocessors: [position]
   heads: [point, gaussian, bivariate_gaussian]
   losses: [mse, multimodal_min_k, nll, bivariate_nll]
   map:

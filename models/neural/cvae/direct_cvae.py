@@ -4,7 +4,7 @@
 
 import torch
 
-from models.components.trajectory import DirectMLPDecoder
+from models.components.trajectory import MLPDecoder
 from .base import BaseCVAE
 
 
@@ -30,7 +30,7 @@ class DirectCVAE(BaseCVAE):
             None.
         """
         super().__init__(*args, **kwargs)
-        self.decoder = DirectMLPDecoder(
+        self.decoder = MLPDecoder(
             input_dim=self.hidden_dim + self.latent_dim,
             feature_dim=self.hidden_dim,
             pred_len=self.pred_len,

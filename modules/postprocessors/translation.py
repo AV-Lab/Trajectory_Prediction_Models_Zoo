@@ -7,33 +7,41 @@ import torch
 class TranslationPostprocessor:
     """Translate relative position predictions back to absolute coordinates.
 
-    Translation changes the trajectory mean but not its covariance. Dictionary
-    inputs therefore receive an absolute ``pred_traj`` while every other field,
-    including ``covariance``, is preserved unchanged.
+    Translation changes trajectory means but not covariance or mode
+    probabilities.
     """
 
     def process(self, prediction, last_position):
-        if isinstance(prediction, dict):
-            output = dict(prediction)
-            output["pred_traj"] = self.process(
-                prediction["pred_traj"], last_position
-            )
-            return output
+        """Translate every predicted mode by the final observed position.
 
-        if not isinstance(prediction, torch.Tensor):
-            prediction = torch.as_tensor(prediction, dtype=torch.float32)
+        Args:
+            prediction (dict): Unified prediction containing ``trajectories``,
+                ``probabilities``, and ``covariances``.
+            last_position (Tensor or Sequence): Final observed position.
+
+        Returns:
+            dict: Absolute trajectories with unchanged probabilities and
+                covariances.
+        """
+        if not isinstance(prediction, dict):
+            raise TypeError("TranslationPostprocessor expects a prediction dictionary.")
+        trajectories = prediction["trajectories"]
         anchor = torch.as_tensor(
             last_position,
-            dtype=prediction.dtype,
-            device=prediction.device,
+            dtype=trajectories.dtype,
+            device=trajectories.device,
         )
-        if anchor.dim() < 1 or anchor.size(-1) != prediction.size(-1):
+        if anchor.dim() < 1 or anchor.size(-1) != trajectories.size(-1):
             raise ValueError(
                 "last_position must have the same coordinate dimension as "
                 "the prediction."
             )
         if anchor.dim() == 1:
             anchor = anchor.unsqueeze(0)
-        while anchor.dim() < prediction.dim():
+        while anchor.dim() < trajectories.dim():
             anchor = anchor.unsqueeze(-2)
-        return prediction + anchor
+        return {
+            "trajectories": trajectories + anchor,
+            "probabilities": prediction["probabilities"],
+            "covariances": prediction["covariances"],
+        }

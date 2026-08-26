@@ -3,7 +3,8 @@
 
 import torch
 
-from ..base import MapEncoder, build_mlp
+from ..base import MapEncoder
+from utils.neural import build_mlp
 
 
 class SimpleRouteEncoder(MapEncoder):

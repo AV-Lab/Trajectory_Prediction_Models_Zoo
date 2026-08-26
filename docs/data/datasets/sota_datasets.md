@@ -383,7 +383,7 @@ python explore.py \
   --viz_mode trajectory
 ```
 
-Train an autoregressive LSTM on the prepared Zara1 fold:
+Train an LSTM on the prepared Zara1 fold:
 
 ```bash
 python train.py \
@@ -394,11 +394,11 @@ python train.py \
   --obs_len 8 \
   --pred_len 12 \
   --epochs 50 \
-  --model lstm_autoregressive \
+  --model lstm \
   --dataloader track \
   --dataloader.shuffle true \
   --device cuda:0 \
-  --save_dir checkpoints/lstm_autoregressive_zara1
+  --save_dir checkpoints/lstm_zara1
 ```
 
 ### Agent roles

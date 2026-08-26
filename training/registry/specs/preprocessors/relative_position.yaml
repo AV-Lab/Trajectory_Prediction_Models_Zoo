@@ -10,5 +10,9 @@ contracts:
   input: "one absolute trajectory with optional current and future positions"
   output: "relative obs_traj/future_traj, validity masks, and last_position anchor"
 
+compatibility:
+  postprocessors: [translation]
+
 metadata:
   allow_extra_params: false
+  sequence_length_offset: 0

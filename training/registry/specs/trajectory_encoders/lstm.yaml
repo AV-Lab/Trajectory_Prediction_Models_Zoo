@@ -18,8 +18,8 @@ contracts:
 
 compatibility:
   models:
-    - lstm_autoregressive
-    - lstm_direct
+    - lstm
+    - context_lstm
     - cvae_autoregressive
     - cvae_direct
     - context_cvae

@@ -1,13 +1,9 @@
 """LSTM trajectory model family."""
 
-from .autoregressive_lstm import AutoregressiveLSTMModel
-from .base import BaseTrajectoryLSTM
 from .context_lstm import ContextLSTM
-from .direct_lstm import DirectLSTMModel
+from .lstm import LSTM
 
 __all__ = [
-    "BaseTrajectoryLSTM",
-    "AutoregressiveLSTMModel",
-    "DirectLSTMModel",
+    "LSTM",
     "ContextLSTM",
 ]

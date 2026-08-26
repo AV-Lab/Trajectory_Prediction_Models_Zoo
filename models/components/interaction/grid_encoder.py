@@ -1,34 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import torch.nn as nn
-
 from .base import InteractionEncoder
-
-
-def _make_mlp(
-    input_dim,
-    embedding_dim,
-    hidden_dim,
-    dropout,
-):
-    if hidden_dim is None:
-        return nn.Sequential(
-            nn.Linear(input_dim, embedding_dim),
-            nn.ReLU(),
-        )
-
-    layers = [
-        nn.Linear(input_dim, hidden_dim),
-        nn.ReLU(),
-    ]
-    if dropout > 0.0:
-        layers.append(nn.Dropout(dropout))
-    layers.extend([
-        nn.Linear(hidden_dim, embedding_dim),
-        nn.ReLU(),
-    ])
-    return nn.Sequential(*layers)
+from utils.neural import build_mlp
 
 
 class GridEncoder(InteractionEncoder):
@@ -53,11 +27,13 @@ class GridEncoder(InteractionEncoder):
         )
         self.dropout = float(dropout)
         self._validate_parameters()
-        self.mlp = _make_mlp(
+        self.mlp = build_mlp(
             input_dim=self.input_dim,
-            embedding_dim=self.embedding_dim,
+            output_dim=self.embedding_dim,
             hidden_dim=self.hidden_dim,
+            num_layers=1 if self.hidden_dim is None else 2,
             dropout=self.dropout,
+            final_activation=True,
         )
 
     def _validate_parameters(self):

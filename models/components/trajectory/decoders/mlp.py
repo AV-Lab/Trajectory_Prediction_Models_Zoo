@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""Direct MLP decoder for complete future-trajectory feature sequences."""
+"""MLP decoder for complete future-trajectory feature sequences."""
 
 import torch
 import torch.nn as nn
 
+from utils.neural import build_mlp
 
-class DirectMLPDecoder(nn.Module):
+
+class MLPDecoder(nn.Module):
     """Decode every mode and future timestep in one MLP evaluation.
 
     The decoder operates only on latent features. It does not own a prediction
@@ -43,7 +45,7 @@ class DirectMLPDecoder(nn.Module):
         num_layers,
         dropout,
     ):
-        """Initialize the direct feature projection.
+        """Initialize the future-feature projection.
 
         Args:
             input_dim: Number of input condition features.
@@ -68,7 +70,13 @@ class DirectMLPDecoder(nn.Module):
         self.num_layers = int(num_layers)
         self.dropout = float(dropout)
         self._validate_parameters()
-        self.network = self._build_network()
+        self.network = build_mlp(
+            input_dim=self.input_dim,
+            output_dim=self.num_modes * self.pred_len * self.feature_dim,
+            hidden_dim=self.hidden_dim,
+            num_layers=self.num_layers,
+            dropout=self.dropout,
+        )
 
     def _validate_parameters(self):
         """Validate configured dimensions and dropout.
@@ -93,31 +101,6 @@ class DirectMLPDecoder(nn.Module):
             raise ValueError("num_layers must be positive.")
         if not 0.0 <= self.dropout < 1.0:
             raise ValueError("dropout must be in [0, 1).")
-
-    def _build_network(self):
-        """Build the configured MLP projection.
-
-        Args:
-            None.
-
-        Returns:
-            A linear layer or sequential MLP ending at the flattened output.
-        """
-        output_dim = self.num_modes * self.pred_len * self.feature_dim
-        if self.num_layers == 1:
-            layers = [nn.Linear(self.input_dim, output_dim)]
-        else:
-            layers = []
-            current_dim = self.input_dim
-            for _ in range(self.num_layers - 1):
-                layers.extend(
-                    [nn.Linear(current_dim, self.hidden_dim), nn.ReLU()]
-                )
-                if self.dropout > 0.0:
-                    layers.append(nn.Dropout(self.dropout))
-                current_dim = self.hidden_dim
-            layers.append(nn.Linear(current_dim, output_dim))
-        return layers[0] if len(layers) == 1 else nn.Sequential(*layers)
 
     def forward(self, condition):
         """Decode complete future feature sequences.

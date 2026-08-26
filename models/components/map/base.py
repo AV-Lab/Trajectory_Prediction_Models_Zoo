@@ -5,27 +5,7 @@ from abc import ABC, abstractmethod
 
 import torch
 import torch.nn as nn
-
-
-def build_mlp(input_dim, hidden_dim, output_dim, num_layers=2, dropout=0.0):
-    num_layers = int(num_layers)
-    if num_layers <= 0:
-        raise ValueError("num_layers must be positive.")
-
-    layers = []
-    last_dim = int(input_dim)
-    hidden_dim = int(hidden_dim)
-    output_dim = int(output_dim)
-
-    for _ in range(num_layers - 1):
-        layers.append(nn.Linear(last_dim, hidden_dim))
-        layers.append(nn.ReLU())
-        if dropout > 0.0:
-            layers.append(nn.Dropout(dropout))
-        last_dim = hidden_dim
-
-    layers.append(nn.Linear(last_dim, output_dim))
-    return nn.Sequential(*layers)
+from utils.neural import build_mlp
 
 
 def masked_pool(values, mask, dim, mode="mean"):

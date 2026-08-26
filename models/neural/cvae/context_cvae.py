@@ -8,7 +8,7 @@ import torch.nn as nn
 from torch.nn.utils.rnn import pack_padded_sequence
 
 from models.base_model import BaseModel
-from models.components.trajectory import DirectMLPDecoder
+from models.components.trajectory import MLPDecoder
 
 
 class ContextCVAE(BaseModel):
@@ -161,7 +161,7 @@ class ContextCVAE(BaseModel):
             2 * self.hidden_dim,
             2 * self.latent_dim,
         )
-        self.decoder = DirectMLPDecoder(
+        self.decoder = MLPDecoder(
             input_dim=self.hidden_dim + self.latent_dim,
             feature_dim=self.hidden_dim,
             pred_len=self.pred_len,
@@ -1091,17 +1091,18 @@ class ContextCVAE(BaseModel):
         if raw.size(-1) == 2:
             return None
         if raw.size(-1) == 4:
-            variance = torch.exp(raw[..., 2:4].clamp(-20.0, 20.0))
+            variance = torch.exp(raw[..., 2:4])
             return torch.cumsum(torch.diag_embed(variance), dim=-3)
-        scale_x = torch.exp(raw[..., 2].clamp(-20.0, 20.0))
-        scale_y = torch.exp(raw[..., 3].clamp(-20.0, 20.0))
-        correlation = torch.tanh(raw[..., 4])
+        variance_x = torch.exp(raw[..., 2])
+        variance_y = torch.exp(raw[..., 3])
+        correlation = raw[..., 4]
+        covariance_xy = correlation * torch.sqrt(variance_x * variance_y)
         covariance = torch.stack(
             [
-                scale_x.square(),
-                correlation * scale_x * scale_y,
-                correlation * scale_x * scale_y,
-                scale_y.square(),
+                variance_x,
+                covariance_xy,
+                covariance_xy,
+                variance_y,
             ],
             dim=-1,
         ).reshape(*raw.shape[:-1], 2, 2)

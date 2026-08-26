@@ -8,9 +8,7 @@ params:
   obs_len: {type: int, required: true}
   pred_len: {type: int, required: true}
   input_dim: {type: int, default: 2}
-  embedding_dim: {type: int, default: 128}
   hidden_dim: {type: int, default: 256}
-  num_layers: {type: int, default: 2}
   dropout: {type: float, default: 0.0}
   num_modes: {type: int, default: 6}
   decoder_hidden_dim: {type: any, default: null}
@@ -19,11 +17,13 @@ params:
 contracts:
   training_input: "world-axis scene-layout batch with trajectories and optional map and interaction features"
   inference_input: "one raw scene sample containing objects and optional map_data"
-  output: "point or GMM trajectories [B,N,K,pred_len,2], probabilities, optional covariances, and optional map attention [B,N,P]"
+  output: "trajectories [N,K,pred_len,2], probabilities, optional covariances, track IDs, and optional map attention"
 
 compatibility:
   dataloaders: [scene]
-  preprocessors: [displacement]
+  preprocessors: [displacement, relative_position]
+  postprocessors: [position, translation]
+  trajectory_encoders: [lstm, mlp]
   heads: [point, gaussian, bivariate_gaussian, gmm]
   losses: [mse, multimodal_min_k, nll, bivariate_nll, gmm_nll]
   map:
@@ -36,11 +36,15 @@ compatibility:
 metadata:
   allow_extra_params: false
   trainable: true
+  default_trajectory_encoder: lstm
   composition:
     head:
       constructor_arg: prediction_head
       input_dim_from: hidden_dim
+      params_from:
+        num_modes: num_modes
     components:
+      trajectory_encoder: trajectory_encoder
       preprocessor: preprocessor
       postprocessor: postprocessor
       map_preprocessor: map_preprocessor

@@ -69,12 +69,73 @@ class GaussianHead(_MeanPositionHead):
     output_dim = 4
     requires_single_mode = True
 
+    def __init__(self, input_dim, output_dim, min_log_var, max_log_var):
+        self.min_log_var = float(min_log_var)
+        self.max_log_var = float(max_log_var)
+        super().__init__(input_dim=input_dim, output_dim=output_dim)
+
+    def _validate_parameters(self):
+        """Validate output size and log-variance bounds."""
+        super()._validate_parameters()
+        if self.min_log_var > self.max_log_var:
+            raise ValueError("min_log_var must not exceed max_log_var.")
+
+    def forward(self, features):
+        """Project means and return bounded diagonal log-variances."""
+        output = super().forward(features)
+        return torch.cat(
+            [
+                output[..., :2],
+                output[..., 2:4].clamp(
+                    min=self.min_log_var,
+                    max=self.max_log_var,
+                ),
+            ],
+            dim=-1,
+        )
+
 
 class BivariateGaussianHead(_MeanPositionHead):
-    """Predict 2D mean, log-scales, and raw correlation."""
+    """Predict 2D mean, bounded log-variances, and correlation."""
 
     output_dim = 5
     requires_single_mode = True
+
+    def __init__(
+        self,
+        input_dim,
+        output_dim,
+        min_log_var,
+        max_log_var,
+        rho_epsilon,
+    ):
+        self.min_log_var = float(min_log_var)
+        self.max_log_var = float(max_log_var)
+        self.rho_epsilon = float(rho_epsilon)
+        super().__init__(input_dim=input_dim, output_dim=output_dim)
+
+    def _validate_parameters(self):
+        """Validate output size and distribution-parameter bounds."""
+        super()._validate_parameters()
+        if self.min_log_var > self.max_log_var:
+            raise ValueError("min_log_var must not exceed max_log_var.")
+        if not 0.0 < self.rho_epsilon < 1.0:
+            raise ValueError("rho_epsilon must lie strictly between zero and one.")
+
+    def forward(self, features):
+        """Project and constrain bivariate Gaussian parameters."""
+        output = super().forward(features)
+        return torch.cat(
+            [
+                output[..., :2],
+                output[..., 2:4].clamp(
+                    min=self.min_log_var,
+                    max=self.max_log_var,
+                ),
+                torch.tanh(output[..., 4:5]) * (1.0 - self.rho_epsilon),
+            ],
+            dim=-1,
+        )
 
 
 class GMMTrajectoryHead(nn.Module):
@@ -179,25 +240,10 @@ class GMMTrajectoryHead(nn.Module):
 
         mode_logits = self.mode_projection(features)
         mode_probabilities = torch.softmax(mode_logits, dim=-1)
-        top_mode = mode_probabilities.argmax(dim=-1)
-        gather_index = top_mode.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
-        gather_index = gather_index.expand(
-            *leading_shape,
-            1,
-            self.pred_len,
-            2,
-        )
-        top_mean = means.gather(dim=-3, index=gather_index).squeeze(-3)
 
         return {
-            "pred_traj": top_mean,
             "mode_means": means,
             "mode_covariances": covariances,
             "mode_logits": mode_logits,
             "mode_probabilities": mode_probabilities,
         }
-
-    @staticmethod
-    def position(output):
-        """Return the highest-probability complete mean trajectory."""
-        return output["pred_traj"]

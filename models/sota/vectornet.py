@@ -8,36 +8,8 @@ import torch.nn.functional as F
 
 from models.base_model import BaseModel
 from models.components.interaction.graph import GlobalPolylineAttention
-from models.components.trajectory import DirectMLPDecoder
-
-
-def _build_mlp(input_dim, hidden_dim, output_dim, num_layers):
-    """Build a ReLU MLP.
-
-    Args:
-        input_dim: Number of input features.
-        hidden_dim: Number of features in each hidden layer.
-        output_dim: Number of output features.
-        num_layers: Total number of linear layers.
-
-    Returns:
-        A linear layer for one layer, otherwise a sequential MLP.
-    """
-    num_layers = int(num_layers)
-    if num_layers <= 0:
-        raise ValueError("num_layers must be positive.")
-    if num_layers == 1:
-        return nn.Linear(int(input_dim), int(output_dim))
-
-    layers = []
-    current_dim = int(input_dim)
-    for _ in range(num_layers - 1):
-        layers.extend(
-            [nn.Linear(current_dim, int(hidden_dim)), nn.ReLU()]
-        )
-        current_dim = int(hidden_dim)
-    layers.append(nn.Linear(current_dim, int(output_dim)))
-    return nn.Sequential(*layers)
+from models.components.trajectory import MLPDecoder
+from utils.neural import build_mlp
 
 
 class VectorNetModel(BaseModel):
@@ -118,7 +90,7 @@ class VectorNetModel(BaseModel):
             hidden_dim=self.hidden_dim,
             num_layers=num_global_layers,
         )
-        self.trajectory_decoder = DirectMLPDecoder(
+        self.trajectory_decoder = MLPDecoder(
             input_dim=self.hidden_dim,
             feature_dim=self.hidden_dim,
             pred_len=self.pred_len,
@@ -127,7 +99,7 @@ class VectorNetModel(BaseModel):
             num_layers=decoder_num_layers,
             dropout=decoder_dropout,
         )
-        self.node_reconstruction_head = _build_mlp(
+        self.node_reconstruction_head = build_mlp(
             input_dim=self.hidden_dim,
             hidden_dim=self.hidden_dim,
             output_dim=self.hidden_dim,
@@ -833,23 +805,23 @@ class VectorNetModel(BaseModel):
         if output.size(-1) == 2:
             return None
         if output.size(-1) == 4:
-            variances = torch.exp(output[..., 2:4].clamp(-20.0, 20.0))
+            variances = torch.exp(output[..., 2:4])
             return torch.diag_embed(variances)
         if output.size(-1) != 5:
             raise ValueError(
                 "VectorNet trajectory output must have 2, 4, or 5 channels."
             )
 
-        scale_x = torch.exp(output[..., 2].clamp(-20.0, 20.0))
-        scale_y = torch.exp(output[..., 3].clamp(-20.0, 20.0))
-        correlation = torch.tanh(output[..., 4])
-        covariance_xy = correlation * scale_x * scale_y
+        variance_x = torch.exp(output[..., 2])
+        variance_y = torch.exp(output[..., 3])
+        correlation = output[..., 4]
+        covariance_xy = correlation * torch.sqrt(variance_x * variance_y)
         return torch.stack(
             [
-                scale_x.square(),
+                variance_x,
                 covariance_xy,
                 covariance_xy,
-                scale_y.square(),
+                variance_y,
             ],
             dim=-1,
         ).reshape(*output.shape[:-1], 2, 2)

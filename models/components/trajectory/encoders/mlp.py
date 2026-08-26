@@ -4,9 +4,9 @@
 """Masked fixed-history MLP encoder for per-agent trajectories."""
 
 import torch
-import torch.nn as nn
 
 from .base import TrajectoryEncoder
+from utils.neural import build_mlp
 
 
 class MLPTrajectoryEncoder(TrajectoryEncoder):
@@ -67,7 +67,13 @@ class MLPTrajectoryEncoder(TrajectoryEncoder):
         self._validate_parameters()
 
         flattened_dim = self.obs_len * (self.input_dim + 1)
-        self.encoder = self._build_mlp(flattened_dim)
+        self.encoder = build_mlp(
+            input_dim=flattened_dim,
+            output_dim=self.embedding_dim,
+            hidden_dim=self.hidden_dim,
+            num_layers=self.num_layers,
+            dropout=self.dropout,
+        )
 
     def _validate_parameters(self):
         """Validate the fixed-history MLP configuration.
@@ -91,38 +97,6 @@ class MLPTrajectoryEncoder(TrajectoryEncoder):
             raise ValueError("num_layers must be positive.")
         if not 0.0 <= self.dropout < 1.0:
             raise ValueError("dropout must be in [0, 1).")
-
-    def _build_mlp(self, flattened_dim):
-        """Build the temporal MLP from the configured dimensions.
-
-        Args:
-            flattened_dim: Number of features after flattening the trajectory
-                values and timestep-validity channels.
-
-        Returns:
-            A sequential module containing ``num_layers`` linear layers. Hidden
-            layers use ReLU and optional dropout; the output layer has no final
-            activation.
-        """
-        if self.num_layers == 1:
-            return nn.Sequential(
-                nn.Linear(flattened_dim, self.embedding_dim),
-            )
-
-        layers = []
-        current_dim = flattened_dim
-        for _ in range(self.num_layers - 1):
-            layers.extend(
-                [
-                    nn.Linear(current_dim, self.hidden_dim),
-                    nn.ReLU(),
-                ]
-            )
-            if self.dropout > 0.0:
-                layers.append(nn.Dropout(self.dropout))
-            current_dim = self.hidden_dim
-        layers.append(nn.Linear(current_dim, self.embedding_dim))
-        return nn.Sequential(*layers)
 
     def forward(self, trajectory, trajectory_mask):
         """Encode the masked fixed-length histories.
