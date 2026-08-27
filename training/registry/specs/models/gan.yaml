@@ -1,7 +1,7 @@
 component_type: model
-name: direct_gan
+name: gan
 aliases: []
-class_path: models.neural.gan.gan.DirectGAN
+class_path: models.neural.gan.gan.GAN
 description: Independent-track GAN that predicts all raw future displacements simultaneously.
 
 params:
@@ -21,7 +21,7 @@ params:
 contracts:
   training_input: "track-layout batch with observed displacements [B,1,obs_len-1,2] and future displacements [B,1,pred_len,2]"
   inference_input: "one observed trajectory or a collection of observed trajectories"
-  output: "K sampled world trajectories [num_tracks,K,pred_len,2] with uniform probabilities"
+  output: "K sampled world trajectories [num_tracks,K,pred_len,2] without probabilities or covariances"
 
 compatibility:
   trainers: [adversarial]

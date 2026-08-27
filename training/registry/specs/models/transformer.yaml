@@ -26,8 +26,8 @@ contracts:
 compatibility:
   trainers: [gradient]
   dataloaders: [track]
-  preprocessors: [displacement]
-  postprocessors: [position]
+  preprocessors: [displacement, relative_position]
+  postprocessors: [position, translation]
   heads: [point, gaussian, bivariate_gaussian]
   losses: [mse, multimodal_min_k, nll, bivariate_nll]
   map: {preprocessors: [], encoders: []}

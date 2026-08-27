@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Noise-conditioned generators for track-level trajectory GANs."""
+"""Noise-conditioned generators shared by track-level GAN models."""
 
 import torch
 import torch.nn as nn
 
-from models.components.trajectory import AutoregressiveLSTMDecoder, MLPDecoder
+from models.components.trajectory import MLPDecoder
 
 
 class BaseGenerator(nn.Module):
@@ -130,83 +130,7 @@ class BaseGenerator(nn.Module):
         return observed, agent_mask, conditioned_state
 
 
-class AutoregressiveGenerator(BaseGenerator):
-    """Generate trajectories autoregressively from history and noise."""
-
-    def __init__(
-        self,
-        prediction_head,
-        trajectory_encoder,
-        pred_len,
-        decoder_hidden_dim,
-        noise_dim,
-        noise_type,
-        noise_mix_type,
-    ):
-        """Initialize the autoregressive generator.
-
-        Args:
-            prediction_head: Point displacement head.
-            trajectory_encoder: Registered observed-history encoder.
-            pred_len: Number of future steps.
-            decoder_hidden_dim: Recurrent decoder dimension.
-            noise_dim: Latent-noise dimension.
-            noise_type: ``gaussian`` or ``uniform``.
-            noise_mix_type: ``global`` per batch item or ``ped`` per agent.
-
-        Returns:
-            None.
-        """
-        super().__init__(
-            prediction_head=prediction_head,
-            trajectory_encoder=trajectory_encoder,
-            pred_len=pred_len,
-            decoder_hidden_dim=decoder_hidden_dim,
-            noise_dim=noise_dim,
-            noise_type=noise_type,
-            noise_mix_type=noise_mix_type,
-        )
-        self.decoder = AutoregressiveLSTMDecoder(
-            input_dim=2,
-            input_embedding_dim=2,
-            hidden_dim=self.decoder_hidden_dim,
-            num_layers=1,
-            dropout=0.0,
-            embed_input=False,
-        )
-
-    def forward(
-        self,
-        inputs,
-        trajectory_embedding,
-        user_noise=None,
-    ):
-        """Generate one future using recurrent feedback.
-
-        Args:
-            inputs: Model inputs containing displacement histories and masks.
-            trajectory_embedding: Encoded histories shaped ``[B,N,D]``.
-            user_noise: Optional deterministic latent noise.
-
-        Returns:
-            Future displacements shaped ``[B,N,pred_len,2]``.
-        """
-        observed, agent_mask, conditioned_state = self._condition(
-            inputs,
-            trajectory_embedding,
-            user_noise,
-        )
-        return self.decoder(
-            initial_input=observed[:, :, -1],
-            initial_hidden=conditioned_state.reshape(1, -1, self.decoder_hidden_dim),
-            initial_cell=None,
-            pred_len=self.pred_len,
-            prediction_head=self.prediction_head,
-            valid_mask=agent_mask,
-        )
-
-
-class DirectGenerator(BaseGenerator):
+class Generator(BaseGenerator):
     """Generate complete trajectories directly from history and noise."""
 
     def __init__(

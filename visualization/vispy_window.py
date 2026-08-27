@@ -74,6 +74,7 @@ class VispyInspectionWindow:
         self.playback_finished = False
         self.playback_buffering = False
         self.show_context_agents = False
+        self.show_uncertainty = True
         self.busy = False
         self.busy_started_at = None
         self.drag_button = None
@@ -292,6 +293,11 @@ class VispyInspectionWindow:
         self._clear_pending_results()
         self.show_context_agents = not self.show_context_agents
         self._request_draw_current(reset_camera=False, agent_only=True)
+        self.update_overlay()
+
+    def toggle_uncertainty(self):
+        self.show_uncertainty = not self.show_uncertainty
+        self.scene_layer.set_uncertainty_visible(self.show_uncertainty)
         self.update_overlay()
 
     def category_filter_options(self):

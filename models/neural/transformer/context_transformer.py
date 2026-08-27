@@ -92,11 +92,14 @@ class ContextTransformer(BaseModel):
         self.activation = str(activation)
         self.norm_first = bool(norm_first)
         self.num_modes = int(num_modes)
+        self.observation_len = (
+            self.obs_len + int(self.preprocessor.sequence_length_offset)
+        )
         self._validate_parameters()
 
         self.input_projection = nn.Linear(self.input_dim, self.model_dim)
         self.observation_embeddings = nn.Parameter(
-            torch.empty(self.obs_len - 1, self.model_dim)
+            torch.empty(self.observation_len, self.model_dim)
         )
         self.future_embeddings = nn.Parameter(
             torch.empty(self.pred_len, self.model_dim)
@@ -175,6 +178,8 @@ class ContextTransformer(BaseModel):
             raise ValueError("obs_len must be at least two and pred_len positive.")
         if self.input_dim <= 0 or self.model_dim <= 0:
             raise ValueError("input_dim and model_dim must be positive.")
+        if self.observation_len <= 0:
+            raise ValueError("The selected preprocessor yields no observations.")
         if self.num_heads <= 0 or self.model_dim % self.num_heads != 0:
             raise ValueError("model_dim must be divisible by positive num_heads.")
         if self.num_encoder_layers <= 0 or self.num_decoder_layers <= 0:
@@ -211,52 +216,94 @@ class ContextTransformer(BaseModel):
         nn.init.normal_(self.future_embeddings, mean=0.0, std=0.02)
         nn.init.normal_(self.mode_embeddings, mean=0.0, std=0.02)
 
-    @staticmethod
-    def _collect_scene_objects(batch):
-        """Collect selected scene objects and their original indices.
+    def prepare_batch(self, samples):
+        """Normalize a SceneLoader batch or one canonical scene sample."""
+        if not isinstance(samples, dict):
+            raise TypeError(
+                "ContextTransformer expects a scene-layout batch or one "
+                "canonical sample."
+            )
+        if samples.get("layout") == "scene":
+            return samples
 
-        Args:
-            batch: Scene-layout loader batch.
-
-        Returns:
-            Tuple ``(raw_scenes, scenes, selected_indices)``.
-        """
-        scenes = batch.get("objects", [])
-        samples = batch.get("samples", [])
-        raw_scenes = [
-            sample.get("objects", []) if isinstance(sample, dict) else []
-            for sample in samples
+        objects = samples.get("objects")
+        if not isinstance(objects, (list, tuple)):
+            raise TypeError("A canonical sample must contain an objects list.")
+        selected_indices = [
+            index
+            for index, obj in enumerate(objects)
+            if "use_as_past" not in obj or bool(obj["use_as_past"])
         ]
-        if len(raw_scenes) != len(scenes):
-            raw_scenes = scenes
-        selected = batch.get("selected_indices")
-        if selected is None:
-            selected = [list(range(len(objects))) for objects in scenes]
-        return raw_scenes, scenes, selected
+        selected_objects = [objects[index] for index in selected_indices]
+        if not selected_objects:
+            raise ValueError("The canonical sample contains no usable objects.")
 
-    def _collect_agent_tensors(self, scenes, batch_size, max_agents):
-        """Convert selected objects into padded trajectory tensors.
+        sample_id = (
+            samples["sample_id"]
+            if "sample_id" in samples
+            else samples["scenario_id"]
+        )
+        return {
+            "layout": "scene",
+            "samples": [samples],
+            "objects": [selected_objects],
+            "selected_indices": [selected_indices],
+            "num_objects": [len(objects)],
+            "sample_ids": [sample_id],
+            "scene_ids": [
+                samples["scene_id"] if "scene_id" in samples else None
+            ],
+        }
 
-        Args:
-            scenes: Selected objects grouped by scene.
-            batch_size: Number of scenes.
-            max_agents: Padded agent dimension.
+    def _prepare_scene_objects(self, batch):
+        """Preprocess agents and compact scenes without losing alignment."""
+        source_indices = batch["selected_indices"]
+        scenes, processed_scenes, selected_indices = [], [], []
+        for scene_index, objects in enumerate(batch["objects"]):
+            valid_objects, valid_processed, valid_indices = [], [], []
+            for object_index, obj in enumerate(objects):
+                processed = self.preprocessor.process(
+                    past_traj=obj["past_traj"],
+                    current_state=obj["current_state"],
+                    future_traj=obj["future_traj"],
+                    obs_len=self.obs_len,
+                    pred_len=self.pred_len,
+                )
+                if processed is None:
+                    continue
+                valid_objects.append(obj)
+                valid_processed.append(processed)
+                valid_indices.append(source_indices[scene_index][object_index])
+            scenes.append(valid_objects)
+            processed_scenes.append(valid_processed)
+            selected_indices.append(valid_indices)
+        if not any(scenes):
+            raise ValueError("ContextTransformer received no usable trajectories.")
+        return scenes, processed_scenes, selected_indices
 
-        Returns:
-            Tuple ``(tensors, agent_mask, target_agent)``.
-        """
+    def _collect_agent_tensors(
+        self,
+        scenes,
+        processed_scenes,
+        batch_size,
+        max_agents,
+    ):
+        """Place compacted agents into padded trajectory tensors."""
         tensors = {
-            "obs_disp": torch.zeros(
-                batch_size, max_agents, self.obs_len - 1, self.input_dim
+            "observation": torch.zeros(
+                batch_size,
+                max_agents,
+                self.observation_len,
+                self.input_dim,
             ),
-            "obs_mask": torch.zeros(
-                batch_size, max_agents, self.obs_len, dtype=torch.bool
+            "observation_mask": torch.zeros(
+                batch_size,
+                max_agents,
+                self.observation_len,
+                dtype=torch.bool,
             ),
             "last_position": torch.zeros(batch_size, max_agents, self.input_dim),
-            "future_traj": torch.zeros(
-                batch_size, max_agents, self.pred_len, self.input_dim
-            ),
-            "future_disp": torch.zeros(
+            "target": torch.zeros(
                 batch_size, max_agents, self.pred_len, self.input_dim
             ),
             "future_mask": torch.zeros(
@@ -266,25 +313,22 @@ class ContextTransformer(BaseModel):
         agent_mask = torch.zeros(batch_size, max_agents, dtype=torch.bool)
         target_agent = torch.zeros_like(agent_mask)
         for scene_index, objects in enumerate(scenes):
-            for agent_index, obj in enumerate(objects):
-                processed = self.preprocessor.process(
-                    past_traj=obj.get("past_traj", []),
-                    current_state=obj.get("current_state"),
-                    future_traj=obj.get("future_traj"),
-                    obs_len=self.obs_len,
-                    pred_len=self.pred_len,
-                )
-                if processed is None:
-                    continue
-                for key in ("obs_disp", "obs_mask", "last_position"):
-                    tensors[key][scene_index, agent_index] = processed[key]
-                if "future_disp" in processed:
-                    for key in ("future_traj", "future_disp", "future_mask"):
-                        tensors[key][scene_index, agent_index] = processed[key]
+            for agent_index, (obj, processed) in enumerate(
+                zip(objects, processed_scenes[scene_index])
+            ):
+                observation = processed[self.preprocessor.observation_field]
+                observation_mask = processed["obs_mask"]
+                if observation.size(0) != observation_mask.size(0):
+                    observation_mask = observation_mask[1:] & observation_mask[:-1]
+                tensors["observation"][scene_index, agent_index] = observation
+                tensors["observation_mask"][scene_index, agent_index] = observation_mask
+                tensors["last_position"][scene_index, agent_index] = processed["last_position"]
+                target_field = self.preprocessor.target_field
+                if target_field in processed:
+                    tensors["target"][scene_index, agent_index] = processed[target_field]
+                    tensors["future_mask"][scene_index, agent_index] = processed["future_mask"]
                 agent_mask[scene_index, agent_index] = True
-                target_agent[scene_index, agent_index] = bool(
-                    obj["target_agent"]
-                )
+                target_agent[scene_index, agent_index] = bool(obj["target_agent"])
         return tensors, agent_mask, target_agent
 
     @staticmethod
@@ -366,12 +410,11 @@ class ContextTransformer(BaseModel):
         return {"graphs": graphs}
 
     @staticmethod
-    def _build_metadata(batch, raw_scenes, scenes, selected, num_agents):
+    def _build_metadata(batch, scenes, selected, num_agents):
         """Build scene-to-object alignment metadata.
 
         Args:
             batch: Original loader batch.
-            raw_scenes: Unfiltered object lists.
             scenes: Selected object lists.
             selected: Original selected indices.
             num_agents: Selected-agent counts.
@@ -380,13 +423,13 @@ class ContextTransformer(BaseModel):
             Prediction metadata dictionary.
         """
         return {
-            "sample_ids": batch.get("sample_ids", []),
-            "scene_ids": batch.get("scene_ids", []),
-            "track_ids": [[obj.get("track_id") for obj in scene] for scene in scenes],
-            "class_names": [[obj.get("agent_class", obj.get("class", "unknown")) for obj in scene] for scene in scenes],
+            "sample_ids": batch["sample_ids"],
+            "scene_ids": batch["scene_ids"],
+            "track_ids": [[obj["track_id"] for obj in scene] for scene in scenes],
+            "class_names": [[obj["agent_class"] for obj in scene] for scene in scenes],
             "selected_indices": selected,
             "num_agents": num_agents,
-            "num_objects": [len(scene) for scene in raw_scenes],
+            "num_objects": batch["num_objects"],
         }
 
     def preprocess(self, batch):
@@ -398,25 +441,26 @@ class ContextTransformer(BaseModel):
         Returns:
             Batch copy containing ``input``, ``output``, and ``metadata``.
         """
-        if not isinstance(batch, dict) or batch.get("layout") != "scene":
-            raise ValueError("ContextTransformer expects a scene-layout dict.")
-        raw_scenes, scenes, selected = self._collect_scene_objects(batch)
+        if not isinstance(batch, dict):
+            raise TypeError("ContextTransformer.preprocess expects a batch dict.")
+        if batch["layout"] != "scene":
+            raise ValueError("ContextTransformer expects the scene layout.")
+        scenes, processed_scenes, selected = self._prepare_scene_objects(batch)
         batch_size = len(scenes)
         max_agents = max(max((len(scene) for scene in scenes), default=0), 1)
         tensors, agent_mask, target_agent = self._collect_agent_tensors(
-            scenes, batch_size, max_agents
+            scenes, processed_scenes, batch_size, max_agents
         )
         num_agents = [len(scene) for scene in scenes]
         model_input = {
-            "obs_disp": tensors["obs_disp"],
-            "obs_mask": tensors["obs_mask"],
+            "observation": tensors["observation"],
+            "observation_mask": tensors["observation_mask"],
             "last_position": tensors["last_position"],
             "agent_mask": agent_mask,
             "target_agent": target_agent,
-            "pred_len": self.pred_len,
         }
         map_features = self._prepare_map_features(
-            scenes, batch.get("samples", []), max_agents
+            scenes, batch["samples"], max_agents
         )
         graphs = self._prepare_graphs(
             tensors["last_position"], agent_mask, num_agents
@@ -430,22 +474,18 @@ class ContextTransformer(BaseModel):
             & agent_mask.unsqueeze(-1)
             & target_agent.unsqueeze(-1)
         )
-        result = dict(batch)
-        result["input"] = model_input
-        result["output"] = {
-            "target": tensors["future_disp"],
-            "mask": training_mask,
-            "future_traj": tensors["future_traj"],
-            "future_disp": tensors["future_disp"],
-            "future_mask": tensors["future_mask"],
-            "last_position": tensors["last_position"],
-            "target_agent": target_agent,
-            "agent_mask": agent_mask,
+        return {
+            "input": model_input,
+            "output": {
+                "target": tensors["target"],
+                "mask": training_mask,
+                "target_agent": target_agent,
+                "agent_mask": agent_mask,
+            },
+            "metadata": self._build_metadata(
+                batch, scenes, selected, num_agents
+            ),
         }
-        result["metadata"] = self._build_metadata(
-            batch, raw_scenes, scenes, selected, num_agents
-        )
-        return result
 
     def _encode_observations(self, inputs):
         """Encode valid observed displacement tokens per scene agent.
@@ -456,30 +496,37 @@ class ContextTransformer(BaseModel):
         Returns:
             Tuple ``(memory, displacement_mask, node_features)``.
         """
-        obs_disp = inputs["obs_disp"]
-        obs_mask = inputs["obs_mask"].to(dtype=torch.bool)
-        displacement_mask = obs_mask[..., 1:] & obs_mask[..., :-1]
+        observation = inputs["observation"]
+        observation_mask = inputs["observation_mask"].to(dtype=torch.bool)
+        if observation.dim() != 4 or observation.size(-1) != self.input_dim:
+            raise ValueError("observation must have shape [B,N,T,input_dim].")
+        if observation_mask.shape != observation.shape[:-1]:
+            raise ValueError("observation_mask must have shape [B,N,T].")
         clean = torch.where(
-            displacement_mask.unsqueeze(-1), obs_disp, torch.zeros_like(obs_disp)
+            observation_mask.unsqueeze(-1),
+            observation,
+            torch.zeros_like(observation),
         )
         batch_size, num_agents, steps = clean.shape[:3]
         tokens = self.input_projection(clean)
         tokens = tokens + self.observation_embeddings.view(1, 1, steps, -1)
         flat_tokens = tokens.reshape(batch_size * num_agents, steps, self.model_dim)
-        flat_mask = displacement_mask.reshape(batch_size * num_agents, steps)
+        flat_mask = observation_mask.reshape(batch_size * num_agents, steps)
         safe_mask = flat_mask.clone()
         empty = ~safe_mask.any(dim=-1)
         safe_mask[empty, 0] = True
         encoded = self.encoder(flat_tokens, src_key_padding_mask=~safe_mask)
         encoded = encoded.reshape(batch_size, num_agents, steps, self.model_dim)
-        encoded = encoded * displacement_mask.unsqueeze(-1).to(encoded.dtype)
+        encoded = encoded * observation_mask.unsqueeze(-1).to(encoded.dtype)
         indices = torch.arange(steps, device=encoded.device).view(1, 1, steps)
-        last = torch.where(displacement_mask, indices, torch.zeros_like(indices)).max(-1).values
+        last = torch.where(
+            observation_mask, indices, torch.zeros_like(indices)
+        ).max(-1).values
         nodes = encoded.gather(
             2, last.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, 1, self.model_dim)
         ).squeeze(2)
         nodes = nodes * inputs["agent_mask"].unsqueeze(-1).to(nodes.dtype)
-        return encoded, displacement_mask, nodes
+        return encoded, observation_mask, nodes
 
     def _context_memory(self, inputs, temporal_memory, temporal_mask, nodes):
         """Append optional graph and map tokens to each agent's memory.
@@ -557,8 +604,6 @@ class ContextTransformer(BaseModel):
         Returns:
             Raw single-mode output or multimodal prediction dictionary.
         """
-        if int(inputs.get("pred_len", self.pred_len)) != self.pred_len:
-            raise ValueError("Input pred_len must match model configuration.")
         temporal, temporal_mask, nodes = self._encode_observations(inputs)
         memory, memory_mask, confidence = self._context_memory(
             inputs, temporal, temporal_mask, nodes
@@ -573,16 +618,43 @@ class ContextTransformer(BaseModel):
         return {"pred_trajs": raw, "conf_logits": logits, "confidences": probabilities}
 
     def postprocess(self, raw_output, model_input):
-        """Integrate displacement predictions into absolute positions.
-
-        Args:
-            raw_output: Forward output tensor or dictionary.
-            model_input: Inputs containing absolute anchors.
-
-        Returns:
-            Matching output structure in world coordinates.
-        """
-        return self.postprocessor.process(raw_output, model_input["last_position"])
+        """Convert raw head output into absolute trajectory distributions."""
+        if isinstance(raw_output, dict):
+            prediction = {
+                "trajectories": raw_output["pred_trajs"],
+                "probabilities": raw_output["confidences"],
+                "covariances": None,
+            }
+        else:
+            trajectories = raw_output[..., : self.input_dim].unsqueeze(-3)
+            covariances = None
+            if raw_output.size(-1) == 4:
+                covariances = torch.diag_embed(
+                    torch.exp(raw_output[..., 2:4])
+                ).unsqueeze(-4)
+            elif raw_output.size(-1) == 5:
+                variance_x = torch.exp(raw_output[..., 2])
+                variance_y = torch.exp(raw_output[..., 3])
+                covariance_xy = raw_output[..., 4] * torch.sqrt(
+                    variance_x * variance_y
+                )
+                covariances = torch.stack(
+                    [variance_x, covariance_xy, covariance_xy, variance_y],
+                    dim=-1,
+                ).reshape(*raw_output.shape[:-1], 2, 2).unsqueeze(-4)
+            elif raw_output.size(-1) != self.input_dim:
+                raise ValueError(
+                    "ContextTransformer output has an unsupported channel dimension."
+                )
+            prediction = {
+                "trajectories": trajectories,
+                "probabilities": None,
+                "covariances": covariances,
+            }
+        return self.postprocessor.process(
+            prediction,
+            model_input["last_position"],
+        )
 
     @classmethod
     def _move_to_device(cls, value, device):
@@ -601,82 +673,41 @@ class ContextTransformer(BaseModel):
             return {key: cls._move_to_device(item, device) for key, item in value.items()}
         if isinstance(value, list):
             return [cls._move_to_device(item, device) for item in value]
+        if isinstance(value, tuple):
+            return tuple(cls._move_to_device(item, device) for item in value)
         return value
 
-    @staticmethod
-    def _position_covariances(raw):
-        """Convert displacement uncertainty into position covariance.
-
-        Args:
-            raw: Raw head output ``[...,T,C]``.
-
-        Returns:
-            Cumulative covariance matrices or ``None``.
-        """
-        if raw.size(-1) == 2:
-            return None
-        if raw.size(-1) == 4:
-            return torch.cumsum(
-                torch.diag_embed(torch.exp(raw[..., 2:4])),
-                dim=-3,
-            )
-        variance_x = torch.exp(raw[..., 2])
-        variance_y = torch.exp(raw[..., 3])
-        rho = raw[..., 4]
-        covariance_xy = rho * torch.sqrt(variance_x * variance_y)
-        covariance = torch.stack(
-            [variance_x, covariance_xy, covariance_xy, variance_y], dim=-1
-        ).reshape(*raw.shape[:-1], 2, 2)
-        return torch.cumsum(covariance, dim=-3)
-
-    def _format_prediction(self, raw_output, inputs):
-        """Format raw output as the public scene prediction contract.
-
-        Args:
-            raw_output: Forward output.
-            inputs: Model inputs containing anchors and masks.
-
-        Returns:
-            Trajectories, probabilities, and optional covariances.
-        """
-        if isinstance(raw_output, dict):
-            raw = raw_output["pred_trajs"]
-            probabilities = raw_output["confidences"]
-        else:
-            raw = raw_output.unsqueeze(-3)
-            probabilities = torch.ones(*raw.shape[:-3], 1, device=raw.device, dtype=raw.dtype)
-        absolute = self.postprocessor.process(raw, inputs["last_position"])
-        mask = inputs["agent_mask"].to(device=raw.device, dtype=raw.dtype)
-        absolute = absolute * mask.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
-        covariance = self._position_covariances(raw)
-        if covariance is not None:
-            covariance = covariance * mask.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
-        return {
-            "trajectories": absolute[..., :2],
-            "probabilities": probabilities * mask.unsqueeze(-1),
-            "covariances": covariance,
-        }
-
     @torch.no_grad()
-    def predict(self, sample):
-        """Predict futures for one raw scene sample.
-
-        Args:
-            sample: Scene dictionary containing objects and optional map data.
-
-        Returns:
-            Public batched scene prediction dictionary.
-        """
-        if not isinstance(sample, dict):
-            raise TypeError("ContextTransformer.predict expects a scene dict.")
-        batch = self.preprocess({
-            "layout": "scene",
-            "objects": [sample.get("objects", [])],
-            "samples": [sample],
-        })
-        inputs = self._move_to_device(batch["input"], next(self.parameters()).device)
+    def predict(self, samples):
+        """Predict trajectories for a SceneLoader batch or canonical sample."""
+        batch = self.prepare_batch(samples)
+        model_batch = self.preprocess(batch)
+        inputs = self._move_to_device(
+            model_batch["input"], next(self.parameters()).device
+        )
         was_training = self.training
         self.eval()
-        prediction = self._format_prediction(self.forward(inputs), inputs)
-        self.train(was_training)
-        return prediction
+        try:
+            output = self.postprocess(self.forward(inputs), inputs)
+            valid_agents = inputs["agent_mask"]
+            prediction = {
+                "trajectories": output["trajectories"][valid_agents],
+                "probabilities": (
+                    None
+                    if output["probabilities"] is None
+                    else output["probabilities"][valid_agents]
+                ),
+                "covariances": (
+                    None
+                    if output["covariances"] is None
+                    else output["covariances"][valid_agents]
+                ),
+                "track_ids": [
+                    track_id
+                    for scene_track_ids in model_batch["metadata"]["track_ids"]
+                    for track_id in scene_track_ids
+                ],
+            }
+            return self._move_to_device(prediction, torch.device("cpu"))
+        finally:
+            self.train(was_training)

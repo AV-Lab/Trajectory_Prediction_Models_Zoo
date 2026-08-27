@@ -121,6 +121,10 @@ class SceneVisualLayer:
             pass
         self.canvas.update()
 
+    def set_uncertainty_visible(self, visible):
+        self.cov_lines.visible = bool(visible)
+        self.canvas.update()
+
     def iter_apply_agent_data(self, arrays):
         if not self._same_world_origin(arrays.get("world_origin")):
             yield from self.iter_apply_draw_data(

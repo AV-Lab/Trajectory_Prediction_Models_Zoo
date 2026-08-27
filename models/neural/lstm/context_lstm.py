@@ -22,7 +22,7 @@ class ContextLSTM(BaseModel):
 
     Displacement preprocessing pairs with position postprocessing; relative
     position preprocessing pairs with translation postprocessing. Point,
-    Gaussian, bivariate-Gaussian, and trajectory-level GMM heads follow the
+    Gaussian and bivariate-Gaussian heads follow the
     same contracts as the trajectory-only LSTM.
 
     Raw input follows the scene layout: ``batch["objects"]`` contains one
@@ -93,17 +93,10 @@ class ContextLSTM(BaseModel):
         self.output_dim = (
             None if prediction_head is None else prediction_head.output_dim
         )
-        self.trajectory_level_head = bool(
-            getattr(self.prediction_head, "trajectory_level", False)
-        )
         self.single_mode_head = bool(
             getattr(self.prediction_head, "requires_single_mode", False)
         )
-        self.num_modes = int(
-            self.prediction_head.num_modes
-            if self.trajectory_level_head
-            else self.requested_num_modes
-        )
+        self.num_modes = self.requested_num_modes
         self._validate_parameters()
         self._validate_map_dimensions()
 
@@ -137,30 +130,26 @@ class ContextLSTM(BaseModel):
             nn.ReLU(),
         )
 
-        if self.trajectory_level_head:
-            self.decoder = None
-            self.confidence_head = None
-        else:
-            self.decoder = MLPDecoder(
+        self.decoder = MLPDecoder(
+            input_dim=self.hidden_dim,
+            feature_dim=self.hidden_dim,
+            pred_len=self.pred_len,
+            num_modes=self.num_modes,
+            hidden_dim=decoder_hidden_dim,
+            num_layers=decoder_num_layers,
+            dropout=self.dropout,
+        )
+        self.confidence_head = (
+            build_mlp(
                 input_dim=self.hidden_dim,
-                feature_dim=self.hidden_dim,
-                pred_len=self.pred_len,
-                num_modes=self.num_modes,
+                output_dim=self.num_modes,
                 hidden_dim=decoder_hidden_dim,
                 num_layers=decoder_num_layers,
                 dropout=self.dropout,
             )
-            self.confidence_head = (
-                build_mlp(
-                    input_dim=self.hidden_dim,
-                    output_dim=self.num_modes,
-                    hidden_dim=decoder_hidden_dim,
-                    num_layers=decoder_num_layers,
-                    dropout=self.dropout,
-                )
-                if self.num_modes > 1
-                else None
-            )
+            if self.num_modes > 1
+            else None
+        )
 
     def _validate_parameters(self):
         """Validate model components, dimensions, and optional branch pairs."""
@@ -238,6 +227,53 @@ class ContextLSTM(BaseModel):
                 "map_preprocessor.num_routes."
             )
 
+    def prepare_batch(self, samples):
+        """Normalize a SceneLoader batch or one canonical scene sample.
+
+        Args:
+            samples: A scene-layout batch or one canonical scene sample.
+
+        Returns:
+            A scene-layout batch preserving agent grouping.
+        """
+        if not isinstance(samples, dict):
+            raise TypeError(
+                "ContextLSTM expects a scene-layout batch or one canonical sample."
+            )
+        if samples.get("layout") == "scene":
+            return samples
+
+        objects = samples.get("objects")
+        if not isinstance(objects, (list, tuple)):
+            raise TypeError("A canonical sample must contain an objects list.")
+        selected_indices = [
+            index
+            for index, obj in enumerate(objects)
+            if "use_as_past" not in obj or bool(obj["use_as_past"])
+        ]
+        selected_objects = [objects[index] for index in selected_indices]
+        if not selected_objects:
+            raise ValueError("The canonical sample contains no usable objects.")
+
+        sample_id = (
+            samples["sample_id"]
+            if "sample_id" in samples
+            else samples["scenario_id"]
+        )
+        scenario_id = samples["scenario_id"] if "scenario_id" in samples else None
+        scene_id = samples["scene_id"] if "scene_id" in samples else None
+        return {
+            "layout": "scene",
+            "samples": [samples],
+            "objects": [selected_objects],
+            "selected_indices": [selected_indices],
+            "num_objects": [len(objects)],
+            "num_agents": [len(selected_objects)],
+            "sample_ids": [sample_id],
+            "scenario_ids": [scenario_id],
+            "scene_ids": [scene_id],
+        }
+
     def preprocess(self, batch):
         """Convert a scene-layout batch into model tensors.
 
@@ -253,8 +289,8 @@ class ContextLSTM(BaseModel):
         if batch["layout"] != "scene":
             raise ValueError("ContextLSTM expects the scene layout.")
 
-        raw_scenes, scenes, selected_indices = self._select_scene_objects(
-            batch
+        scenes, processed_scenes, selected_indices = self._prepare_scene_objects(
+            batch,
         )
         samples = batch["samples"]
         batch_size = len(scenes)
@@ -265,6 +301,7 @@ class ContextLSTM(BaseModel):
 
         tensors, agent_mask, target_agent = self._collect_agent_tensors(
             scenes,
+            processed_scenes,
             batch_size,
             max_agents,
         )
@@ -297,46 +334,65 @@ class ContextLSTM(BaseModel):
             "input": model_input,
             "output": {
                 "target": tensors["target"],
-                "mask": tensors["future_mask"],
+                "mask": tensors["future_mask"] & target_agent.unsqueeze(-1),
                 "target_agent": target_agent,
                 "agent_mask": agent_mask,
             },
             "metadata": self._build_metadata(
-                batch, raw_scenes, scenes, selected_indices, num_agents
+                batch, scenes, selected_indices, num_agents
             ),
         }
 
-    @staticmethod
-    def _select_scene_objects(batch):
-        """Select objects with usable history.
+    def _prepare_scene_objects(self, batch):
+        """Preprocess agents and preserve canonical object alignment.
 
         Args:
             batch: Scene-layout batch containing per-scene object lists.
 
         Returns:
-            A tuple of the original scene lists, filtered scene lists, and the
-            selected objects' indices within their original scenes.
+            Valid object lists, aligned preprocessor outputs, and canonical
+            object indices.
         """
-        raw_scenes = batch["objects"]
-        selected_indices = [
-            [
-                object_index
-                for object_index, obj in enumerate(objects)
-                if bool(obj["use_as_past"])
-            ]
-            for objects in raw_scenes
-        ]
-        scenes = [
-            [objects[index] for index in indices]
-            for objects, indices in zip(raw_scenes, selected_indices)
-        ]
-        return raw_scenes, scenes, selected_indices
+        source_indices = batch["selected_indices"]
+        scenes = []
+        processed_scenes = []
+        selected_indices = []
+        for scene_index, objects in enumerate(batch["objects"]):
+            valid_objects = []
+            valid_processed = []
+            valid_indices = []
+            for object_index, obj in enumerate(objects):
+                processed = self.preprocessor.process(
+                    past_traj=obj["past_traj"],
+                    current_state=obj["current_state"],
+                    future_traj=obj["future_traj"],
+                    obs_len=self.obs_len,
+                    pred_len=self.pred_len,
+                )
+                if processed is None:
+                    continue
+                valid_objects.append(obj)
+                valid_processed.append(processed)
+                valid_indices.append(source_indices[scene_index][object_index])
+            scenes.append(valid_objects)
+            processed_scenes.append(valid_processed)
+            selected_indices.append(valid_indices)
+        if not any(scenes):
+            raise ValueError("ContextLSTM received no usable trajectories.")
+        return scenes, processed_scenes, selected_indices
 
-    def _collect_agent_tensors(self, scenes, batch_size, max_agents):
+    def _collect_agent_tensors(
+        self,
+        scenes,
+        processed_scenes,
+        batch_size,
+        max_agents,
+    ):
         """Preprocess agents and place their features in padded tensors.
 
         Args:
             scenes: Filtered object lists, one list per scene.
+            processed_scenes: Preprocessor outputs aligned with ``scenes``.
             batch_size: Number of scenes.
             max_agents: Padded agent dimension shared by all scenes.
 
@@ -386,16 +442,9 @@ class ContextLSTM(BaseModel):
         target_agent = torch.zeros_like(agent_mask)
 
         for scene_index, objects in enumerate(scenes):
-            for agent_index, obj in enumerate(objects):
-                processed = self.preprocessor.process(
-                    past_traj=obj["past_traj"],
-                    current_state=obj["current_state"],
-                    future_traj=obj["future_traj"],
-                    obs_len=self.obs_len,
-                    pred_len=self.pred_len,
-                )
-                if processed is None:
-                    continue
+            for agent_index, (obj, processed) in enumerate(
+                zip(objects, processed_scenes[scene_index])
+            ):
                 self._assign_agent_features(
                     tensors,
                     scene_index,
@@ -442,7 +491,6 @@ class ContextLSTM(BaseModel):
     @staticmethod
     def _build_metadata(
         batch,
-        raw_scenes,
         scenes,
         selected_indices,
         num_agents,
@@ -451,7 +499,6 @@ class ContextLSTM(BaseModel):
 
         Args:
             batch: Original scene-layout batch.
-            raw_scenes: Unfiltered object lists.
             scenes: Object lists after history-based selection.
             selected_indices: Selected positions within each raw scene.
             num_agents: Number of selected agents in every scene.
@@ -472,9 +519,7 @@ class ContextLSTM(BaseModel):
             ],
             "selected_indices": selected_indices,
             "num_agents": num_agents,
-            "num_objects": [
-                len(objects) for objects in raw_scenes
-            ],
+            "num_objects": batch["num_objects"],
         }
 
     @staticmethod
@@ -774,13 +819,7 @@ class ContextLSTM(BaseModel):
             Postprocessed prediction dictionary, or ``raw_output`` when no
             postprocessor is configured.
         """
-        if isinstance(raw_output, dict) and "mode_means" in raw_output:
-            prediction = {
-                "trajectories": raw_output["mode_means"],
-                "probabilities": raw_output["mode_probabilities"],
-                "covariances": raw_output["mode_covariances"],
-            }
-        elif isinstance(raw_output, dict):
+        if isinstance(raw_output, dict):
             prediction = {
                 "trajectories": raw_output["pred_trajs"],
                 "probabilities": raw_output["confidences"],
@@ -809,11 +848,7 @@ class ContextLSTM(BaseModel):
                 )
             prediction = {
                 "trajectories": trajectories,
-                "probabilities": torch.ones(
-                    trajectories.shape[:-2],
-                    device=trajectories.device,
-                    dtype=trajectories.dtype,
-                ),
+                "probabilities": None,
                 "covariances": covariances,
             }
         output = self.postprocessor.process(
@@ -854,27 +889,17 @@ class ContextLSTM(BaseModel):
         return value
 
     @torch.no_grad()
-    def predict(self, sample):
-        """Predict trajectories for one raw scene sample.
+    def predict(self, samples):
+        """Predict trajectories for a scene batch or canonical sample.
 
         Args:
-            sample: Scene dictionary containing objects and map data.
+            samples: SceneLoader batch or canonical scene sample.
 
         Returns:
             Absolute trajectory hypotheses, probabilities, optional
             covariances, aligned track IDs, and optional map attention.
         """
-        batch = {
-            "layout": "scene",
-            "objects": [sample["objects"]],
-            "samples": [sample],
-            "sample_ids": [
-                sample["sample_id"]
-                if "sample_id" in sample
-                else sample["scenario_id"]
-            ],
-            "scene_ids": [sample["scene_id"]],
-        }
+        batch = self.prepare_batch(samples)
         model_batch = self.preprocess(batch)
         device = next(self.parameters()).device
         model_input = self._move_to_device(
@@ -896,7 +921,11 @@ class ContextLSTM(BaseModel):
                 if output["covariances"] is None
                 else output["covariances"][valid_agents]
             ),
-            "track_ids": model_batch["metadata"]["track_ids"][0],
+            "track_ids": [
+                track_id
+                for scene_track_ids in model_batch["metadata"]["track_ids"]
+                for track_id in scene_track_ids
+            ],
         }
         if "map_attention" in output and output["map_attention"] is not None:
             prediction["map_attention"] = output["map_attention"][valid_agents]
@@ -910,14 +939,10 @@ class ContextLSTM(BaseModel):
                 optional interaction tensors.
 
         Returns:
-            Trajectory-level head output, one per-step head tensor, or a
-            multimodal point prediction with confidence scores.
+            One per-step head tensor or a multimodal point prediction with
+            confidence scores.
         """
         latent, map_attention = self._fuse_context(inputs)
-        if self.trajectory_level_head:
-            output = self.prediction_head(latent)
-            output["map_attention"] = map_attention
-            return output
         features = self.decoder(latent)
         pred_trajs = self.prediction_head(features)
         if self.num_modes == 1:

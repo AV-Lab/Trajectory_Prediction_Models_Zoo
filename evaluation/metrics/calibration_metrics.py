@@ -126,6 +126,8 @@ class UncertaintyMetricsAccumulator:
     def compute(self):
         """Return overall uncertainty metrics."""
         calibration = self._compute_stats(self.overall)
+        if calibration is None:
+            return {}
         calibration["diagnostics"] = self._compute_diagnostics()
         return {"calibration": calibration}
 

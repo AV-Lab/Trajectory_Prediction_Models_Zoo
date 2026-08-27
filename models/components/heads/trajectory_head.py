@@ -149,9 +149,8 @@ class GMMTrajectoryHead(nn.Module):
         input_dim,
         pred_len,
         num_modes,
-        min_std,
-        min_log_std,
-        max_log_std,
+        min_log_var,
+        max_log_var,
         rho_epsilon,
         covariance_epsilon,
     ):
@@ -159,9 +158,8 @@ class GMMTrajectoryHead(nn.Module):
         self.input_dim = int(input_dim)
         self.pred_len = int(pred_len)
         self.num_modes = int(num_modes)
-        self.min_std = float(min_std)
-        self.min_log_std = float(min_log_std)
-        self.max_log_std = float(max_log_std)
+        self.min_log_var = float(min_log_var)
+        self.max_log_var = float(max_log_var)
         self.rho_epsilon = float(rho_epsilon)
         self.covariance_epsilon = float(covariance_epsilon)
 
@@ -188,10 +186,8 @@ class GMMTrajectoryHead(nn.Module):
             raise ValueError("pred_len must be positive.")
         if self.num_modes < 1:
             raise ValueError("num_modes must be positive.")
-        if self.min_std <= 0.0:
-            raise ValueError("min_std must be positive.")
-        if self.min_log_std > self.max_log_std:
-            raise ValueError("min_log_std must not exceed max_log_std.")
+        if self.min_log_var > self.max_log_var:
+            raise ValueError("min_log_var must not exceed max_log_var.")
         if not 0.0 < self.rho_epsilon < 1.0:
             raise ValueError("rho_epsilon must be between zero and one.")
         if self.covariance_epsilon <= 0.0:
@@ -212,22 +208,22 @@ class GMMTrajectoryHead(nn.Module):
             self.output_dim,
         )
         means = raw[..., :2]
-        log_scales = raw[..., 2:4].clamp(
-            min=self.min_log_std,
-            max=self.max_log_std,
+        log_variances = raw[..., 2:4].clamp(
+            min=self.min_log_var,
+            max=self.max_log_var,
         )
-        scales = torch.exp(log_scales).clamp_min(self.min_std)
+        variances = torch.exp(log_variances)
         correlation = torch.tanh(raw[..., 4]) * (1.0 - self.rho_epsilon)
 
-        scale_x = scales[..., 0]
-        scale_y = scales[..., 1]
-        covariance_xy = correlation * scale_x * scale_y
+        variance_x = variances[..., 0]
+        variance_y = variances[..., 1]
+        covariance_xy = correlation * torch.sqrt(variance_x * variance_y)
         covariances = torch.stack(
             [
-                scale_x.square() + self.covariance_epsilon,
+                variance_x + self.covariance_epsilon,
                 covariance_xy,
                 covariance_xy,
-                scale_y.square() + self.covariance_epsilon,
+                variance_y + self.covariance_epsilon,
             ],
             dim=-1,
         ).view(

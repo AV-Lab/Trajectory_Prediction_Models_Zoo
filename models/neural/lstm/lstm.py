@@ -16,7 +16,7 @@ class LSTM(BaseModel):
     A registered trajectory encoder converts observed displacements into one
     embedding per track. An MLP decoder produces all future steps and
     modes at once. The configured prediction head converts decoder features
-    into point, Gaussian, bivariate-Gaussian, or GMM outputs.
+    into point, Gaussian, or bivariate-Gaussian outputs.
     """
 
     def __init__(

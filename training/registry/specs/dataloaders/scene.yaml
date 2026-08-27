@@ -24,7 +24,7 @@ params:
   include_context_agents:
     type: bool
     default: false
-    description: Include agents marked use_as_context in addition to prediction targets.
+    description: Include agents marked use_as_context in addition to agents with usable history.
 
 contracts:
   input: Canonical scene-window samples containing objects and optional ego, map, sensor, and metadata fields.

@@ -1,12 +1,9 @@
 """Adversarial trajectory model family."""
 
-from .context_gan import AutoregressiveContextGAN, DirectContextGAN
-from .gan import AutoregressiveGAN, BaseGAN, DirectGAN
+from .context_gan import ContextGAN
+from .gan import GAN
 
 __all__ = [
-    "BaseGAN",
-    "DirectGAN",
-    "AutoregressiveGAN",
-    "DirectContextGAN",
-    "AutoregressiveContextGAN",
+    "GAN",
+    "ContextGAN",
 ]

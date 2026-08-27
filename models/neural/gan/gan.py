@@ -1,22 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Direct and autoregressive track-level trajectory GAN models."""
+"""Track-level trajectory GAN."""
 
 import torch
 
 from models.base_model import BaseModel
-from .discriminator import TrajectoryDiscriminator
-from .generator import AutoregressiveGenerator, DirectGenerator
+from .base import Generator, TrajectoryDiscriminator
 
 
-class BaseGAN(BaseModel):
-    """Shared contract for independent-track trajectory GAN variants.
-
-    Both variants compose a registered history encoder, condition the decoded
-    future on latent noise, use the same per-track discriminator, and obtain
-    multiple hypotheses through repeated noise samples. Subclasses select
-    either a direct or autoregressive generator.
-    """
+class GAN(BaseModel):
+    """Noise-conditioned direct GAN for independent trajectory tracks."""
 
     scene_joint_evaluation = False
 
@@ -77,24 +70,21 @@ class BaseGAN(BaseModel):
         self.dropout = float(dropout)
         self.num_samples = int(num_samples)
         self._validate_parameters(trajectory_encoder)
-        self.generator = self._build_generator(trajectory_encoder)
+        self.generator = Generator(
+            prediction_head=self.prediction_head,
+            trajectory_encoder=trajectory_encoder,
+            pred_len=self.pred_len,
+            decoder_hidden_dim=self.decoder_hidden_dim,
+            noise_dim=self.noise_dim,
+            noise_type=self.noise_type,
+            noise_mix_type=self.noise_mix_type,
+        )
         self.discriminator = TrajectoryDiscriminator(
             hidden_dim=self.discriminator_hidden_dim,
             mlp_dim=self.mlp_dim,
             batch_norm=self.batch_norm,
             dropout=self.dropout,
         )
-
-    def _build_generator(self, trajectory_encoder):
-        """Construct the generator selected by a concrete GAN variant.
-
-        Args:
-            trajectory_encoder: Registered observed-history encoder.
-
-        Returns:
-            Configured generator module.
-        """
-        raise NotImplementedError
 
     def _validate_parameters(self, trajectory_encoder):
         """Validate model parameters and composed components.
@@ -145,6 +135,62 @@ class BaseGAN(BaseModel):
         """
         return self.generator.trajectory_encoder
 
+    def prepare_batch(self, samples):
+        """Convert public inputs into a track-layout batch.
+
+        Args:
+            samples: A track-layout batch, one canonical dataset sample, one
+                trajectory ``[T,2]``, or a trajectory collection.
+
+        Returns:
+            Track-layout dictionary containing independent trajectory objects.
+        """
+        if isinstance(samples, dict):
+            if samples.get("layout") == "track":
+                return samples
+            objects = samples["objects"]
+            objects = [obj for obj in objects if bool(obj["use_as_past"])]
+            if not objects:
+                raise ValueError("The dataset sample contains no usable objects.")
+            return {"layout": "track", "objects": objects}
+
+        if torch.is_tensor(samples):
+            if samples.dim() == 2:
+                trajectories = [samples]
+            elif samples.dim() == 3:
+                trajectories = list(samples)
+            else:
+                raise ValueError(
+                    "Trajectory tensors must have shape [T,2] or [N,T,2]."
+                )
+        elif isinstance(samples, (list, tuple)):
+            if not samples:
+                raise ValueError("GAN prediction received no trajectories.")
+            first = torch.as_tensor(samples[0])
+            trajectories = [samples] if first.dim() == 1 else list(samples)
+        else:
+            raise TypeError(
+                "GAN prediction expects a dataset sample, one trajectory, "
+                "or a trajectory collection."
+            )
+
+        objects = []
+        for trajectory in trajectories:
+            trajectory = torch.as_tensor(trajectory, dtype=torch.float32)
+            if trajectory.dim() != 2 or trajectory.size(-1) != self.input_dim:
+                raise ValueError(
+                    f"Each trajectory must have shape [T,{self.input_dim}]."
+                )
+            objects.append({
+                "track_id": None,
+                "target_agent": True,
+                "use_as_past": True,
+                "past_traj": trajectory.tolist(),
+                "current_state": None,
+                "future_traj": None,
+            })
+        return {"layout": "track", "objects": objects}
+
     def preprocess(self, batch):
         """Convert a track-layout batch to displacement tensors.
 
@@ -154,38 +200,33 @@ class BaseGAN(BaseModel):
         Returns:
             Batch containing model input, training output, and metadata.
         """
-        if not isinstance(batch, dict):
-            raise TypeError("GAN preprocess expects a batch dictionary.")
-        if batch.get("layout") != "track":
+        if batch["layout"] != "track":
             raise ValueError("GAN requires the track dataloader layout.")
-        objects = batch.get("objects", [])
+        objects = batch["objects"]
         tensors, retained_indices = self._collect_track_tensors(objects)
         training_mask = (
             tensors["future_mask"]
             & tensors["target_agent"].unsqueeze(-1)
             & tensors["agent_mask"].unsqueeze(-1)
         )
-        model_batch = dict(batch)
-        model_batch["input"] = {
-            "obs_traj": tensors["obs_traj"],
-            "obs_disp": tensors["obs_disp"],
-            "obs_mask": tensors["obs_mask"],
-            "last_position": tensors["last_position"],
-            "agent_mask": tensors["agent_mask"],
-            "context_mask": tensors["context_mask"],
-            "pred_len": self.pred_len,
+        return {
+            "input": {
+                "obs_disp": tensors["obs_disp"],
+                "obs_mask": tensors["obs_mask"],
+                "last_position": tensors["last_position"],
+                "agent_mask": tensors["agent_mask"],
+            },
+            "output": {
+                "target_disp": tensors["future_disp"],
+                "mask": training_mask,
+                "future_mask": tensors["future_mask"],
+            },
+            "metadata": {
+                "track_ids": [
+                    objects[index]["track_id"] for index in retained_indices
+                ],
+            },
         }
-        model_batch["output"] = {
-            "target": tensors["future_traj"],
-            "target_disp": tensors["future_disp"],
-            "mask": training_mask,
-            "future_mask": tensors["future_mask"],
-            "last_position": tensors["last_position"],
-            "agent_mask": tensors["agent_mask"],
-            "target_agent": tensors["target_agent"],
-        }
-        model_batch["metadata"] = self._build_metadata(batch, objects, retained_indices)
-        return model_batch
 
     def _collect_track_tensors(self, objects):
         """Collect independent tracks with a singleton agent dimension.
@@ -215,7 +256,6 @@ class BaseGAN(BaseModel):
 
         num_tracks = len(records)
         tensors = {
-            "obs_traj": torch.zeros(num_tracks, 1, self.obs_len, 2),
             "obs_disp": torch.zeros(
                 num_tracks,
                 1,
@@ -223,50 +263,23 @@ class BaseGAN(BaseModel):
                 2,
             ),
             "obs_mask": torch.zeros(num_tracks, 1, self.obs_len, dtype=torch.bool),
-            "future_traj": torch.zeros(num_tracks, 1, self.pred_len, 2),
             "future_disp": torch.zeros(num_tracks, 1, self.pred_len, 2),
             "future_mask": torch.zeros(num_tracks, 1, self.pred_len, dtype=torch.bool),
             "last_position": torch.zeros(num_tracks, 1, 2),
             "agent_mask": torch.ones(num_tracks, 1, dtype=torch.bool),
-            "context_mask": torch.ones(num_tracks, 1, dtype=torch.bool),
             "target_agent": torch.zeros(num_tracks, 1, dtype=torch.bool),
         }
         for track_index, (obj, processed) in enumerate(records):
             tensors["target_agent"][track_index, 0] = bool(
                 obj["target_agent"]
             )
-            tensors["obs_traj"][track_index, 0] = processed["obs_traj"]
             tensors["obs_disp"][track_index, 0] = processed["obs_disp"]
             tensors["obs_mask"][track_index, 0] = processed["obs_mask"]
             tensors["last_position"][track_index, 0] = processed["last_position"]
-            if "future_traj" in processed:
-                tensors["future_traj"][track_index, 0] = processed["future_traj"]
+            if "future_disp" in processed:
                 tensors["future_disp"][track_index, 0] = processed["future_disp"]
                 tensors["future_mask"][track_index, 0] = processed["future_mask"]
         return tensors, retained_indices
-
-    @staticmethod
-    def _build_metadata(batch, objects, retained_indices):
-        """Build loader-to-model alignment metadata.
-
-        Args:
-            batch: Original track-layout batch.
-            objects: Flat source object list.
-            retained_indices: Source indices retained after preprocessing.
-
-        Returns:
-            Dictionary of track identifiers and source indices.
-        """
-        return {
-            "sample_ids": batch.get("sample_ids", []),
-            "scene_ids": batch.get("scene_ids", []),
-            "track_ids": [objects[index].get("track_id") for index in retained_indices],
-            "class_names": [
-                objects[index].get("agent_class") for index in retained_indices
-            ],
-            "selected_indices": retained_indices,
-            "num_objects": len(objects),
-        }
 
     def forward(self, inputs, num_samples=1, user_noise=None):
         """Generate one or more future displacement samples.
@@ -337,7 +350,15 @@ class BaseGAN(BaseModel):
         Returns:
             Absolute trajectories shaped ``[B,N,K,T,2]``.
         """
-        return self.postprocessor.process(raw_output, model_input["last_position"])
+        prediction = {
+            "trajectories": raw_output,
+            "probabilities": None,
+            "covariances": None,
+        }
+        return self.postprocessor.process(
+            prediction,
+            model_input["last_position"],
+        )
 
     @classmethod
     def _move_to_device(cls, value, device):
@@ -374,123 +395,17 @@ class BaseGAN(BaseModel):
             Prediction dictionary with trajectories, probabilities, and
             no covariance.
         """
-        if isinstance(samples, dict):
-            raise TypeError(
-                "GAN prediction expects trajectory coordinates, "
-                "not a dataset dictionary."
-            )
-        try:
-            dense = torch.as_tensor(samples, dtype=torch.float32)
-        except (TypeError, ValueError):
-            dense = None
-        if dense is not None and dense.dim() == 2:
-            trajectories = [dense]
-        elif dense is not None and dense.dim() == 3:
-            trajectories = list(dense)
-        elif isinstance(samples, (list, tuple)):
-            trajectories = [
-                torch.as_tensor(item, dtype=torch.float32) for item in samples
-            ]
-        else:
-            raise TypeError("Expected one [T,2] trajectory or a collection of them.")
-        if not trajectories:
-            raise ValueError("GAN prediction received no trajectories.")
-
-        processed = []
-        for index, trajectory in enumerate(trajectories):
-            if trajectory.dim() != 2 or trajectory.size(-1) != 2:
-                raise ValueError(f"Trajectory at index {index} must have shape [T,2].")
-            item = self.preprocessor.process(
-                past_traj=trajectory,
-                current_state=None,
-                future_traj=None,
-                obs_len=self.obs_len,
-                pred_len=self.pred_len,
-            )
-            if item is None:
-                raise ValueError(
-                    f"Trajectory at index {index} needs at least two points."
-                )
-            processed.append(item)
-
+        batch = self.preprocess(self.prepare_batch(samples))
         device = next(self.parameters()).device
-        num_tracks = len(processed)
-        model_input = {
-            "obs_traj": torch.stack([item["obs_traj"] for item in processed])
-            .unsqueeze(1)
-            .to(device),
-            "obs_disp": torch.stack([item["obs_disp"] for item in processed])
-            .unsqueeze(1)
-            .to(device),
-            "obs_mask": torch.stack([item["obs_mask"] for item in processed])
-            .unsqueeze(1)
-            .to(device),
-            "last_position": torch.stack([item["last_position"] for item in processed])
-            .unsqueeze(1)
-            .to(device),
-            "agent_mask": torch.ones(num_tracks, 1, dtype=torch.bool, device=device),
-            "context_mask": torch.ones(num_tracks, 1, dtype=torch.bool, device=device),
-            "pred_len": self.pred_len,
-        }
+        model_input = self._move_to_device(batch["input"], device)
         was_training = self.training
         self.eval()
         displacements = self.forward(model_input, num_samples=self.num_samples)
-        trajectories = self.postprocess(displacements, model_input).squeeze(1)
+        prediction = self.postprocess(displacements, model_input)
         self.train(was_training)
-        probabilities = torch.full(
-            trajectories.shape[:-2],
-            1.0 / self.num_samples,
-            dtype=trajectories.dtype,
-            device=trajectories.device,
-        )
         return {
-            "trajectories": trajectories,
-            "probabilities": probabilities,
+            "trajectories": prediction["trajectories"].squeeze(1).detach().cpu(),
+            "probabilities": None,
             "covariances": None,
+            "track_ids": batch["metadata"]["track_ids"],
         }
-
-
-class AutoregressiveGAN(BaseGAN):
-    """GAN that predicts and feeds back one displacement at a time."""
-
-    def _build_generator(self, trajectory_encoder):
-        """Construct the autoregressive generator.
-
-        Args:
-            trajectory_encoder: Registered observed-history encoder.
-
-        Returns:
-            Generator with a recurrent future decoder.
-        """
-        return AutoregressiveGenerator(
-            prediction_head=self.prediction_head,
-            trajectory_encoder=trajectory_encoder,
-            pred_len=self.pred_len,
-            decoder_hidden_dim=self.decoder_hidden_dim,
-            noise_dim=self.noise_dim,
-            noise_type=self.noise_type,
-            noise_mix_type=self.noise_mix_type,
-        )
-
-
-class DirectGAN(BaseGAN):
-    """GAN that predicts the complete displacement horizon simultaneously."""
-
-    def _build_generator(self, trajectory_encoder):
-        """Construct the direct generator.
-
-        Args:
-            trajectory_encoder: Registered observed-history encoder.
-
-        Returns:
-            Generator with an all-at-once future decoder.
-        """
-        return DirectGenerator(
-            prediction_head=self.prediction_head,
-            trajectory_encoder=trajectory_encoder,
-            pred_len=self.pred_len,
-            decoder_hidden_dim=self.decoder_hidden_dim,
-            noise_dim=self.noise_dim,
-            noise_type=self.noise_type,
-            noise_mix_type=self.noise_mix_type,
-        )

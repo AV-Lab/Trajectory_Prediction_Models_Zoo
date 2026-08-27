@@ -1,8 +1,8 @@
 component_type: model
-name: autoregressive_gan
+name: context_gan
 aliases: []
-class_path: models.neural.gan.gan.AutoregressiveGAN
-description: Independent-track GAN that autoregressively decodes raw future displacements.
+class_path: models.neural.gan.context_gan.ContextGAN
+description: Scene GAN with optional map and interaction context and direct future decoding.
 
 params:
   obs_len: {type: int, required: true}
@@ -19,24 +19,24 @@ params:
   num_samples: {type: int, default: 20}
 
 contracts:
-  training_input: "track-layout batch with observed displacements [B,1,obs_len-1,2] and future displacements [B,1,pred_len,2]"
-  inference_input: "one observed trajectory or a collection of observed trajectories"
-  output: "K sampled world trajectories [num_tracks,K,pred_len,2] with uniform probabilities"
+  training_input: "scene-layout displacement trajectories with independently optional map and interaction context"
+  inference_input: "one raw scene dictionary containing objects and optional map data"
+  output: "valid-agent trajectories [N,K,pred_len,2] without probabilities or covariances"
 
 compatibility:
   trainers: [adversarial]
-  dataloaders: [track]
+  dataloaders: [scene]
   preprocessors: [displacement]
   trajectory_encoders: [lstm, mlp]
   postprocessors: [position]
   heads: [point]
   losses: [adversarial_variety]
   map:
-    preprocessors: []
-    encoders: []
+    preprocessors: [simple_route, vector_map]
+    encoders: [simple_route, vector_map]
   interaction:
-    preprocessors: []
-    encoders: []
+    preprocessors: [occupancy_grid, directional_grid, pairwise_neighbors]
+    encoders: [occupancy_grid, directional_grid, nearest_neighbor_pooling]
 
 metadata:
   allow_extra_params: false
@@ -45,10 +45,12 @@ metadata:
   default_trainer: adversarial
   output_representation: point
   composition:
-    head:
-      constructor_arg: prediction_head
-      input_dim_from: decoder_hidden_dim
+    head: {constructor_arg: prediction_head, input_dim_from: decoder_hidden_dim}
     components:
       trajectory_encoder: trajectory_encoder
       preprocessor: preprocessor
       postprocessor: postprocessor
+      map_preprocessor: map_preprocessor
+      map_encoder: map_encoder
+      interaction_preprocessor: interaction_preprocessor
+      interaction_encoder: interaction_encoder

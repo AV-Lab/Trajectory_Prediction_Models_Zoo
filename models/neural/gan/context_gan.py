@@ -1,16 +1,157 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Direct and autoregressive GANs with optional scene context."""
+"""GAN with optional map and interaction context."""
 
+import math
 import torch
+import torch.nn as nn
 
 from models.base_model import BaseModel
-from .context_generator import ContextGenerator
-from .discriminator import TrajectoryDiscriminator
+from models.components.trajectory import MLPDecoder
+from .base import TrajectoryDiscriminator
 
 
-class _ContextGANBase(BaseModel):
-    """Shared scene contract for sibling direct and autoregressive ContextGANs.
+class ContextGenerator(nn.Module):
+    """Generate futures from motion, optional context, and latent noise."""
+
+    def __init__(
+        self,
+        prediction_head,
+        trajectory_encoder,
+        map_encoder,
+        interaction_encoder,
+        pred_len,
+        decoder_hidden_dim,
+        noise_dim,
+        noise_type,
+        noise_mix_type,
+    ):
+        """Initialize encoders, context fusion, noise, and direct decoder."""
+        super().__init__()
+        self.prediction_head = prediction_head
+        self.trajectory_encoder = trajectory_encoder
+        self.map_encoder = map_encoder
+        self.interaction_encoder = interaction_encoder
+        self.pred_len = int(pred_len)
+        self.decoder_hidden_dim = int(decoder_hidden_dim)
+        self.noise_dim = int(noise_dim)
+        self.noise_type = str(noise_type)
+        self.noise_mix_type = str(noise_mix_type)
+        self.motion_dim = int(self.trajectory_encoder.embedding_dim)
+        self.map_dim = 0 if map_encoder is None else int(map_encoder.embedding_dim)
+        self.interaction_dim = (
+            0
+            if interaction_encoder is None
+            else int(interaction_encoder.embedding_dim)
+        )
+        self._validate_parameters()
+        self.map_query = (
+            None if map_encoder is None else nn.Linear(self.motion_dim, self.map_dim)
+        )
+        self.map_key = (
+            None if map_encoder is None else nn.Linear(self.map_dim + 2, self.map_dim)
+        )
+        context_dim = self.motion_dim + self.map_dim + self.interaction_dim
+        self.context_projection = nn.Sequential(
+            nn.Linear(context_dim, self.decoder_hidden_dim - self.noise_dim),
+            nn.ReLU(),
+        )
+        self.decoder = MLPDecoder(
+            input_dim=self.decoder_hidden_dim,
+            feature_dim=self.decoder_hidden_dim,
+            pred_len=self.pred_len,
+            num_modes=1,
+            hidden_dim=self.decoder_hidden_dim,
+            num_layers=1,
+            dropout=0.0,
+        )
+        self.decoder_activation = nn.ReLU()
+
+    def _validate_parameters(self):
+        """Validate generator and component contracts."""
+        if self.prediction_head is None or int(self.prediction_head.output_dim) != 2:
+            raise ValueError("ContextGAN generator requires the point head.")
+        if self.trajectory_encoder is None:
+            raise ValueError("ContextGAN requires a trajectory_encoder.")
+        if self.pred_len <= 0:
+            raise ValueError("pred_len must be positive.")
+        if self.noise_dim <= 0 or self.noise_dim >= self.decoder_hidden_dim:
+            raise ValueError(
+                "noise_dim must be positive and smaller than decoder_hidden_dim."
+            )
+        if self.noise_type not in {"gaussian", "uniform"}:
+            raise ValueError("noise_type must be gaussian or uniform.")
+        if self.noise_mix_type not in {"global", "ped"}:
+            raise ValueError("noise_mix_type must be global or ped.")
+
+    def _sample_noise(self, reference, agent_mask, user_noise):
+        """Create or validate latent noise for one generated sample."""
+        batch_size, num_agents = agent_mask.shape
+        shape = (
+            (batch_size, 1, self.noise_dim)
+            if self.noise_mix_type == "global"
+            else (batch_size, num_agents, self.noise_dim)
+        )
+        if user_noise is not None:
+            noise = torch.as_tensor(
+                user_noise, dtype=reference.dtype, device=reference.device
+            )
+            if tuple(noise.shape) != shape:
+                raise ValueError(f"user_noise must have shape {shape}.")
+        elif self.noise_type == "gaussian":
+            noise = reference.new_empty(shape).normal_()
+        else:
+            noise = reference.new_empty(shape).uniform_(-1.0, 1.0)
+        if self.noise_mix_type == "global":
+            noise = noise.expand(batch_size, num_agents, self.noise_dim)
+        return noise
+
+    def _encode_map(self, motion, inputs):
+        """Pool optional map tokens with motion-conditioned attention."""
+        if self.map_encoder is None:
+            return None
+        tokens, map_mask, positions = self.map_encoder(**inputs["map_features"])
+        map_mask = map_mask.to(dtype=torch.bool) & inputs["agent_mask"].unsqueeze(-1)
+        query = self.map_query(motion).unsqueeze(-2)
+        keys = self.map_key(torch.cat([tokens, positions.to(tokens.dtype)], dim=-1))
+        scores = (query * keys).sum(-1) / math.sqrt(self.map_dim)
+        scores = scores.masked_fill(~map_mask, torch.finfo(scores.dtype).min)
+        weights = torch.softmax(scores, dim=-1) * map_mask.to(scores.dtype)
+        weights = weights / weights.sum(-1, keepdim=True).clamp_min(1.0)
+        return torch.nan_to_num((weights.unsqueeze(-1) * tokens).sum(-2))
+
+    def _encode_interaction(self, inputs):
+        """Encode optional per-agent interaction features."""
+        if self.interaction_encoder is None:
+            return None
+        return self.interaction_encoder(inputs["interaction_features"])
+
+    def forward(self, inputs, user_noise=None):
+        """Generate one future displacement trajectory per valid agent."""
+        obs_mask = inputs["obs_mask"].to(dtype=torch.bool)
+        step_mask = obs_mask[..., 1:] & obs_mask[..., :-1]
+        motion = self.trajectory_encoder(inputs["obs_disp"], step_mask)
+        features = [motion]
+        map_context = self._encode_map(motion, inputs)
+        interaction = self._encode_interaction(inputs)
+        if map_context is not None:
+            features.append(map_context)
+        if interaction is not None:
+            features.append(interaction)
+        agent_mask = inputs["agent_mask"]
+        context = self.context_projection(torch.cat(features, dim=-1))
+        noise = self._sample_noise(inputs["obs_disp"], agent_mask, user_noise)
+        state = torch.cat([context, noise], dim=-1)
+        state = torch.where(agent_mask.unsqueeze(-1), state, torch.zeros_like(state))
+        decoded = self.decoder_activation(self.decoder(state)).squeeze(-3)
+        raw = self.prediction_head(decoded)
+        return torch.where(
+            agent_mask.unsqueeze(-1).unsqueeze(-1), raw, torch.zeros_like(raw)
+        )
+
+
+class ContextGAN(BaseModel):
+    """Scene GAN with direct decoding and optional context.
 
     The generator owns all learned motion, map, and interaction encoders so
     adversarial generator optimization updates every conditioning branch. The
@@ -19,7 +160,6 @@ class _ContextGANBase(BaseModel):
     """
 
     scene_joint_evaluation = True
-    autoregressive = False
 
     def __init__(
         self,
@@ -99,7 +239,6 @@ class _ContextGANBase(BaseModel):
             noise_dim=self.noise_dim,
             noise_type=self.noise_type,
             noise_mix_type=self.noise_mix_type,
-            autoregressive=self.autoregressive,
         )
         self.discriminator = TrajectoryDiscriminator(
             self.discriminator_hidden_dim,
@@ -155,30 +294,87 @@ class _ContextGANBase(BaseModel):
         """
         return self.generator.trajectory_encoder
 
-    @staticmethod
-    def _collect_scene_objects(batch):
-        """Collect selected objects and original scene indices.
+    def prepare_batch(self, samples):
+        """Normalize a SceneLoader batch or one canonical scene sample.
 
         Args:
-            batch: Scene-layout loader batch.
+            samples: Scene-layout batch or canonical scene dictionary.
 
         Returns:
-            Tuple ``(raw_scenes, scenes, selected_indices)``.
+            Scene-layout batch preserving agent grouping and source indices.
         """
-        scenes = batch.get("objects", [])
-        samples = batch.get("samples", [])
-        raw = [
-            sample.get("objects", []) if isinstance(sample, dict) else []
-            for sample in samples
-        ]
-        if len(raw) != len(scenes):
-            raw = scenes
-        selected = batch.get("selected_indices")
-        if selected is None:
-            selected = [list(range(len(scene))) for scene in scenes]
-        return raw, scenes, selected
+        if not isinstance(samples, dict):
+            raise TypeError(
+                "ContextGAN expects a scene-layout batch or canonical sample."
+            )
+        if samples.get("layout") == "scene":
+            return samples
 
-    def _collect_agent_tensors(self, scenes, batch_size, max_agents):
+        objects = samples["objects"]
+        selected_indices = [
+            index
+            for index, obj in enumerate(objects)
+            if bool(obj["use_as_past"])
+        ]
+        selected_objects = [objects[index] for index in selected_indices]
+        if not selected_objects:
+            raise ValueError("The canonical sample contains no usable objects.")
+
+        sample_id = (
+            samples["sample_id"]
+            if "sample_id" in samples
+            else samples["scenario_id"]
+        )
+        return {
+            "layout": "scene",
+            "samples": [samples],
+            "objects": [selected_objects],
+            "selected_indices": [selected_indices],
+            "num_objects": [len(objects)],
+            "sample_ids": [sample_id],
+            "scene_ids": [samples["scene_id"] if "scene_id" in samples else None],
+        }
+
+    def _prepare_scene_objects(self, batch):
+        """Filter unusable agents and preserve canonical object alignment."""
+        scenes = []
+        processed_scenes = []
+        selected_indices = []
+        for scene_index, objects in enumerate(batch["objects"]):
+            scene = []
+            processed_scene = []
+            source_indices = []
+            for object_index, obj in enumerate(objects):
+                if not bool(obj["use_as_past"]):
+                    continue
+                processed = self.preprocessor.process(
+                    past_traj=obj["past_traj"],
+                    current_state=obj["current_state"],
+                    future_traj=obj["future_traj"],
+                    obs_len=self.obs_len,
+                    pred_len=self.pred_len,
+                )
+                if processed is None:
+                    continue
+                scene.append(obj)
+                processed_scene.append(processed)
+                source_indices.append(
+                    batch["selected_indices"][scene_index][object_index]
+                )
+            scenes.append(scene)
+            processed_scenes.append(processed_scene)
+            selected_indices.append(source_indices)
+        if not any(scenes):
+            raise ValueError("ContextGAN received no usable trajectories.")
+        return scenes, processed_scenes, selected_indices
+
+    def _collect_agent_tensors(
+        self,
+        scenes,
+        processed_scenes,
+        batch_size,
+        max_agents,
+    ):
         """Preprocess selected agents into padded scene tensors.
 
         Args:
@@ -195,7 +391,6 @@ class _ContextGANBase(BaseModel):
                 batch_size, max_agents, self.obs_len, dtype=torch.bool
             ),
             "last_position": torch.zeros(batch_size, max_agents, 2),
-            "future_traj": torch.zeros(batch_size, max_agents, self.pred_len, 2),
             "future_disp": torch.zeros(batch_size, max_agents, self.pred_len, 2),
             "future_mask": torch.zeros(
                 batch_size, max_agents, self.pred_len, dtype=torch.bool
@@ -204,20 +399,13 @@ class _ContextGANBase(BaseModel):
             "target_agent": torch.zeros(batch_size, max_agents, dtype=torch.bool),
         }
         for scene_index, objects in enumerate(scenes):
-            for agent_index, obj in enumerate(objects):
-                processed = self.preprocessor.process(
-                    past_traj=obj.get("past_traj", []),
-                    current_state=obj.get("current_state"),
-                    future_traj=obj.get("future_traj"),
-                    obs_len=self.obs_len,
-                    pred_len=self.pred_len,
-                )
-                if processed is None:
-                    continue
+            for agent_index, (obj, processed) in enumerate(
+                zip(objects, processed_scenes[scene_index])
+            ):
                 for key in ("obs_disp", "obs_mask", "last_position"):
                     tensors[key][scene_index, agent_index] = processed[key]
                 if "future_disp" in processed:
-                    for key in ("future_traj", "future_disp", "future_mask"):
+                    for key in ("future_disp", "future_mask"):
                         tensors[key][scene_index, agent_index] = processed[key]
                 tensors["agent_mask"][scene_index, agent_index] = True
                 tensors["target_agent"][scene_index, agent_index] = bool(
@@ -316,30 +504,29 @@ class _ContextGANBase(BaseModel):
         )
 
     @staticmethod
-    def _build_metadata(batch, raw, scenes, selected, num_agents):
+    def _build_metadata(batch, scenes, selected_indices, num_agents):
         """Build scene-to-object prediction alignment metadata.
 
         Args:
             batch: Original loader batch.
-            raw: Original scene object lists.
             scenes: Selected object lists.
-            selected: Selected original indices.
+            selected_indices: Selected original indices.
             num_agents: Selected-agent counts.
 
         Returns:
             Metadata dictionary.
         """
         return {
-            "sample_ids": batch.get("sample_ids", []),
-            "scene_ids": batch.get("scene_ids", []),
-            "track_ids": [[obj.get("track_id") for obj in scene] for scene in scenes],
+            "sample_ids": batch["sample_ids"],
+            "scene_ids": batch["scene_ids"],
+            "track_ids": [[obj["track_id"] for obj in scene] for scene in scenes],
             "class_names": [
-                [obj.get("agent_class", obj.get("class", "unknown")) for obj in scene]
+                [obj["agent_class"] for obj in scene]
                 for scene in scenes
             ],
-            "selected_indices": selected,
+            "selected_indices": selected_indices,
             "num_agents": num_agents,
-            "num_objects": [len(scene) for scene in raw],
+            "num_objects": batch["num_objects"],
         }
 
     def preprocess(self, batch):
@@ -351,23 +538,30 @@ class _ContextGANBase(BaseModel):
         Returns:
             Batch copy containing input, output, and metadata dictionaries.
         """
-        if not isinstance(batch, dict) or batch.get("layout") != "scene":
+        if not isinstance(batch, dict):
+            raise TypeError("ContextGAN.preprocess expects a batch dictionary.")
+        if batch["layout"] != "scene":
             raise ValueError("ContextGAN expects a scene-layout dictionary.")
-        raw, scenes, selected = self._collect_scene_objects(batch)
+        scenes, processed_scenes, selected_indices = self._prepare_scene_objects(
+            batch
+        )
         batch_size = len(scenes)
         max_agents = max(max((len(scene) for scene in scenes), default=0), 1)
-        tensors = self._collect_agent_tensors(scenes, batch_size, max_agents)
+        tensors = self._collect_agent_tensors(
+            scenes,
+            processed_scenes,
+            batch_size,
+            max_agents,
+        )
         num_agents = [len(scene) for scene in scenes]
         model_input = {
             "obs_disp": tensors["obs_disp"],
             "obs_mask": tensors["obs_mask"],
             "last_position": tensors["last_position"],
             "agent_mask": tensors["agent_mask"],
-            "context_mask": tensors["agent_mask"],
-            "pred_len": self.pred_len,
         }
         map_features = self._prepare_map_features(
-            scenes, batch.get("samples", []), max_agents
+            scenes, batch["samples"], max_agents
         )
         interaction = self._prepare_interaction_features(tensors, num_agents)
         if map_features is not None:
@@ -379,21 +573,20 @@ class _ContextGANBase(BaseModel):
             & tensors["agent_mask"].unsqueeze(-1)
             & tensors["target_agent"].unsqueeze(-1)
         )
-        result = dict(batch)
-        result["input"] = model_input
-        result["output"] = {
-            "target": tensors["future_traj"],
-            "target_disp": tensors["future_disp"],
-            "mask": training_mask,
-            "future_mask": tensors["future_mask"],
-            "last_position": tensors["last_position"],
-            "agent_mask": tensors["agent_mask"],
-            "target_agent": tensors["target_agent"],
+        return {
+            "input": model_input,
+            "output": {
+                "target_disp": tensors["future_disp"],
+                "mask": training_mask,
+                "future_mask": tensors["future_mask"],
+            },
+            "metadata": self._build_metadata(
+                batch,
+                scenes,
+                selected_indices,
+                num_agents,
+            ),
         }
-        result["metadata"] = self._build_metadata(
-            batch, raw, scenes, selected, num_agents
-        )
-        return result
 
     def forward(self, inputs, num_samples=1, user_noise=None):
         """Generate one or more future displacement samples.
@@ -448,7 +641,15 @@ class _ContextGANBase(BaseModel):
         Returns:
             Absolute trajectory samples.
         """
-        return self.postprocessor.process(raw_output, model_input["last_position"])
+        prediction = {
+            "trajectories": raw_output,
+            "probabilities": None,
+            "covariances": None,
+        }
+        return self.postprocessor.process(
+            prediction,
+            model_input["last_position"],
+        )
 
     @classmethod
     def _move_to_device(cls, value, device):
@@ -472,50 +673,34 @@ class _ContextGANBase(BaseModel):
         return value
 
     @torch.no_grad()
-    def predict(self, sample):
-        """Predict sampled futures for one raw scene dictionary.
+    def predict(self, samples):
+        """Predict sampled futures for a scene batch or canonical sample.
 
         Args:
-            sample: Scene containing objects and optional map data.
+            samples: SceneLoader batch or canonical scene sample.
 
         Returns:
             Public scene prediction dictionary.
         """
-        if not isinstance(sample, dict):
-            raise TypeError("ContextGAN.predict expects a scene dictionary.")
-        batch = self.preprocess(
-            {
-                "layout": "scene",
-                "objects": [sample.get("objects", [])],
-                "samples": [sample],
-            }
+        model_batch = self.preprocess(self.prepare_batch(samples))
+        inputs = self._move_to_device(
+            model_batch["input"],
+            next(self.parameters()).device,
         )
-        inputs = self._move_to_device(batch["input"], next(self.parameters()).device)
         was_training = self.training
         self.eval()
         displacements = self.forward(inputs, num_samples=self.num_samples)
-        trajectories = self.postprocess(displacements, inputs)
+        output = self.postprocess(displacements, inputs)
         self.train(was_training)
-        mask = inputs["agent_mask"].to(trajectories.dtype)
-        trajectories = trajectories * mask.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
-        probabilities = torch.full(
-            trajectories.shape[:-2],
-            1.0 / self.num_samples,
-            dtype=trajectories.dtype,
-            device=trajectories.device,
-        ) * mask.unsqueeze(-1)
-        return {
-            "trajectories": trajectories,
-            "probabilities": probabilities,
+        valid_agents = inputs["agent_mask"]
+        prediction = {
+            "trajectories": output["trajectories"][valid_agents],
+            "probabilities": None,
             "covariances": None,
+            "track_ids": [
+                track_id
+                for scene_track_ids in model_batch["metadata"]["track_ids"]
+                for track_id in scene_track_ids
+            ],
         }
-
-
-class DirectContextGAN(_ContextGANBase):
-    """ContextGAN that predicts every future displacement simultaneously."""
-
-
-class AutoregressiveContextGAN(_ContextGANBase):
-    """ContextGAN that predicts and feeds back one displacement at a time."""
-
-    autoregressive = True
+        return self._move_to_device(prediction, torch.device("cpu"))

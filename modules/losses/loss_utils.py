@@ -61,30 +61,17 @@ def bivariate_gaussian_log_prob(target, mean, covariance):
     if covariance.shape[-2:] != (2, 2):
         raise ValueError("Bivariate covariance must end in shape [2,2].")
 
-    covariance = 0.5 * (covariance + covariance.transpose(-1, -2))
     difference = target - mean
-    variance_x = covariance[..., 0, 0].clamp_min(1e-8)
-    variance_y = covariance[..., 1, 1].clamp_min(1e-8)
-    scale_x = torch.sqrt(variance_x)
-    scale_y = torch.sqrt(variance_y)
-    correlation = (
-        covariance[..., 0, 1] / (scale_x * scale_y)
-    ).clamp(min=-1.0, max=1.0)
-    one_minus_correlation_squared = (
-        1.0 - correlation.square()
-    ).clamp(min=1e-5, max=1.0)
-    normalized_x = difference[..., 0] / scale_x
-    normalized_y = difference[..., 1] / scale_y
-    mahalanobis = (
-        normalized_x.square()
-        + normalized_y.square()
-        - 2.0 * correlation * normalized_x * normalized_y
-    ) / one_minus_correlation_squared
-    log_determinant = (
-        variance_x.log()
-        + variance_y.log()
-        + one_minus_correlation_squared.log()
-    )
+    cholesky = torch.linalg.cholesky(covariance)
+    whitened = torch.linalg.solve_triangular(
+        cholesky,
+        difference.unsqueeze(-1),
+        upper=False,
+    ).squeeze(-1)
+    mahalanobis = whitened.square().sum(dim=-1)
+    log_determinant = 2.0 * torch.log(
+        torch.diagonal(cholesky, dim1=-2, dim2=-1)
+    ).sum(dim=-1)
     return -0.5 * (
         2.0 * math.log(2.0 * math.pi)
         + log_determinant

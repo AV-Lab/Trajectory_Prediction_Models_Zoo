@@ -23,7 +23,7 @@ obj["use_as_context"]
 The loader applies the following selection rule:
 
 ```python
-include = obj["target_agent"] and obj["use_as_past"]
+include = obj["use_as_past"]
 
 if include_context_agents:
     include = include or obj["use_as_context"]
@@ -33,8 +33,8 @@ Therefore:
 
 | `include_context_agents` | Objects returned for each scene |
 | --- | --- |
-| `false` | Prediction targets whose history may be used as model input. |
-| `true` | Those prediction targets plus every object assigned a context role by the dataset. |
+| `false` | Every agent whose history may be used as model input. |
+| `true` | Those agents plus every object assigned a context role by the dataset. |
 
 The loader never changes the three role flags. `target_agent` continues to
 identify which returned agents are supervised and evaluated; context agents

@@ -228,6 +228,18 @@ class OverlayController:
             is_set=lambda: self.owner.show_context_agents,
         )
         y += 44
+        self._add_control(
+            "uncertainty",
+            "Uncertainty",
+            10,
+            y,
+            230,
+            30,
+            self.owner.toggle_uncertainty,
+            checked=self.owner.show_uncertainty,
+            is_set=lambda: self.owner.show_uncertainty,
+        )
+        y += 44
         y = self._add_filter_sections(y)
         y += 10
         self._add_control("play", self.owner.play_label(), 10, y, 230, 34, self.owner.toggle_playback)
