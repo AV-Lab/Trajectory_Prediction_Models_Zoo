@@ -2,7 +2,7 @@ component_type: model
 name: gan
 aliases: []
 class_path: models.neural.gan.gan.GAN
-description: Independent-track GAN that predicts all raw future displacements simultaneously.
+description: Independent-track GAN with selectable direct MLP or non-autoregressive LSTM decoding.
 
 params:
   obs_len: {type: int, required: true}
@@ -14,23 +14,24 @@ params:
   noise_dim: {type: int, default: 8}
   noise_type: {type: str, default: gaussian, choices: [gaussian, uniform]}
   noise_mix_type: {type: str, default: global, choices: [global, ped]}
+  decoder_type: {type: str, default: mlp, choices: [mlp, lstm]}
   batch_norm: {type: bool, default: false}
   dropout: {type: float, default: 0.0}
-  num_samples: {type: int, default: 20}
+  num_samples: {type: int, default: 1}
 
 contracts:
-  training_input: "track-layout batch with observed displacements [B,1,obs_len-1,2] and future displacements [B,1,pred_len,2]"
+  training_input: "track-layout observations and future targets in the selected trajectory representation"
   inference_input: "one observed trajectory or a collection of observed trajectories"
-  output: "K sampled world trajectories [num_tracks,K,pred_len,2] without probabilities or covariances"
+  output: "K unranked world-trajectory means [num_tracks,K,pred_len,2] without probabilities and with optional covariance"
 
 compatibility:
   trainers: [adversarial]
   dataloaders: [track]
-  preprocessors: [displacement]
+  preprocessors: [displacement, relative_position]
   trajectory_encoders: [lstm, mlp]
-  postprocessors: [position]
-  heads: [point]
-  losses: [adversarial_variety]
+  postprocessors: [position, translation]
+  heads: [point, gaussian, bivariate_gaussian]
+  losses: [adversarial_variety, adversarial_gaussian_variety, adversarial_bivariate_variety]
   map:
     preprocessors: []
     encoders: []

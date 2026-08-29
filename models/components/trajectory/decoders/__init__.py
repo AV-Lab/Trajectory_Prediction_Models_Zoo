@@ -1,6 +1,6 @@
 """Reusable future-trajectory decoders."""
 
-from .autoregressive_lstm import AutoregressiveLSTMDecoder
+from .lstm import LSTMDecoder
 from .mlp import MLPDecoder
 
-__all__ = ["AutoregressiveLSTMDecoder", "MLPDecoder"]
+__all__ = ["LSTMDecoder", "MLPDecoder"]

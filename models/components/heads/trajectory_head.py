@@ -49,6 +49,16 @@ class BaseTrajectoryHead(nn.Module, ABC):
         """Return the position/displacement channels represented by output."""
         raise NotImplementedError
 
+    def covariance(self, output):
+        """Return per-step covariance matrices represented by ``output``.
+
+        Deterministic heads inherit the default ``None`` result. Probabilistic
+        heads override this method so trajectory models never need to inspect
+        or interpret head-specific channel layouts.
+        """
+        del output
+        return None
+
 
 class _MeanPositionHead(BaseTrajectoryHead):
     """Head whose first two output channels represent the predicted mean."""
@@ -94,6 +104,10 @@ class GaussianHead(_MeanPositionHead):
             dim=-1,
         )
 
+    def covariance(self, output):
+        """Convert diagonal log-variances to covariance matrices."""
+        return torch.diag_embed(torch.exp(output[..., 2:4]))
+
 
 class BivariateGaussianHead(_MeanPositionHead):
     """Predict 2D mean, bounded log-variances, and correlation."""
@@ -136,6 +150,18 @@ class BivariateGaussianHead(_MeanPositionHead):
             ],
             dim=-1,
         )
+
+    def covariance(self, output):
+        """Convert log-variances and correlation to 2D covariances."""
+        variance_x = torch.exp(output[..., 2])
+        variance_y = torch.exp(output[..., 3])
+        covariance_xy = output[..., 4] * torch.sqrt(
+            variance_x * variance_y
+        )
+        return torch.stack(
+            [variance_x, covariance_xy, covariance_xy, variance_y],
+            dim=-1,
+        ).reshape(*output.shape[:-1], 2, 2)
 
 
 class GMMTrajectoryHead(nn.Module):

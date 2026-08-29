@@ -178,14 +178,20 @@ def print_metrics_summary(results):
     if calibration is not None:
         print(f"  Predictive NLL: {formatted(calibration['predictive_nll'])}")
         multimodal = calibration["best_mode"] is not None
-        _print_calibration_summary(
-            calibration["top1"], "Top-1 " if multimodal else "", formatted
-        )
+        primary_prefix = "Top-1 " if multimodal else ""
+        if calibration["top1"] is not None:
+            _print_calibration_summary(
+                calibration["top1"], primary_prefix, formatted
+            )
         if multimodal:
             _print_calibration_summary(
                 calibration["best_mode"], "Best-mode ", formatted
             )
-        _print_uncertainty_diagnostics(calibration.get("diagnostics"), formatted)
+        _print_uncertainty_diagnostics(
+            calibration.get("diagnostics"),
+            formatted,
+            primary_prefix.strip() or "Single-mode",
+        )
     print(f"  saved:    {results['metrics_path']}")
 
 
@@ -210,14 +216,14 @@ def _print_calibration_summary(calibration, prefix, formatted):
     )
 
 
-def _print_uncertainty_diagnostics(diagnostics, formatted):
+def _print_uncertainty_diagnostics(diagnostics, formatted, primary_label):
     """Print compact distribution-tail diagnostics when available."""
     if not diagnostics:
         return
     for name, label in (
-        ("top1_mahalanobis_squared", "Top-1 d²"),
+        ("top1_mahalanobis_squared", f"{primary_label} d²"),
         ("best_mode_mahalanobis_squared", "Best-mode d²"),
-        ("top1_standard_deviation", "Top-1 std"),
+        ("top1_standard_deviation", f"{primary_label} std"),
         ("best_mode_standard_deviation", "Best-mode std"),
     ):
         values = diagnostics.get(name)

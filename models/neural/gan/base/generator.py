@@ -5,11 +5,11 @@
 import torch
 import torch.nn as nn
 
-from models.components.trajectory import MLPDecoder
+from models.components.trajectory import LSTMDecoder, MLPDecoder
 
 
 class BaseGenerator(nn.Module):
-    """Encode masked displacement histories and combine them with noise."""
+    """Encode represented trajectory histories and combine them with noise."""
 
     def __init__(
         self,
@@ -20,17 +20,19 @@ class BaseGenerator(nn.Module):
         noise_dim,
         noise_type,
         noise_mix_type,
+        decoder_type,
     ):
         """Initialize shared generator components.
 
         Args:
-            prediction_head: Point displacement head.
+            prediction_head: Registered trajectory-output head.
             trajectory_encoder: Registered observed-history encoder.
             pred_len: Number of future steps.
             decoder_hidden_dim: Future decoder dimension.
             noise_dim: Latent-noise dimension.
             noise_type: ``gaussian`` or ``uniform``.
             noise_mix_type: ``global`` per scene or ``ped`` per agent.
+            decoder_type: Direct ``mlp`` or non-autoregressive ``lstm``.
 
         Returns:
             None.
@@ -41,6 +43,7 @@ class BaseGenerator(nn.Module):
         self.noise_dim = int(noise_dim)
         self.noise_type = str(noise_type)
         self.noise_mix_type = str(noise_mix_type)
+        self.decoder_type = str(decoder_type)
         self.prediction_head = prediction_head
         self.pred_len = int(pred_len)
         self._validate_parameters()
@@ -68,6 +71,8 @@ class BaseGenerator(nn.Module):
             raise ValueError("noise_dim must be smaller than decoder_hidden_dim.")
         if self.pred_len <= 0:
             raise ValueError("pred_len must be positive.")
+        if self.decoder_type not in {"mlp", "lstm"}:
+            raise ValueError("decoder_type must be mlp or lstm.")
 
     def _sample_noise(self, reference, batch_size, num_agents, user_noise):
         """Create or validate latent noise.
@@ -107,15 +112,15 @@ class BaseGenerator(nn.Module):
         """Combine an encoded observation history with latent noise.
 
         Args:
-            inputs: Model inputs containing displacement histories and masks.
+            inputs: Model inputs containing represented histories and masks.
             trajectory_embedding: Encoded histories shaped ``[B,N,D]``.
             user_noise: Optional deterministic latent noise.
 
         Returns:
-            Tuple containing observed displacements, agent mask, and the
+            Tuple containing observations, agent mask, and the
             noise-conditioned decoder state ``[B,N,H]``.
         """
-        observed = inputs["obs_disp"]
+        observed = inputs["observation"]
         agent_mask = inputs["agent_mask"]
         context = self.context_projection(trajectory_embedding)
         noise = self._sample_noise(
@@ -142,17 +147,19 @@ class Generator(BaseGenerator):
         noise_dim,
         noise_type,
         noise_mix_type,
+        decoder_type,
     ):
         """Initialize the direct GAN generator.
 
         Args:
-            prediction_head: Point displacement head.
+            prediction_head: Registered trajectory-output head.
             trajectory_encoder: Registered observed-history encoder.
             pred_len: Number of future steps.
             decoder_hidden_dim: Noise-conditioned decoder dimension.
             noise_dim: Latent-noise dimension.
             noise_type: ``gaussian`` or ``uniform``.
             noise_mix_type: ``global`` per batch item or ``ped`` per agent.
+            decoder_type: Direct ``mlp`` or non-autoregressive ``lstm``.
 
         Returns:
             None.
@@ -165,17 +172,29 @@ class Generator(BaseGenerator):
             noise_dim=noise_dim,
             noise_type=noise_type,
             noise_mix_type=noise_mix_type,
+            decoder_type=decoder_type,
         )
-        self.decoder = MLPDecoder(
-            input_dim=self.decoder_hidden_dim,
-            feature_dim=self.decoder_hidden_dim,
-            pred_len=self.pred_len,
-            num_modes=1,
-            hidden_dim=self.decoder_hidden_dim,
-            num_layers=1,
-            dropout=0.0,
-        )
-        self.decoder_activation = nn.ReLU()
+        if self.decoder_type == "mlp":
+            self.decoder = MLPDecoder(
+                input_dim=self.decoder_hidden_dim,
+                feature_dim=self.decoder_hidden_dim,
+                pred_len=self.pred_len,
+                num_modes=1,
+                hidden_dim=self.decoder_hidden_dim,
+                num_layers=1,
+                dropout=0.0,
+            )
+            self.decoder_activation = nn.ReLU()
+        else:
+            self.decoder = LSTMDecoder(
+                input_dim=2,
+                input_embedding_dim=self.decoder_hidden_dim,
+                hidden_dim=self.decoder_hidden_dim,
+                num_layers=1,
+                dropout=0.0,
+                embed_input=True,
+            )
+            self.decoder_activation = None
 
     def forward(
         self,
@@ -186,22 +205,37 @@ class Generator(BaseGenerator):
         """Generate one complete future without recurrent feedback.
 
         Args:
-            inputs: Model inputs containing displacement histories and masks.
+            inputs: Model inputs containing represented histories and masks.
             trajectory_embedding: Encoded histories shaped ``[B,N,D]``.
             user_noise: Optional deterministic latent noise.
 
         Returns:
-            Future displacements shaped ``[B,N,pred_len,2]``.
+            Raw head outputs shaped ``[B,N,pred_len,C]``.
         """
-        _, agent_mask, conditioned_state = self._condition(
+        observed, agent_mask, conditioned_state = self._condition(
             inputs,
             trajectory_embedding,
             user_noise,
         )
-        features = self.decoder_activation(self.decoder(conditioned_state)).squeeze(-3)
-        displacements = self.prediction_head(features)
+        if self.decoder_type == "mlp":
+            features = self.decoder_activation(
+                self.decoder(conditioned_state)
+            ).squeeze(-3)
+            output = self.prediction_head(features)
+        else:
+            initial_hidden = conditioned_state.reshape(
+                1, -1, self.decoder_hidden_dim
+            )
+            output = self.decoder(
+                conditioning_input=observed[..., -1, :],
+                initial_hidden=initial_hidden,
+                initial_cell=None,
+                pred_len=self.pred_len,
+                prediction_head=self.prediction_head,
+                valid_mask=agent_mask,
+            )
         return torch.where(
             agent_mask.unsqueeze(-1).unsqueeze(-1),
-            displacements,
-            torch.zeros_like(displacements),
+            output,
+            torch.zeros_like(output),
         )

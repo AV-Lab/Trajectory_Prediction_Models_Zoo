@@ -242,6 +242,40 @@ class ContextCVAE(BaseModel):
                     f"map_preprocessor.{parameter}."
                 )
 
+    def prepare_batch(self, samples):
+        """Normalize a SceneLoader batch or one canonical scene sample."""
+        if not isinstance(samples, dict):
+            raise TypeError(
+                "ContextCVAE expects a scene-layout batch or one canonical sample."
+            )
+        if samples.get("layout") == "scene":
+            return samples
+
+        objects = samples.get("objects")
+        if not isinstance(objects, (list, tuple)):
+            raise TypeError("A canonical sample must contain an objects list.")
+        selected_indices = [
+            index
+            for index, obj in enumerate(objects)
+            if "use_as_past" not in obj or bool(obj["use_as_past"])
+        ]
+        selected_objects = [objects[index] for index in selected_indices]
+        if not selected_objects:
+            raise ValueError("The canonical sample contains no usable objects.")
+
+        sample_id = samples.get("sample_id", samples.get("scenario_id"))
+        return {
+            "layout": "scene",
+            "samples": [samples],
+            "objects": [selected_objects],
+            "selected_indices": [selected_indices],
+            "num_objects": [len(objects)],
+            "num_agents": [len(selected_objects)],
+            "sample_ids": [sample_id],
+            "scenario_ids": [samples.get("scenario_id")],
+            "scene_ids": [samples.get("scene_id")],
+        }
+
     def preprocess(self, batch):
         """Convert a scene-layout batch into model and training tensors.
 
@@ -1044,13 +1078,17 @@ class ContextCVAE(BaseModel):
         Returns:
             Reconstruction with its mean channels in absolute coordinates.
         """
-        reconstruction = (
+        raw = (
             raw_output["reconstruction"]
             if isinstance(raw_output, dict)
             else raw_output
         )
+        prediction = self._prediction_from_raw(
+            raw.unsqueeze(-3),
+            probabilities=None,
+        )
         return self.postprocessor.process(
-            reconstruction,
+            prediction,
             model_input["last_position"],
         )
 
@@ -1079,20 +1117,20 @@ class ContextCVAE(BaseModel):
         return value
 
     @staticmethod
-    def _position_covariances(raw):
-        """Convert displacement uncertainty to cumulative covariance.
+    def _displacement_covariances(raw):
+        """Convert head uncertainty to per-step displacement covariance.
 
         Args:
             raw: Point, Gaussian, or bivariate head outputs.
 
         Returns:
-            Cumulative position covariances, or ``None`` for point outputs.
+            Displacement covariances, or ``None`` for point outputs.
         """
         if raw.size(-1) == 2:
             return None
         if raw.size(-1) == 4:
             variance = torch.exp(raw[..., 2:4])
-            return torch.cumsum(torch.diag_embed(variance), dim=-3)
+            return torch.diag_embed(variance)
         variance_x = torch.exp(raw[..., 2])
         variance_y = torch.exp(raw[..., 3])
         correlation = raw[..., 4]
@@ -1106,7 +1144,15 @@ class ContextCVAE(BaseModel):
             ],
             dim=-1,
         ).reshape(*raw.shape[:-1], 2, 2)
-        return torch.cumsum(covariance, dim=-3)
+        return covariance
+
+    def _prediction_from_raw(self, raw, probabilities):
+        """Convert head channels into the unified prediction dictionary."""
+        return {
+            "trajectories": raw[..., : self.input_dim],
+            "probabilities": probabilities,
+            "covariances": self._displacement_covariances(raw),
+        }
 
     def _format_prediction(self, raw, last_position, agent_mask):
         """Format decoded prior modes for public scene inference.
@@ -1119,7 +1165,6 @@ class ContextCVAE(BaseModel):
         Returns:
             Absolute trajectories, uniform probabilities, and covariances.
         """
-        absolute = self.postprocessor.process(raw, last_position)
         probabilities = torch.full(
             raw.shape[:3],
             1.0 / raw.size(2),
@@ -1128,36 +1173,30 @@ class ContextCVAE(BaseModel):
         )
         if agent_mask is not None:
             mask = agent_mask.to(device=raw.device, dtype=raw.dtype)
-            absolute = absolute * mask.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
             probabilities = probabilities * mask.unsqueeze(-1)
-        covariances = self._position_covariances(raw)
-        if covariances is not None and agent_mask is not None:
-            covariances = covariances * mask.unsqueeze(
+        prediction = self._prediction_from_raw(raw, probabilities)
+        output = self.postprocessor.process(prediction, last_position)
+        if agent_mask is not None:
+            output["trajectories"] = output["trajectories"] * mask.unsqueeze(
                 -1
-            ).unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
-        return {
-            "trajectories": absolute[..., :2],
-            "probabilities": probabilities,
-            "covariances": covariances,
-        }
+            ).unsqueeze(-1).unsqueeze(-1)
+            if output["covariances"] is not None:
+                output["covariances"] = output["covariances"] * mask.unsqueeze(
+                    -1
+                ).unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
+        return output
 
     @torch.no_grad()
-    def predict(self, sample):
+    def predict(self, samples):
         """Predict prior-sampled futures for one raw scene.
 
         Args:
-            sample: Scene dictionary containing objects and optional map data.
+            samples: SceneLoader batch or canonical scene sample.
 
         Returns:
             Public prediction dictionary shaped ``[1, N, K, pred_len, ...]``.
         """
-        if not isinstance(sample, dict):
-            raise TypeError("ContextCVAE.predict expects a scene dictionary.")
-        batch = {
-            "layout": "scene",
-            "objects": [sample.get("objects", [])],
-            "samples": [sample],
-        }
+        batch = self.prepare_batch(samples)
         model_batch = self.preprocess(batch)
         device = next(self.parameters()).device
         inputs = self._move_to_device(model_batch["input"], device)
@@ -1189,8 +1228,24 @@ class ContextCVAE(BaseModel):
             self.hidden_dim,
         )
         raw = self._decode(conditions, latents)
-        return self._format_prediction(
+        output = self._format_prediction(
             raw,
             inputs["last_position"],
             inputs.get("agent_mask"),
         )
+        valid_agents = inputs["agent_mask"]
+        prediction = {
+            "trajectories": output["trajectories"][valid_agents],
+            "probabilities": output["probabilities"][valid_agents],
+            "covariances": (
+                None
+                if output["covariances"] is None
+                else output["covariances"][valid_agents]
+            ),
+            "track_ids": [
+                track_id
+                for scene_track_ids in model_batch["metadata"]["track_ids"]
+                for track_id in scene_track_ids
+            ],
+        }
+        return self._move_to_device(prediction, torch.device("cpu"))

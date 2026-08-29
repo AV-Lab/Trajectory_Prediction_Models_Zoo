@@ -9,4 +9,4 @@ params:
   reduction: {type: str, default: mean, choices: [mean, sum, none]}
 
 compatibility:
-  models: [cvae_direct, cvae_autoregressive, context_cvae]
+  models: [cvae, context_cvae]

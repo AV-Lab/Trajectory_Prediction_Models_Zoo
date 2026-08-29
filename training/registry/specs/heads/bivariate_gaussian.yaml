@@ -11,4 +11,4 @@ params:
   rho_epsilon: {type: float, default: 1.0e-6}
 
 compatibility:
-  losses: [bivariate_nll, trajectron_plus_plus]
+  losses: [adversarial_bivariate_variety, bivariate_nll, trajectron_plus_plus]

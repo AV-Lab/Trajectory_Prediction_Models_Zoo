@@ -69,8 +69,14 @@ class ContextGenerator(nn.Module):
 
     def _validate_parameters(self):
         """Validate generator and component contracts."""
-        if self.prediction_head is None or int(self.prediction_head.output_dim) != 2:
-            raise ValueError("ContextGAN generator requires the point head.")
+        if (
+            self.prediction_head is None
+            or int(self.prediction_head.output_dim) not in {2, 4, 5}
+        ):
+            raise ValueError(
+                "ContextGAN generator supports point, Gaussian, and "
+                "bivariate Gaussian heads."
+            )
         if self.trajectory_encoder is None:
             raise ValueError("ContextGAN requires a trajectory_encoder.")
         if self.pred_len <= 0:
@@ -187,7 +193,7 @@ class ContextGAN(BaseModel):
         """Initialize the contextual generator and trajectory discriminator.
 
         Args:
-            prediction_head: Point displacement head.
+            prediction_head: Registered trajectory-output projection.
             trajectory_encoder: Generator history encoder.
             obs_len: Number of observed positions.
             pred_len: Number of predicted positions.
@@ -263,8 +269,17 @@ class ContextGAN(BaseModel):
         """
         if self.preprocessor is None or self.postprocessor is None:
             raise ValueError("ContextGAN requires trajectory processors.")
-        if prediction_head is None or int(prediction_head.output_dim) != 2:
-            raise ValueError("ContextGAN supports only the point head.")
+        if (
+            prediction_head is None
+            or int(prediction_head.output_dim) not in {2, 4, 5}
+        ):
+            raise ValueError(
+                "ContextGAN supports point, Gaussian, and bivariate Gaussian heads."
+            )
+        if not callable(getattr(prediction_head, "position", None)):
+            raise TypeError("ContextGAN prediction_head must expose position().")
+        if not callable(getattr(prediction_head, "covariance", None)):
+            raise TypeError("ContextGAN prediction_head must expose covariance().")
         if trajectory_encoder is None:
             raise ValueError("ContextGAN requires a trajectory_encoder.")
         if int(trajectory_encoder.input_dim) != self.input_dim:
@@ -281,6 +296,11 @@ class ContextGAN(BaseModel):
             raise ValueError("num_samples must be positive.")
         if not 0.0 <= self.dropout < 1.0:
             raise ValueError("dropout must be in [0,1).")
+
+    @property
+    def prediction_head(self):
+        """Expose the generator-owned trajectory prediction head."""
+        return self.generator.prediction_head
 
     @property
     def trajectory_encoder(self):
@@ -589,7 +609,7 @@ class ContextGAN(BaseModel):
         }
 
     def forward(self, inputs, num_samples=1, user_noise=None):
-        """Generate one or more future displacement samples.
+        """Generate one or more raw future trajectory outputs.
 
         Args:
             inputs: Preprocessed model inputs.
@@ -597,7 +617,8 @@ class ContextGAN(BaseModel):
             user_noise: Optional tensor or sequence of tensors.
 
         Returns:
-            Displacements ``[B,N,K,pred_len,2]``.
+            Raw head outputs ``[B,N,K,pred_len,C]``, where ``C`` is defined
+            by the configured prediction head.
         """
         num_samples = int(num_samples)
         if num_samples <= 0:
@@ -632,19 +653,19 @@ class ContextGAN(BaseModel):
         return self.discriminator(complete, complete_mask)
 
     def postprocess(self, raw_output, model_input):
-        """Integrate displacement samples into world trajectories.
+        """Convert raw head outputs into world trajectories.
 
         Args:
-            raw_output: Displacement samples ``[B,N,K,T,2]``.
+            raw_output: Head outputs ``[B,N,K,T,C]``.
             model_input: Inputs containing final observed positions.
 
         Returns:
-            Absolute trajectory samples.
+            Unified prediction dictionary in world coordinates.
         """
         prediction = {
-            "trajectories": raw_output,
+            "trajectories": self.prediction_head.position(raw_output),
             "probabilities": None,
-            "covariances": None,
+            "covariances": self.prediction_head.covariance(raw_output),
         }
         return self.postprocessor.process(
             prediction,
@@ -689,14 +710,18 @@ class ContextGAN(BaseModel):
         )
         was_training = self.training
         self.eval()
-        displacements = self.forward(inputs, num_samples=self.num_samples)
-        output = self.postprocess(displacements, inputs)
+        raw_output = self.forward(inputs, num_samples=self.num_samples)
+        output = self.postprocess(raw_output, inputs)
         self.train(was_training)
         valid_agents = inputs["agent_mask"]
         prediction = {
             "trajectories": output["trajectories"][valid_agents],
             "probabilities": None,
-            "covariances": None,
+            "covariances": (
+                None
+                if output["covariances"] is None
+                else output["covariances"][valid_agents]
+            ),
             "track_ids": [
                 track_id
                 for scene_track_ids in model_batch["metadata"]["track_ids"]

@@ -1,8 +1,0 @@
-components:
-  model:
-    name: kalman_cv
-    params:
-      initial_position_std: 0.22029244342647106
-      initial_velocity_std: 0.24775860944035724
-      measurement_noise_std: 0.0005977190029142984
-      process_noise_std: 0.0201784492233861

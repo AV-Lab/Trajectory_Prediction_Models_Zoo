@@ -25,12 +25,20 @@ def squared_mahalanobis_error(mean, covariance, target, mask, eps):
 
 
 def predictive_nll(trajectories, covariances, probabilities, target, mask, eps):
-    """Return trajectory-level predictive NLL normalized by valid length."""
+    """Return trajectory-level predictive NLL normalized by valid length.
+
+    Unranked Monte Carlo modes are averaged with equal mass for density
+    evaluation only. This does not turn those masses into reported mode
+    confidences or make confidence-dependent metrics such as Brier available.
+    """
     n, k = trajectories.shape[:2]
     if probabilities is None:
-        if k != 1:
-            raise ValueError("Multimodal Gaussian predictions require probabilities.")
-        probabilities = torch.ones(n, 1, device=trajectories.device, dtype=trajectories.dtype)
+        probabilities = torch.full(
+            (n, k),
+            1.0 / k,
+            device=trajectories.device,
+            dtype=trajectories.dtype,
+        )
     else:
         probabilities = probabilities.to(trajectories)
         probabilities = probabilities / probabilities.sum(1, keepdim=True)
@@ -83,6 +91,7 @@ class UncertaintyMetricsAccumulator:
         self.thresholds = chi_square_thresholds(self.confidence_levels)
         self.overall = self._empty_stats()
         self.category_stats, self.raw_class_stats = {}, {}
+        self.primary_selection = None
         self.diagnostics = {
             "top1_mahalanobis_squared": [],
             "top1_standard_deviation": [],
@@ -100,14 +109,50 @@ class UncertaintyMetricsAccumulator:
         self._validate_labels(categories, raw_classes, trajectories.size(0))
         if not mask.any():
             return
+        probabilities = prediction.get("probabilities")
         nll = predictive_nll(
-            trajectories, covariances, prediction.get("probabilities"), target, mask, self.eps
+            trajectories, covariances, probabilities, target, mask, self.eps
         )
-        top1 = squared_mahalanobis_error(
-            trajectories[:, 0], covariances[:, 0], target, mask, self.eps
-        )
-        top1_selections = self._selections(top1, top1, mask)
-        self._store_diagnostics("top1", top1, covariances[:, 0], mask)
+        if probabilities is None and trajectories.size(1) > 1:
+            primary_indices = None
+            selection = "unranked"
+        elif probabilities is None:
+            primary_indices = torch.zeros(
+                trajectories.size(0),
+                dtype=torch.long,
+                device=trajectories.device,
+            )
+            selection = "single_mode"
+        else:
+            probabilities = probabilities.to(trajectories)
+            if probabilities.shape != trajectories.shape[:2]:
+                raise ValueError("Probabilities must match trajectory modes.")
+            primary_indices = probabilities.argmax(dim=-1)
+            selection = "top1"
+        if self.primary_selection is None:
+            self.primary_selection = selection
+        elif self.primary_selection != selection:
+            raise ValueError(
+                "Calibration batches must use consistent mode-ranking semantics."
+            )
+        top1 = top1_selections = None
+        if primary_indices is not None:
+            tracks = torch.arange(
+                trajectories.size(0), device=trajectories.device
+            )
+            primary_trajectories = trajectories[tracks, primary_indices]
+            primary_covariances = covariances[tracks, primary_indices]
+            top1 = squared_mahalanobis_error(
+                primary_trajectories,
+                primary_covariances,
+                target,
+                mask,
+                self.eps,
+            )
+            top1_selections = self._selections(top1, top1, mask)
+            self._store_diagnostics(
+                "top1", top1, primary_covariances, mask
+            )
         best_mode = best_selections = None
         if trajectories.size(1) > 1:
             best_mode, best_covariance = self._best_mode(
@@ -149,7 +194,18 @@ class UncertaintyMetricsAccumulator:
         import matplotlib.pyplot as plt
         figure, axis = plt.subplots(figsize=(5.5, 5), constrained_layout=True)
         axis.plot([0, 1], [0, 1], "k--", label="ideal")
-        self._plot_curve(axis, calibration["top1"]["overall"], "top-1", "red", "-")
+        if calibration["top1"] is not None:
+            primary_label = {
+                "top1": "top-1",
+                "single_mode": "single mode",
+            }[calibration["primary_selection"]]
+            self._plot_curve(
+                axis,
+                calibration["top1"]["overall"],
+                primary_label,
+                "red",
+                "-",
+            )
         if calibration["best_mode"] is not None:
             self._plot_curve(axis, calibration["best_mode"]["overall"], "best mode", "blue", "--")
         axis.set(xlim=(0, 1), ylim=(0, 1), xlabel="Expected confidence",
@@ -231,7 +287,11 @@ class UncertaintyMetricsAccumulator:
             selected = torch.zeros(mask.size(0), dtype=torch.bool, device=mask.device)
             selected[indices] = True
             group_mask = mask & selected[:, None]
-            top1_selections = self._selections(top1, top1, group_mask)
+            top1_selections = (
+                None
+                if top1 is None
+                else self._selections(top1, top1, group_mask)
+            )
             best_selections = None
             if best_mode is not None:
                 best_selections = self._selections(
@@ -244,7 +304,8 @@ class UncertaintyMetricsAccumulator:
 
     def _accumulate(self, stats, top1, best, nll):
         """Add one batch to a statistics store."""
-        self._accumulate_selections(stats["top1"], top1)
+        if top1 is not None:
+            self._accumulate_selections(stats["top1"], top1)
         if best is not None:
             self._accumulate_selections(stats["best_mode"], best)
             stats["multimodal"] = True
@@ -266,12 +327,19 @@ class UncertaintyMetricsAccumulator:
                     entry["count"] += values.numel()
 
     def _compute_stats(self, stats):
-        if not stats["top1"]["overall"]["count"]:
+        has_top1 = bool(stats["top1"]["overall"]["count"])
+        has_best_mode = bool(stats["best_mode"]["overall"]["count"])
+        if not has_top1 and not has_best_mode and not stats["nll_count"]:
             return None
         return {
             "predictive_nll": (stats["nll_sum"] / stats["nll_count"]).item(),
-            "top1": self._compute_horizons(stats["top1"]),
-            "best_mode": self._compute_horizons(stats["best_mode"]) if stats["multimodal"] else None,
+            "primary_selection": self.primary_selection,
+            "top1": self._compute_horizons(stats["top1"]) if has_top1 else None,
+            "best_mode": (
+                self._compute_horizons(stats["best_mode"])
+                if has_best_mode
+                else None
+            ),
         }
 
     def _compute_horizons(self, stats):

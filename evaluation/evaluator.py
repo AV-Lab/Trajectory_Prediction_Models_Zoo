@@ -14,18 +14,42 @@ except ImportError:
     tqdm = None
 
 
-def _ground_truth(batch, pred_len):
+def _prediction_objects(batch):
+    """Return prediction-aligned objects from track or scene batches."""
+    objects = batch["objects"]
+    layout = batch.get("layout")
+    if layout == "track":
+        return list(objects)
+    if layout == "scene":
+        return [
+            obj
+            for scene_objects in objects
+            for obj in scene_objects
+            if bool(obj["use_as_past"])
+        ]
+    raise ValueError(f"Unsupported evaluation batch layout: {layout!r}.")
+
+
+def _ground_truth(batch, pred_len, prediction_track_ids):
     """Build aligned future targets and masks from a loader batch.
 
     Args:
         batch (dict): Unified model-facing loader batch.
         pred_len (int): Maximum evaluated prediction horizon.
+        prediction_track_ids (Sequence): Track IDs in prediction order.
 
     Returns:
         tuple: Future positions ``[N,T,2]``, Boolean mask ``[N,T]``, aligned
             canonical categories, and optional native classes.
     """
-    objects = batch["objects"]
+    objects = _prediction_objects(batch)
+    object_track_ids = [obj.get("track_id") for obj in objects]
+    prediction_track_ids = list(prediction_track_ids)
+    if object_track_ids != prediction_track_ids:
+        raise ValueError(
+            "Prediction track IDs do not align with evaluator objects."
+        )
+
     targets = torch.zeros(len(objects), pred_len, 2, dtype=torch.float32)
     masks = torch.zeros(len(objects), pred_len, dtype=torch.bool)
     categories = [str(obj["agent_class"]) for obj in objects]
@@ -82,7 +106,11 @@ def evaluate_metrics(predictor, dataloader, pred_len, sample_fps=None):
 
     for batch in _progress(dataloader):
         prediction = predictor.predict(batch)
-        target, mask, categories, raw_classes = _ground_truth(batch, pred_len)
+        target, mask, categories, raw_classes = _ground_truth(
+            batch,
+            pred_len,
+            prediction["track_ids"],
+        )
         trajectory_metrics.update(
             prediction, target, mask, categories, raw_classes
         )

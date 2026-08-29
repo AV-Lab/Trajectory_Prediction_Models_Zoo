@@ -25,7 +25,7 @@ class AdversarialTrainer(BaseTrainer):
 
     Consecutive dataloader batches are assigned to discriminator or generator
     updates according to the configured ``d_steps:g_steps`` cadence. Generator
-    reconstruction uses scene-level best-of-K displacement loss. Generator
+    reconstruction uses scene-level best-of-K trajectory loss. Generator
     adversarial loss is evaluated on the final generated candidate, matching
     the source adversarial training implementation.
     """
@@ -287,6 +287,13 @@ class AdversarialTrainer(BaseTrainer):
         """
         return output["mask"].all(dim=-1)
 
+    @staticmethod
+    def _target(output):
+        """Return the model's selected future representation."""
+        if "target" in output:
+            return output["target"]
+        return output["target_disp"]
+
     def _discriminator_step(self, model_batch):
         """Run one discriminator-only update.
 
@@ -307,6 +314,7 @@ class AdversarialTrainer(BaseTrainer):
                 inputs,
                 num_samples=1,
             ).select(dim=2, index=0)
+            generated = self.criterion.fake_trajectory(generated)
         scores_fake = self.model.discriminate(
             inputs,
             generated,
@@ -314,7 +322,7 @@ class AdversarialTrainer(BaseTrainer):
         )[score_mask]
         scores_real = self.model.discriminate(
             inputs,
-            output["target_disp"],
+            self._target(output),
             output["future_mask"],
         )[score_mask]
         loss = self.criterion.discriminator_loss(
@@ -351,7 +359,7 @@ class AdversarialTrainer(BaseTrainer):
         )
         variety_loss, _ = self.criterion.variety_loss(
             predictions=generated,
-            target=output["target_disp"],
+            target=self._target(output),
             mask=output["mask"],
         )
 
@@ -363,6 +371,9 @@ class AdversarialTrainer(BaseTrainer):
                 adversarial_sample = generated.select(
                     dim=2,
                     index=generated.size(2) - 1,
+                )
+                adversarial_sample = self.criterion.fake_trajectory(
+                    adversarial_sample
                 )
                 scores_fake = self.model.discriminate(
                     inputs,
@@ -483,14 +494,19 @@ class AdversarialTrainer(BaseTrainer):
             )
             variety_loss, _ = self.criterion.variety_loss(
                 predictions=generated,
-                target=output["target_disp"],
+                target=self._target(output),
                 mask=mask,
             )
             score_mask = self._complete_target_agents(output)
             if score_mask.any():
                 scores_fake = self.model.discriminate(
                     inputs,
-                    generated.select(dim=2, index=generated.size(2) - 1),
+                    self.criterion.fake_trajectory(
+                        generated.select(
+                            dim=2,
+                            index=generated.size(2) - 1,
+                        )
+                    ),
                     output["future_mask"],
                 )[score_mask]
                 adversarial_loss = self.criterion.generator_adversarial_loss(

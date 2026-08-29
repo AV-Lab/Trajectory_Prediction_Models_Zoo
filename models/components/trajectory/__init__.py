@@ -3,7 +3,7 @@
 
 """Reusable trajectory-history encoders and future-feature decoders."""
 
-from .decoders import AutoregressiveLSTMDecoder, MLPDecoder
+from .decoders import LSTMDecoder, MLPDecoder
 from .encoders import (
     LSTMTrajectoryEncoder,
     MLPTrajectoryEncoder,
@@ -12,7 +12,7 @@ from .encoders import (
 )
 
 __all__ = [
-    "AutoregressiveLSTMDecoder",
+    "LSTMDecoder",
     "MLPDecoder",
     "TrajectoryEncoder",
     "LSTMTrajectoryEncoder",

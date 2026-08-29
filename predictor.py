@@ -196,12 +196,6 @@ class Predictor:
                 )
             return prediction
 
-        probabilities = prediction.get("probabilities")
-        if not torch.is_tensor(probabilities):
-            raise ValueError("Multimodal predictions must provide probabilities.")
-        if probabilities.shape != trajectories.shape[:2]:
-            raise ValueError("Prediction probabilities must have shape [N,K].")
-
         selected_modes = (
             available_modes if self.num_modes is None else self.num_modes
         )
@@ -210,6 +204,20 @@ class Predictor:
                 f"num_modes={self.num_modes} exceeds the {available_modes} "
                 "modes produced by the checkpoint."
             )
+
+        probabilities = prediction.get("probabilities")
+        if probabilities is None:
+            if selected_modes == available_modes:
+                return prediction
+            raise ValueError(
+                "Cannot select top modes from an unranked prediction. "
+                "Remove num_modes (or --num_modes) from the parameters to "
+                "retain all generated trajectories."
+            )
+        if not torch.is_tensor(probabilities):
+            raise TypeError("Prediction probabilities must be a tensor or None.")
+        if probabilities.shape != trajectories.shape[:2]:
+            raise ValueError("Prediction probabilities must have shape [N,K].")
 
         mode_indices = probabilities.topk(selected_modes, dim=1).indices
         trajectory_indices = mode_indices[:, :, None, None].expand(

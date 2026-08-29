@@ -20,8 +20,7 @@ compatibility:
   models:
     - lstm
     - context_lstm
-    - cvae_autoregressive
-    - cvae_direct
+    - cvae
     - context_cvae
     - gan
     - context_gan

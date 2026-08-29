@@ -10,4 +10,4 @@ params:
   max_log_var: {type: float, default: 2.0}
 
 compatibility:
-  losses: [nll]
+  losses: [adversarial_gaussian_variety, nll]

@@ -1,9 +1,0 @@
-components:
-  model:
-    name: kalman_ca
-    params:
-      initial_acceleration_std: 0.05270153694872208
-      initial_position_std: 0.22213603234582258
-      initial_velocity_std: 9.639757903159541
-      measurement_noise_std: 0.00016795366165007933
-      process_noise_std: 0.00010175327246807386

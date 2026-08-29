@@ -16,12 +16,12 @@ params:
   noise_mix_type: {type: str, default: global, choices: [global, ped]}
   batch_norm: {type: bool, default: false}
   dropout: {type: float, default: 0.0}
-  num_samples: {type: int, default: 20}
+  num_samples: {type: int, default: 1}
 
 contracts:
   training_input: "scene-layout displacement trajectories with independently optional map and interaction context"
   inference_input: "one raw scene dictionary containing objects and optional map data"
-  output: "valid-agent trajectories [N,K,pred_len,2] without probabilities or covariances"
+  output: "valid-agent trajectories [N,K,pred_len,2], optional head covariance, and no probabilities"
 
 compatibility:
   trainers: [adversarial]
@@ -29,8 +29,8 @@ compatibility:
   preprocessors: [displacement]
   trajectory_encoders: [lstm, mlp]
   postprocessors: [position]
-  heads: [point]
-  losses: [adversarial_variety]
+  heads: [point, gaussian, bivariate_gaussian]
+  losses: [adversarial_variety, adversarial_gaussian_variety, adversarial_bivariate_variety]
   map:
     preprocessors: [simple_route, vector_map]
     encoders: [simple_route, vector_map]

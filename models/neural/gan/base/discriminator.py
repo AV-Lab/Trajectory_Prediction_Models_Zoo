@@ -29,7 +29,7 @@ def _build_classifier(input_dim, hidden_dim, batch_norm, dropout):
 
 
 class SequenceEncoder(nn.Module):
-    """Encode masked two-dimensional displacement sequences."""
+    """Encode masked two-dimensional trajectory representations."""
 
     def __init__(self, hidden_dim):
         """Initialize the recurrent encoder.
@@ -57,22 +57,22 @@ class SequenceEncoder(nn.Module):
         if self.hidden_dim <= 0:
             raise ValueError("hidden_dim must be positive.")
 
-    def forward(self, displacements, step_mask):
+    def forward(self, trajectory, step_mask):
         """Encode a padded sequence while ignoring invalid steps.
 
         Args:
-            displacements: Tensor ``[B,N,T,2]``.
+            trajectory: Represented trajectory tensor ``[B,N,T,2]``.
             step_mask: Boolean tensor ``[B,N,T]``.
 
         Returns:
             Final hidden states ``[B,N,H]``.
         """
-        batch_size, num_agents, steps = displacements.shape[:3]
-        hidden = displacements.new_zeros(batch_size, num_agents, self.hidden_dim)
+        batch_size, num_agents, steps = trajectory.shape[:3]
+        hidden = trajectory.new_zeros(batch_size, num_agents, self.hidden_dim)
         cell = torch.zeros_like(hidden)
         for timestep in range(steps):
             next_hidden, next_cell = self.cell(
-                displacements[:, :, timestep].reshape(-1, 2),
+                trajectory[:, :, timestep].reshape(-1, 2),
                 (
                     hidden.reshape(-1, self.hidden_dim),
                     cell.reshape(-1, self.hidden_dim),
@@ -130,17 +130,17 @@ class TrajectoryDiscriminator(nn.Module):
         if not 0.0 <= self.dropout < 1.0:
             raise ValueError("dropout must be in [0, 1).")
 
-    def forward(self, displacements, step_mask):
+    def forward(self, trajectory, step_mask):
         """Produce per-agent real/fake logits.
 
         Args:
-            displacements: Complete displacement sequences ``[B,N,T,2]``.
+            trajectory: Complete represented trajectories ``[B,N,T,2]``.
             step_mask: Valid sequence steps ``[B,N,T]``.
 
         Returns:
             Logits ``[B,N]``.
         """
-        hidden = self.encoder(displacements, step_mask)
+        hidden = self.encoder(trajectory, step_mask)
         valid = step_mask.any(dim=-1)
         logits = hidden.new_zeros(hidden.shape[:2])
         if valid.any():

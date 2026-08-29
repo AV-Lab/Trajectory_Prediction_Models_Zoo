@@ -26,6 +26,7 @@ class GAN(BaseModel):
         noise_dim,
         noise_type,
         noise_mix_type,
+        decoder_type,
         batch_norm,
         dropout,
         num_samples,
@@ -35,7 +36,7 @@ class GAN(BaseModel):
         """Initialize shared GAN functionality.
 
         Args:
-            prediction_head: Point displacement projection.
+            prediction_head: Registered trajectory-output projection.
             trajectory_encoder: Registered generator history encoder.
             obs_len: Number of observed positions.
             pred_len: Number of future positions.
@@ -46,17 +47,17 @@ class GAN(BaseModel):
             noise_dim: Latent-noise dimension.
             noise_type: ``gaussian`` or ``uniform``.
             noise_mix_type: ``global`` or ``ped``.
+            decoder_type: Direct ``mlp`` or non-autoregressive ``lstm``.
             batch_norm: Whether the discriminator MLP uses batch normalization.
             dropout: Discriminator MLP dropout probability.
             num_samples: Number of futures returned by ``predict``.
-            preprocessor: Displacement preprocessor.
-            postprocessor: Absolute-trajectory postprocessor.
+            preprocessor: Selected trajectory-representation preprocessor.
+            postprocessor: Matching world-trajectory postprocessor.
 
         Returns:
             None.
         """
         super().__init__(preprocessor=preprocessor, postprocessor=postprocessor)
-        self.prediction_head = prediction_head
         self.obs_len = int(obs_len)
         self.pred_len = int(pred_len)
         self.input_dim = int(input_dim)
@@ -66,18 +67,20 @@ class GAN(BaseModel):
         self.noise_dim = int(noise_dim)
         self.noise_type = str(noise_type)
         self.noise_mix_type = str(noise_mix_type)
+        self.decoder_type = str(decoder_type)
         self.batch_norm = bool(batch_norm)
         self.dropout = float(dropout)
         self.num_samples = int(num_samples)
-        self._validate_parameters(trajectory_encoder)
+        self._validate_parameters(prediction_head, trajectory_encoder)
         self.generator = Generator(
-            prediction_head=self.prediction_head,
+            prediction_head=prediction_head,
             trajectory_encoder=trajectory_encoder,
             pred_len=self.pred_len,
             decoder_hidden_dim=self.decoder_hidden_dim,
             noise_dim=self.noise_dim,
             noise_type=self.noise_type,
             noise_mix_type=self.noise_mix_type,
+            decoder_type=self.decoder_type,
         )
         self.discriminator = TrajectoryDiscriminator(
             hidden_dim=self.discriminator_hidden_dim,
@@ -86,23 +89,30 @@ class GAN(BaseModel):
             dropout=self.dropout,
         )
 
-    def _validate_parameters(self, trajectory_encoder):
+    def _validate_parameters(self, prediction_head, trajectory_encoder):
         """Validate model parameters and composed components.
 
         Args:
+            prediction_head: Registered trajectory-output projection.
             trajectory_encoder: Registered observed-history encoder.
 
         Returns:
             None.
         """
         if self.preprocessor is None:
-            raise ValueError("GAN requires a displacement preprocessor.")
+            raise ValueError("GAN requires a trajectory preprocessor.")
         if self.postprocessor is None:
-            raise ValueError("GAN requires an absolute postprocessor.")
-        if self.prediction_head is None:
-            raise ValueError("GAN requires a point prediction head.")
-        if int(self.prediction_head.output_dim) != 2:
-            raise ValueError("GAN supports only the point head.")
+            raise ValueError("GAN requires a trajectory postprocessor.")
+        if prediction_head is None:
+            raise ValueError("GAN requires a prediction head.")
+        if int(prediction_head.output_dim) not in {2, 4, 5}:
+            raise ValueError(
+                "GAN supports point, Gaussian, and bivariate Gaussian heads."
+            )
+        if not callable(getattr(prediction_head, "position", None)):
+            raise TypeError("GAN prediction_head must expose position().")
+        if not callable(getattr(prediction_head, "covariance", None)):
+            raise TypeError("GAN prediction_head must expose covariance().")
         if trajectory_encoder is None:
             raise ValueError("GAN requires a trajectory_encoder.")
         if int(trajectory_encoder.input_dim) != self.input_dim:
@@ -112,8 +122,16 @@ class GAN(BaseModel):
             "obs_len",
             None,
         )
-        if encoder_obs_len is not None and int(encoder_obs_len) != self.obs_len - 1:
-            raise ValueError("trajectory_encoder.obs_len must equal model obs_len - 1.")
+        expected_obs_len = (
+            self.obs_len + int(self.preprocessor.sequence_length_offset)
+        )
+        if (
+            encoder_obs_len is not None
+            and int(encoder_obs_len) != expected_obs_len
+        ):
+            raise ValueError(
+                "trajectory_encoder.obs_len does not match preprocessing."
+            )
         if self.obs_len < 2:
             raise ValueError("obs_len must be at least two.")
         if self.pred_len <= 0:
@@ -122,6 +140,13 @@ class GAN(BaseModel):
             raise ValueError("GAN requires input_dim=2.")
         if self.num_samples <= 0:
             raise ValueError("num_samples must be positive.")
+        if self.decoder_type not in {"mlp", "lstm"}:
+            raise ValueError("decoder_type must be mlp or lstm.")
+
+    @property
+    def prediction_head(self):
+        """Return the generator-owned trajectory prediction head."""
+        return self.generator.prediction_head
 
     @property
     def trajectory_encoder(self):
@@ -134,6 +159,25 @@ class GAN(BaseModel):
             The registered history encoder optimized with the generator.
         """
         return self.generator.trajectory_encoder
+
+    def load_state_dict(self, state_dict, strict=True, assign=False):
+        """Load current or legacy checkpoints with duplicated head keys."""
+        compatible_state = state_dict.copy()
+        if hasattr(state_dict, "_metadata"):
+            compatible_state._metadata = state_dict._metadata
+        legacy_prefix = "prediction_head."
+        for key in list(compatible_state):
+            if not key.startswith(legacy_prefix):
+                continue
+            generator_key = f"generator.{key}"
+            if generator_key not in compatible_state:
+                compatible_state[generator_key] = compatible_state[key]
+            del compatible_state[key]
+        return super().load_state_dict(
+            compatible_state,
+            strict=strict,
+            assign=assign,
+        )
 
     def prepare_batch(self, samples):
         """Convert public inputs into a track-layout batch.
@@ -192,7 +236,7 @@ class GAN(BaseModel):
         return {"layout": "track", "objects": objects}
 
     def preprocess(self, batch):
-        """Convert a track-layout batch to displacement tensors.
+        """Convert a track batch into the selected trajectory representation.
 
         Args:
             batch: Raw track-layout dictionary containing a flat object list.
@@ -211,13 +255,13 @@ class GAN(BaseModel):
         )
         return {
             "input": {
-                "obs_disp": tensors["obs_disp"],
-                "obs_mask": tensors["obs_mask"],
+                "observation": tensors["observation"],
+                "observation_mask": tensors["observation_mask"],
                 "last_position": tensors["last_position"],
                 "agent_mask": tensors["agent_mask"],
             },
             "output": {
-                "target_disp": tensors["future_disp"],
+                "target": tensors["target"],
                 "mask": training_mask,
                 "future_mask": tensors["future_mask"],
             },
@@ -229,7 +273,7 @@ class GAN(BaseModel):
         }
 
     def _collect_track_tensors(self, objects):
-        """Collect independent tracks with a singleton agent dimension.
+        """Collect represented tracks with a singleton agent dimension.
 
         Args:
             objects: Flat object list from the track dataloader.
@@ -255,15 +299,23 @@ class GAN(BaseModel):
             retained_indices.append(object_index)
 
         num_tracks = len(records)
+        observation_length = (
+            self.obs_len + int(self.preprocessor.sequence_length_offset)
+        )
         tensors = {
-            "obs_disp": torch.zeros(
+            "observation": torch.zeros(
                 num_tracks,
                 1,
-                self.obs_len - 1,
+                observation_length,
                 2,
             ),
-            "obs_mask": torch.zeros(num_tracks, 1, self.obs_len, dtype=torch.bool),
-            "future_disp": torch.zeros(num_tracks, 1, self.pred_len, 2),
+            "observation_mask": torch.zeros(
+                num_tracks,
+                1,
+                observation_length,
+                dtype=torch.bool,
+            ),
+            "target": torch.zeros(num_tracks, 1, self.pred_len, 2),
             "future_mask": torch.zeros(num_tracks, 1, self.pred_len, dtype=torch.bool),
             "last_position": torch.zeros(num_tracks, 1, 2),
             "agent_mask": torch.ones(num_tracks, 1, dtype=torch.bool),
@@ -273,16 +325,23 @@ class GAN(BaseModel):
             tensors["target_agent"][track_index, 0] = bool(
                 obj["target_agent"]
             )
-            tensors["obs_disp"][track_index, 0] = processed["obs_disp"]
-            tensors["obs_mask"][track_index, 0] = processed["obs_mask"]
+            observation = processed[self.preprocessor.observation_field]
+            observation_mask = processed["obs_mask"]
+            if observation.size(0) != observation_mask.size(0):
+                observation_mask = (
+                    observation_mask[1:] & observation_mask[:-1]
+                )
+            tensors["observation"][track_index, 0] = observation
+            tensors["observation_mask"][track_index, 0] = observation_mask
             tensors["last_position"][track_index, 0] = processed["last_position"]
-            if "future_disp" in processed:
-                tensors["future_disp"][track_index, 0] = processed["future_disp"]
+            target_field = self.preprocessor.target_field
+            if target_field in processed:
+                tensors["target"][track_index, 0] = processed[target_field]
                 tensors["future_mask"][track_index, 0] = processed["future_mask"]
         return tensors, retained_indices
 
     def forward(self, inputs, num_samples=1, user_noise=None):
-        """Generate one or more future displacement samples.
+        """Generate one or more future trajectory outputs.
 
         Args:
             inputs: Model-input dictionary produced by ``preprocess``.
@@ -290,7 +349,7 @@ class GAN(BaseModel):
             user_noise: Optional tensor or sequence of tensors.
 
         Returns:
-            Displacements shaped ``[B,N,K,pred_len,2]``.
+            Raw head outputs shaped ``[B,N,K,pred_len,C]``.
         """
         if not isinstance(inputs, dict):
             raise TypeError("GAN forward expects an input dictionary.")
@@ -305,11 +364,10 @@ class GAN(BaseModel):
             noises = list(user_noise)
             if len(noises) != num_samples:
                 raise ValueError("user_noise must provide one tensor per sample.")
-        obs_mask = inputs["obs_mask"].to(dtype=torch.bool)
-        obs_disp_mask = obs_mask[..., 1:] & obs_mask[..., :-1]
+        observation_mask = inputs["observation_mask"].to(dtype=torch.bool)
         trajectory_embedding = self.trajectory_encoder(
-            inputs["obs_disp"],
-            obs_disp_mask,
+            inputs["observation"],
+            observation_mask,
         )
         return torch.stack(
             [
@@ -323,37 +381,41 @@ class GAN(BaseModel):
             dim=2,
         )
 
-    def discriminate(self, inputs, future_displacements, future_mask):
-        """Score real or generated future displacements.
+    def discriminate(self, inputs, future_trajectory, future_mask):
+        """Score real or generated futures in the selected representation.
 
         Args:
             inputs: Model inputs containing observations and masks.
-            future_displacements: Futures shaped ``[B,N,T,2]``.
+            future_trajectory: Futures shaped ``[B,N,T,2]``.
             future_mask: Valid future steps shaped ``[B,N,T]``.
 
         Returns:
             Per-agent discriminator logits shaped ``[B,N]``.
         """
-        complete = torch.cat([inputs["obs_disp"], future_displacements], dim=2)
-        obs_mask = inputs["obs_mask"].to(dtype=torch.bool)
-        obs_disp_mask = obs_mask[..., 1:] & obs_mask[..., :-1]
-        complete_mask = torch.cat([obs_disp_mask, future_mask], dim=2)
+        complete = torch.cat(
+            [inputs["observation"], future_trajectory],
+            dim=2,
+        )
+        observation_mask = inputs["observation_mask"].to(dtype=torch.bool)
+        complete_mask = torch.cat([observation_mask, future_mask], dim=2)
         return self.discriminator(complete, complete_mask)
 
     def postprocess(self, raw_output, model_input):
-        """Integrate displacement samples into world trajectories.
+        """Convert raw trajectory distributions into world trajectories.
 
         Args:
-            raw_output: Displacements shaped ``[B,N,K,T,2]``.
+            raw_output: Head outputs shaped ``[B,N,K,T,C]``.
             model_input: Inputs containing each agent's final position.
 
         Returns:
-            Absolute trajectories shaped ``[B,N,K,T,2]``.
+            Unified prediction dictionary in world coordinates.
         """
+        trajectories = self.prediction_head.position(raw_output)
+        covariances = self.prediction_head.covariance(raw_output)
         prediction = {
-            "trajectories": raw_output,
+            "trajectories": trajectories,
             "probabilities": None,
-            "covariances": None,
+            "covariances": covariances,
         }
         return self.postprocessor.process(
             prediction,
@@ -392,20 +454,24 @@ class GAN(BaseModel):
                 a collection of variable-length trajectories.
 
         Returns:
-            Prediction dictionary with trajectories, probabilities, and
-            no covariance.
+            Prediction dictionary with unranked trajectory means, no mode
+            probabilities, and optional covariance.
         """
         batch = self.preprocess(self.prepare_batch(samples))
         device = next(self.parameters()).device
         model_input = self._move_to_device(batch["input"], device)
         was_training = self.training
         self.eval()
-        displacements = self.forward(model_input, num_samples=self.num_samples)
-        prediction = self.postprocess(displacements, model_input)
+        raw_output = self.forward(model_input, num_samples=self.num_samples)
+        prediction = self.postprocess(raw_output, model_input)
         self.train(was_training)
         return {
             "trajectories": prediction["trajectories"].squeeze(1).detach().cpu(),
             "probabilities": None,
-            "covariances": None,
+            "covariances": (
+                None
+                if prediction["covariances"] is None
+                else prediction["covariances"].squeeze(1).detach().cpu()
+            ),
             "track_ids": batch["metadata"]["track_ids"],
         }
