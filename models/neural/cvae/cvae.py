@@ -471,17 +471,7 @@ class CVAE(BaseModel):
     def _prediction_from_prior_raw(self, raw):
         """Marginalize sampled prior latents into prediction modes."""
         if not self.trajectory_level_head:
-            probabilities = (
-                None
-                if self.num_samples == 1
-                else torch.full(
-                    raw.shape[:2],
-                    1.0 / self.num_samples,
-                    device=raw.device,
-                    dtype=raw.dtype,
-                )
-            )
-            return self._prediction_from_raw(raw, probabilities)
+            return self._prediction_from_raw(raw, probabilities=None)
 
         means = raw["mode_means"]
         covariances = raw["mode_covariances"]
