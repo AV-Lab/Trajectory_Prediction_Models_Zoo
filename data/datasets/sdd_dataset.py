@@ -12,7 +12,7 @@ from utils.categories import UNKNOWN, to_canonical
 from utils.conversion import parse_float, parse_int
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _SDDAnnotation:
     """One usable native SDD annotation after row-level validation.
 
@@ -278,7 +278,11 @@ class SDDDataset(BaseTrajectoryDataset):
         Returns:
             tuple: Numeric video suffix followed by the directory name.
         """
-        suffix = path.name.removeprefix("video")
+        suffix = (
+            path.name[len("video"):]
+            if path.name.startswith("video")
+            else path.name
+        )
         return (int(suffix) if suffix.isdigit() else math.inf, path.name)
 
     def _load_scenario(self, spec):

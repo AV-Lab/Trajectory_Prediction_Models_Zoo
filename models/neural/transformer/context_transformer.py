@@ -364,12 +364,12 @@ class ContextTransformer(BaseModel):
             result[key] = output
         return result
 
-    def _prepare_map_features(self, scenes, samples, max_agents):
+    def _prepare_map_features(self, scenes, batch, max_agents):
         """Preprocess optional local maps for every selected agent.
 
         Args:
             scenes: Selected object lists.
-            samples: Raw scene dictionaries containing maps.
+            batch: Scene batch containing raw samples and stable identities.
             max_agents: Padded agent dimension.
 
         Returns:
@@ -377,11 +377,31 @@ class ContextTransformer(BaseModel):
         """
         if self.map_preprocessor is None:
             return None
+        samples = batch.get("samples", [])
+        namespace = batch.get("cache_namespace")
         per_scene = []
         for scene_index, objects in enumerate(scenes):
             sample = samples[scene_index] if scene_index < len(samples) else {}
+            stable_sample_id = (
+                sample.get("sample_id") if isinstance(sample, dict) else None
+            )
+            track_ids = [obj.get("track_id") for obj in objects]
+            cache_identity = None
+            if (
+                namespace is not None
+                and stable_sample_id is not None
+                and all(track_id is not None for track_id in track_ids)
+            ):
+                cache_identity = {
+                    "namespace": namespace,
+                    "sample_id": stable_sample_id,
+                    "scene_id": sample.get("scene_id"),
+                    "track_ids": track_ids,
+                }
             features = self.map_preprocessor.process_sample(
-                sample if isinstance(sample, dict) else {}, objects=objects
+                sample if isinstance(sample, dict) else {},
+                objects=objects,
+                cache_identity=cache_identity,
             )
             tensors = {k: v for k, v in features.items() if torch.is_tensor(v)}
             tensors.pop("target_headings", None)
@@ -460,7 +480,7 @@ class ContextTransformer(BaseModel):
             "target_agent": target_agent,
         }
         map_features = self._prepare_map_features(
-            scenes, batch["samples"], max_agents
+            scenes, batch, max_agents
         )
         graphs = self._prepare_graphs(
             tensors["last_position"], agent_mask, num_agents

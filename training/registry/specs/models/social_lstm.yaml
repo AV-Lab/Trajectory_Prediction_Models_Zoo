@@ -13,8 +13,8 @@ params:
 
 contracts:
   training_input: "scene-layout batch with relative trajectories and world anchors"
-  inference_input: "one loader-selected raw scene containing objects"
-  output: "bivariate Gaussian parameters [B,N,pred_len,5] with autoregressive world-frame prediction"
+  inference_input: "scene-layout batch or one canonical scene sample containing objects"
+  output: "flattened single-mode world trajectories, optional bivariate covariance, no learned mode probabilities, and aligned track IDs"
 
 compatibility:
   trainers: [gradient]

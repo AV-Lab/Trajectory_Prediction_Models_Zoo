@@ -181,6 +181,7 @@ class VectorNetModel(BaseModel):
             target_slot_mask,
             trajectory_data["future_relative"],
             max_agents,
+            cache_namespace=batch.get("cache_namespace"),
         )
         training_mask = (
             trajectory_data["future_mask"]
@@ -311,6 +312,7 @@ class VectorNetModel(BaseModel):
         target_slot_mask,
         future_relative,
         max_agents,
+        cache_namespace=None,
     ):
         """Build padded map and agent-polyline features for every target.
 
@@ -321,6 +323,9 @@ class VectorNetModel(BaseModel):
             target_slot_mask: Valid target-agent mask ``[B, N]``.
             future_relative: World-axis relative targets ``[B, N, T, 2]``.
             max_agents: Padded agent dimension shared across the batch.
+            cache_namespace: Stable dataset and sequence-configuration
+                namespace supplied by the scene dataloader. ``None`` safely
+                bypasses persistent feature caching.
 
         Returns:
             Dictionary containing vector features, spatial identifiers, target
@@ -368,12 +373,18 @@ class VectorNetModel(BaseModel):
             valid_objects = [
                 scenes[batch_index][index] for index in valid_indices
             ]
+            cache_identity = self._map_cache_identity(
+                cache_namespace,
+                sample,
+                valid_objects,
+            )
             features = self.map_preprocessor.process_sample(
                 sample,
                 objects=valid_objects,
                 include_agent_polylines=self.include_agent_polylines,
                 rotate_to_target_heading=self.rotate_to_target_heading,
                 max_agent_vectors=self.obs_len - 1,
+                cache_identity=cache_identity,
             )
 
             for local_index, agent_index in enumerate(valid_indices):
@@ -460,6 +471,22 @@ class VectorNetModel(BaseModel):
             ),
             "target_heading": target_heading,
             "future_relative": future_relative,
+        }
+
+    @staticmethod
+    def _map_cache_identity(namespace, sample, objects):
+        """Build a stable ordered identity for VectorMap feature caching."""
+        if namespace is None or not isinstance(sample, dict):
+            return None
+        sample_id = sample.get("sample_id")
+        track_ids = [obj.get("track_id") for obj in objects]
+        if sample_id is None or any(track_id is None for track_id in track_ids):
+            return None
+        return {
+            "namespace": namespace,
+            "sample_id": sample_id,
+            "scene_id": sample.get("scene_id"),
+            "track_ids": track_ids,
         }
 
     @staticmethod
@@ -763,21 +790,6 @@ class VectorNetModel(BaseModel):
             local_positions,
             model_input["target_heading"],
         )
-        if self.postprocessor is None:
-            absolute_positions = relative_positions
-        else:
-            absolute_positions = self.postprocessor.process(
-                relative_positions,
-                model_input["last_position"],
-            )
-
-        trajectories = absolute_positions.unsqueeze(-3)
-        probabilities = torch.ones(
-            *absolute_positions.shape[:-2],
-            1,
-            device=absolute_positions.device,
-            dtype=absolute_positions.dtype,
-        )
         covariances = self._covariances_from_output(trajectory_output)
         if covariances is not None:
             covariances = self._local_covariance_to_world(
@@ -785,11 +797,17 @@ class VectorNetModel(BaseModel):
                 model_input["target_heading"],
             )
             covariances = covariances.unsqueeze(-4)
-        return {
-            "trajectories": trajectories,
-            "probabilities": probabilities,
+        prediction = {
+            "trajectories": relative_positions.unsqueeze(-3),
+            "probabilities": None,
             "covariances": covariances,
         }
+        if self.postprocessor is None:
+            return prediction
+        return self.postprocessor.process(
+            prediction,
+            model_input["last_position"],
+        )
 
     @staticmethod
     def _covariances_from_output(output):
@@ -826,30 +844,119 @@ class VectorNetModel(BaseModel):
             dim=-1,
         ).reshape(*output.shape[:-1], 2, 2)
 
-    @torch.no_grad()
-    def predict(self, sample):
-        """Predict trajectories for one raw scene sample.
+    def prepare_batch(self, samples):
+        """Normalize a SceneLoader batch or one canonical scene sample.
 
         Args:
-            sample: Raw scene dictionary containing ``objects`` and map data.
+            samples: A scene-layout batch or one canonical scene sample.
 
         Returns:
-            Standard postprocessed prediction dictionary.
+            A scene-layout batch preserving scene and agent grouping.
         """
-        batch = {
+        if not isinstance(samples, dict):
+            raise TypeError(
+                "VectorNet expects a scene-layout batch or one canonical "
+                "sample."
+            )
+        if samples.get("layout") == "scene":
+            return samples
+
+        objects = samples.get("objects")
+        if not isinstance(objects, (list, tuple)):
+            raise TypeError("A canonical sample must contain an objects list.")
+        selected_indices = [
+            index
+            for index, obj in enumerate(objects)
+            if "use_as_past" not in obj or bool(obj["use_as_past"])
+        ]
+        selected_objects = [objects[index] for index in selected_indices]
+        if not selected_objects:
+            raise ValueError("The canonical sample contains no usable objects.")
+
+        sample_id = samples.get("sample_id", samples.get("scenario_id"))
+        return {
             "layout": "scene",
-            "objects": [sample.get("objects", [])],
-            "samples": [sample],
+            "samples": [samples],
+            "objects": [selected_objects],
+            "selected_indices": [selected_indices],
+            "num_objects": [len(objects)],
+            "num_agents": [len(selected_objects)],
+            "sample_ids": [sample_id],
+            "scenario_ids": [samples.get("scenario_id")],
+            "scene_ids": [samples.get("scene_id")],
         }
+
+    @staticmethod
+    def _flatten_target_track_ids(track_ids_by_scene, target_mask):
+        """Select track IDs in the same order as flattened target tensors."""
+        target_mask = target_mask.detach().to(device="cpu", dtype=torch.bool)
+        track_ids = []
+        for scene_index, scene_track_ids in enumerate(track_ids_by_scene):
+            for agent_index, track_id in enumerate(scene_track_ids):
+                if bool(target_mask[scene_index, agent_index]):
+                    track_ids.append(track_id)
+        return track_ids
+
+    @staticmethod
+    def _move_to_device(value, device):
+        """Recursively move prediction and model-input tensors."""
+        if torch.is_tensor(value):
+            return value.to(device)
+        if isinstance(value, dict):
+            return {
+                key: VectorNetModel._move_to_device(item, device)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [
+                VectorNetModel._move_to_device(item, device)
+                for item in value
+            ]
+        if isinstance(value, tuple):
+            return tuple(
+                VectorNetModel._move_to_device(item, device)
+                for item in value
+            )
+        return value
+
+    @torch.no_grad()
+    def predict(self, samples):
+        """Predict trajectories for a scene batch or canonical sample.
+
+        Args:
+            samples: SceneLoader batch or canonical scene sample.
+
+        Returns:
+            Flat CPU prediction dictionary aligned with target-agent track IDs.
+        """
+        batch = self.prepare_batch(samples)
         model_batch = self.preprocess(batch)
         device = next(self.parameters()).device
-        model_input = {
-            key: value.to(device) if torch.is_tensor(value) else value
-            for key, value in model_batch["input"].items()
-        }
+        model_input = self._move_to_device(model_batch["input"], device)
         was_training = self.training
         self.eval()
-        raw_output = self.forward(model_input)
-        result = self.postprocess(raw_output, model_input)
-        self.train(was_training)
-        return result
+        try:
+            raw_output = self.forward(model_input)
+            output = self.postprocess(raw_output, model_input)
+        finally:
+            self.train(was_training)
+
+        target_mask = model_input["target_agent"]
+        prediction = {
+            "trajectories": output["trajectories"][target_mask],
+            "probabilities": (
+                None
+                if output["probabilities"] is None
+                else output["probabilities"][target_mask]
+            ),
+            "covariances": (
+                None
+                if output["covariances"] is None
+                else output["covariances"][target_mask]
+            ),
+            "track_ids": self._flatten_target_track_ids(
+                model_batch["metadata"]["track_ids"],
+                target_mask,
+            ),
+        }
+        return self._move_to_device(prediction, torch.device("cpu"))

@@ -31,8 +31,8 @@ compatibility:
   heads: [point, gaussian, bivariate_gaussian]
   losses: [mse, multimodal_min_k, nll, bivariate_nll]
   map:
-    preprocessors: [simple_route, vector_map]
-    encoders: [simple_route, vector_map]
+    preprocessors: [local_lane, vector_map]
+    encoders: [local_lane, vector_map]
   interaction:
     preprocessors: [topological_graph]
     encoders: [gcn, gat]

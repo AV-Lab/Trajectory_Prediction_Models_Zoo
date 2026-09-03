@@ -160,25 +160,6 @@ class GAN(BaseModel):
         """
         return self.generator.trajectory_encoder
 
-    def load_state_dict(self, state_dict, strict=True, assign=False):
-        """Load current or legacy checkpoints with duplicated head keys."""
-        compatible_state = state_dict.copy()
-        if hasattr(state_dict, "_metadata"):
-            compatible_state._metadata = state_dict._metadata
-        legacy_prefix = "prediction_head."
-        for key in list(compatible_state):
-            if not key.startswith(legacy_prefix):
-                continue
-            generator_key = f"generator.{key}"
-            if generator_key not in compatible_state:
-                compatible_state[generator_key] = compatible_state[key]
-            del compatible_state[key]
-        return super().load_state_dict(
-            compatible_state,
-            strict=strict,
-            assign=assign,
-        )
-
     def prepare_batch(self, samples):
         """Convert public inputs into a track-layout batch.
 

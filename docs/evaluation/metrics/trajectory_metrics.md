@@ -24,7 +24,9 @@ $$
 e_{nkt}=\left\lVert \hat{p}_{nkt}-p_{nt}\right\rVert_2.
 $$
 
-Tracks without any valid future step are excluded.
+Tracks without any valid future step are excluded. Let $\mathcal{G}$ be the
+set of remaining valid ground-truth trajectories and let
+$N=|\mathcal{G}|$.
 
 ## Primary-mode selection
 
@@ -84,20 +86,24 @@ Lower is better.
 
 ## Hit Rate
 
-Hit Rate measures the fraction of selected predictions whose final position
-falls within a distance threshold $r$ of the target:
+Hit Rate measures the fraction of valid ground-truth trajectories for which
+the selected prediction's final position falls within distance $r$ of the
+ground truth:
 
 $$
 \operatorname{HR}@r
 =
-\frac{1}{N}
-\sum_{n=1}^{N}
-\mathbf{1}\!\left[\operatorname{FDE}_{n,k_n}\le r\right].
+\frac{
+\#\left\{n\in\mathcal{G}:\operatorname{FDE}_{n,k_n}\le r\right\}
+}{
+\#\left\{n\in\mathcal{G}\right\}
+}.
 $$
 
 TrajZoo reports `HR@0.5m`, `HR@0.75m`, `HR@1m`, and `HR@2m`. Higher is
 better. Because the comparison uses $\leq r$, Hit Rate must not decrease when
-the threshold increases.
+the threshold increases. Prediction track IDs are aligned with the ground
+truth before this calculation; they do not define a separate denominator.
 
 ## Minimum displacement errors
 

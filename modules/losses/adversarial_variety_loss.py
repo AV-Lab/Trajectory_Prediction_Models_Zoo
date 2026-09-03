@@ -26,15 +26,13 @@ class AdversarialVarietyLoss(nn.Module):
 
     def __init__(
         self,
-        best_k,
         l2_loss_weight,
         positive_label_min,
         positive_label_max,
     ):
-        """Initialize loss weights, sample count, and randomized labels.
+        """Initialize the variety weight and randomized labels.
 
         Args:
-            best_k: Number of generated candidates used during training.
             l2_loss_weight: Weight applied to scene-level variety loss.
             positive_label_min: Minimum randomized real/generator label.
             positive_label_max: Maximum randomized real/generator label.
@@ -43,7 +41,6 @@ class AdversarialVarietyLoss(nn.Module):
             None.
         """
         super().__init__()
-        self.best_k = int(best_k)
         self.l2_loss_weight = float(l2_loss_weight)
         self.positive_label_min = float(positive_label_min)
         self.positive_label_max = float(positive_label_max)
@@ -58,8 +55,6 @@ class AdversarialVarietyLoss(nn.Module):
         Returns:
             None.
         """
-        if self.best_k <= 0:
-            raise ValueError("best_k must be positive.")
         if self.l2_loss_weight < 0.0:
             raise ValueError("l2_loss_weight must be non-negative.")
         if self.positive_label_min < 0.0:
@@ -217,7 +212,6 @@ class _AdversarialProbabilisticVarietyLoss(AdversarialVarietyLoss):
 
     def __init__(
         self,
-        best_k,
         nll_loss_weight,
         positive_label_min,
         positive_label_max,
@@ -226,7 +220,6 @@ class _AdversarialProbabilisticVarietyLoss(AdversarialVarietyLoss):
         density_floor,
     ):
         super().__init__(
-            best_k=best_k,
             l2_loss_weight=0.0,
             positive_label_min=positive_label_min,
             positive_label_max=positive_label_max,

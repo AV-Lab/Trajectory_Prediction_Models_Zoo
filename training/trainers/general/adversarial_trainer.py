@@ -109,6 +109,10 @@ class AdversarialTrainer(BaseTrainer):
             raise ValueError("Adversarial model must expose generator.")
         if not hasattr(self.model, "discriminator"):
             raise ValueError("Adversarial model must expose discriminator.")
+        if not hasattr(self.model, "num_samples"):
+            raise ValueError("Adversarial model must expose num_samples.")
+        if int(self.model.num_samples) <= 0:
+            raise ValueError("Adversarial model num_samples must be positive.")
         if self.criterion is None:
             raise ValueError(
                 "AdversarialTrainer requires AdversarialVarietyLoss."
@@ -355,7 +359,7 @@ class AdversarialTrainer(BaseTrainer):
             return None
         generated = self.model(
             inputs,
-            num_samples=self.criterion.best_k,
+            num_samples=self.model.num_samples,
         )
         variety_loss, _ = self.criterion.variety_loss(
             predictions=generated,
@@ -490,7 +494,7 @@ class AdversarialTrainer(BaseTrainer):
                 continue
             generated = self.model(
                 inputs,
-                num_samples=self.criterion.best_k,
+                num_samples=self.model.num_samples,
             )
             variety_loss, _ = self.criterion.variety_loss(
                 predictions=generated,

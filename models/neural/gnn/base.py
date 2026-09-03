@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""Shared scene pipeline for direct graph trajectory predictors."""
+"""Shared scene/runtime pipeline for direct graph trajectory predictors."""
+
+from abc import abstractmethod
 
 import torch
 import torch.nn as nn
@@ -19,9 +21,9 @@ class BaseGNN(BaseModel):
     for each scene. The resulting contextual node representation is decoded
     directly into one or more future displacement trajectories.
 
-    Concrete ``GCNModel`` and ``GATModel`` classes share this complete model
-    pipeline. Their YAML specifications restrict which interaction encoder can
-    be supplied, so a GCN checkpoint cannot silently instantiate a GAT.
+    Concrete models own and validate their graph architecture while this base
+    class owns the common scene preparation, trajectory decoding, and public
+    prediction contract.
 
     Args:
         prediction_head: Projection from decoder features to trajectory values.
@@ -166,12 +168,16 @@ class BaseGNN(BaseModel):
                 "trajectory_encoder.input_dim must match model input_dim."
             )
         encoder_obs_len = getattr(self.trajectory_encoder, "obs_len", None)
+        expected_encoder_obs_len = (
+            self.obs_len + int(self.preprocessor.sequence_length_offset)
+        )
         if (
             encoder_obs_len is not None
-            and int(encoder_obs_len) != self.obs_len - 1
+            and int(encoder_obs_len) != expected_encoder_obs_len
         ):
             raise ValueError(
-                "trajectory_encoder.obs_len must equal model obs_len - 1."
+                "trajectory_encoder.obs_len does not match the selected "
+                "trajectory representation."
             )
         if int(self.interaction_encoder.input_dim) != int(
             self.trajectory_encoder.embedding_dim
@@ -195,6 +201,16 @@ class BaseGNN(BaseModel):
             )
         if self.num_modes > 1 and int(self.prediction_head.output_dim) != 2:
             raise ValueError("Multimodal GNN output requires the point head.")
+        if not callable(getattr(self.prediction_head, "position", None)):
+            raise TypeError("GNN prediction_head must expose position().")
+        if not callable(getattr(self.prediction_head, "covariance", None)):
+            raise TypeError("GNN prediction_head must expose covariance().")
+        self._validate_graph_architecture()
+
+    @abstractmethod
+    def _validate_graph_architecture(self):
+        """Validate the concrete model's required graph encoder."""
+        raise NotImplementedError
 
     @staticmethod
     def _collect_scene_objects(batch):
@@ -233,32 +249,29 @@ class BaseGNN(BaseModel):
             Tuple containing trajectory tensors, valid-agent mask, and
             target-agent mask.
         """
+        observation_length = (
+            self.obs_len + int(self.preprocessor.sequence_length_offset)
+        )
         tensors = {
-            "obs_traj": torch.zeros(
-                batch_size, max_agents, self.obs_len, self.input_dim
-            ),
-            "obs_disp": torch.zeros(
+            "observation": torch.zeros(
                 batch_size,
                 max_agents,
-                self.obs_len - 1,
+                observation_length,
                 self.input_dim,
             ),
-            "obs_mask": torch.zeros(
+            "observation_mask": torch.zeros(
                 batch_size,
                 max_agents,
-                self.obs_len,
+                observation_length,
                 dtype=torch.bool,
             ),
             "last_position": torch.zeros(
                 batch_size, max_agents, self.input_dim
             ),
-            "future_traj": torch.zeros(
+            "target": torch.zeros(
                 batch_size, max_agents, self.pred_len, self.input_dim
             ),
-            "future_disp": torch.zeros(
-                batch_size, max_agents, self.pred_len, self.input_dim
-            ),
-            "future_mask": torch.zeros(
+            "target_mask": torch.zeros(
                 batch_size,
                 max_agents,
                 self.pred_len,
@@ -282,20 +295,27 @@ class BaseGNN(BaseModel):
                 )
                 if processed is None:
                     continue
-                for key in (
-                    "obs_traj",
-                    "obs_disp",
-                    "obs_mask",
-                    "last_position",
-                ):
-                    tensors[key][scene_index, agent_index] = processed[key]
-                if "future_disp" in processed:
-                    for key in (
-                        "future_traj",
-                        "future_disp",
-                        "future_mask",
-                    ):
-                        tensors[key][scene_index, agent_index] = processed[key]
+                observation = processed[self.preprocessor.observation_field]
+                observation_mask = processed["obs_mask"]
+                if observation.size(0) != observation_mask.size(0):
+                    observation_mask = (
+                        observation_mask[1:] & observation_mask[:-1]
+                    )
+                tensors["observation"][scene_index, agent_index] = observation
+                tensors["observation_mask"][
+                    scene_index, agent_index
+                ] = observation_mask
+                tensors["last_position"][scene_index, agent_index] = processed[
+                    "last_position"
+                ]
+                target_field = self.preprocessor.target_field
+                if target_field in processed:
+                    tensors["target"][scene_index, agent_index] = processed[
+                        target_field
+                    ]
+                    tensors["target_mask"][
+                        scene_index, agent_index
+                    ] = processed["future_mask"]
                 agent_mask[scene_index, agent_index] = True
                 target_agent[scene_index, agent_index] = bool(
                     obj["target_agent"]
@@ -395,14 +415,14 @@ class BaseGNN(BaseModel):
             num_agents,
         )
         training_mask = (
-            tensors["future_mask"]
+            tensors["target_mask"]
             & agent_mask.unsqueeze(-1)
             & target_agent.unsqueeze(-1)
         )
         model_batch = dict(batch)
         model_batch["input"] = {
-            "obs_disp": tensors["obs_disp"],
-            "obs_mask": tensors["obs_mask"],
+            "observation": tensors["observation"],
+            "observation_mask": tensors["observation_mask"],
             "agent_mask": agent_mask,
             "target_agent": target_agent,
             "last_position": tensors["last_position"],
@@ -410,11 +430,8 @@ class BaseGNN(BaseModel):
             "pred_len": self.pred_len,
         }
         model_batch["output"] = {
-            "target": tensors["future_disp"],
+            "target": tensors["target"],
             "mask": training_mask,
-            "future_traj": tensors["future_traj"],
-            "future_disp": tensors["future_disp"],
-            "future_mask": tensors["future_mask"],
             "last_position": tensors["last_position"],
             "target_agent": target_agent,
             "agent_mask": agent_mask,
@@ -428,20 +445,33 @@ class BaseGNN(BaseModel):
         )
         return model_batch
 
-    def _encode_nodes(self, inputs):
-        """Encode histories and exchange sparse graph messages.
+    def _encode_trajectories(self, inputs):
+        """Encode every valid agent's observed displacement history.
 
         Args:
             inputs: Model inputs containing displacement histories and graphs.
 
         Returns:
-            Contextual node embeddings shaped ``[B,N,hidden_dim]``.
+            Motion node embeddings shaped ``[B,N,embedding_dim]``.
         """
-        obs_disp = inputs["obs_disp"]
-        obs_mask = inputs["obs_mask"]
-        step_mask = obs_mask[..., 1:] & obs_mask[..., :-1]
-        motion = self.trajectory_encoder(obs_disp, step_mask)
-        return self.interaction_encoder(
+        observation = inputs["observation"]
+        observation_mask = inputs["observation_mask"]
+        return self.trajectory_encoder(observation, observation_mask)
+
+    @abstractmethod
+    def _apply_graph_encoder(
+        self,
+        node_embeddings,
+        graph_features,
+        agent_mask,
+    ):
+        """Apply the concrete model's graph architecture to motion nodes."""
+        raise NotImplementedError
+
+    def _encode_nodes(self, inputs):
+        """Encode histories and exchange graph messages."""
+        motion = self._encode_trajectories(inputs)
+        return self._apply_graph_encoder(
             motion,
             inputs["graph_features"],
             inputs["agent_mask"],
@@ -481,21 +511,6 @@ class BaseGNN(BaseModel):
             "confidences": confidences,
         }
 
-    def postprocess(self, raw_output, model_input):
-        """Convert predicted displacements to absolute trajectories.
-
-        Args:
-            raw_output: Single-mode tensor or multimodal prediction dictionary.
-            model_input: Input dictionary containing absolute anchors.
-
-        Returns:
-            Output structure with absolute mean-position channels.
-        """
-        return self.postprocessor.process(
-            raw_output,
-            model_input["last_position"],
-        )
-
     @classmethod
     def _move_to_device(cls, value, device):
         """Move nested tensors, graph lists, and dictionaries to a device.
@@ -520,98 +535,118 @@ class BaseGNN(BaseModel):
             return tuple(cls._move_to_device(item, device) for item in value)
         return value
 
-    @staticmethod
-    def _position_covariances(raw):
-        """Convert displacement uncertainty to position covariance.
-
-        Args:
-            raw: Head output shaped ``[...,T,C]``.
-
-        Returns:
-            Cumulative covariance matrices, or ``None`` for point output.
-        """
-        if raw.size(-1) == 2:
-            return None
-        if raw.size(-1) == 4:
-            variance = torch.exp(raw[..., 2:4])
-            return torch.cumsum(torch.diag_embed(variance), dim=-3)
-        variance_x = torch.exp(raw[..., 2])
-        variance_y = torch.exp(raw[..., 3])
-        correlation = raw[..., 4]
-        covariance_xy = correlation * torch.sqrt(variance_x * variance_y)
-        covariance = torch.stack(
-            [
-                variance_x,
-                covariance_xy,
-                covariance_xy,
-                variance_y,
-            ],
-            dim=-1,
-        ).reshape(*raw.shape[:-1], 2, 2)
-        return torch.cumsum(covariance, dim=-3)
-
-    def _format_prediction(self, raw_output, inputs):
-        """Format raw model output as the public scene prediction contract.
+    def postprocess(self, raw_output, model_input):
+        """Convert raw head output into absolute trajectory distributions.
 
         Args:
             raw_output: Single-mode tensor or multimodal prediction dictionary.
-            inputs: Model inputs containing anchors and valid-agent mask.
+            model_input: Model input containing absolute position anchors.
 
         Returns:
-            Dictionary containing trajectories, probabilities, and covariances.
+            Unified prediction preserving scene and padded-agent dimensions.
         """
-        agent_mask = inputs["agent_mask"]
         if isinstance(raw_output, dict):
             raw = raw_output["pred_trajs"]
             probabilities = raw_output["confidences"]
         else:
             raw = raw_output.unsqueeze(-3)
-            probabilities = torch.ones(
-                *raw.shape[:-3],
-                1,
-                device=raw.device,
-                dtype=raw.dtype,
-            )
-        absolute = self.postprocessor.process(
-            raw,
-            inputs["last_position"],
-        )
-        mask = agent_mask.to(device=raw.device, dtype=raw.dtype)
-        absolute = absolute * mask.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
-        probabilities = probabilities * mask.unsqueeze(-1)
-        covariances = self._position_covariances(raw)
-        if covariances is not None:
-            covariances = covariances * mask.unsqueeze(
-                -1
-            ).unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
-        return {
-            "trajectories": absolute[..., :2],
+            probabilities = None
+        prediction = {
+            "trajectories": self.prediction_head.position(raw),
             "probabilities": probabilities,
-            "covariances": covariances,
+            "covariances": self.prediction_head.covariance(raw),
+        }
+        if self.postprocessor is None:
+            return prediction
+        return self.postprocessor.process(
+            prediction,
+            model_input["last_position"],
+        )
+
+    def prepare_batch(self, samples):
+        """Normalize a SceneLoader batch or one canonical scene sample."""
+        if not isinstance(samples, dict):
+            raise TypeError(
+                f"{type(self).__name__} expects a scene-layout batch or one "
+                "canonical sample."
+            )
+        if samples.get("layout") == "scene":
+            return samples
+
+        objects = samples.get("objects")
+        if not isinstance(objects, (list, tuple)):
+            raise TypeError("A canonical sample must contain an objects list.")
+        selected_indices = [
+            index
+            for index, obj in enumerate(objects)
+            if "use_as_past" not in obj or bool(obj["use_as_past"])
+        ]
+        selected_objects = [objects[index] for index in selected_indices]
+        if not selected_objects:
+            raise ValueError("The canonical sample contains no usable objects.")
+
+        sample_id = samples.get("sample_id", samples.get("scenario_id"))
+        return {
+            "layout": "scene",
+            "samples": [samples],
+            "objects": [selected_objects],
+            "selected_indices": [selected_indices],
+            "num_objects": [len(objects)],
+            "num_agents": [len(selected_objects)],
+            "sample_ids": [sample_id],
+            "scenario_ids": [samples.get("scenario_id")],
+            "scene_ids": [samples.get("scene_id")],
         }
 
+    @staticmethod
+    def _flatten_valid_track_ids(track_ids_by_scene, agent_mask):
+        """Select track IDs in flattened valid-agent tensor order."""
+        valid = agent_mask.detach().to(device="cpu", dtype=torch.bool)
+        track_ids = []
+        for scene_index, scene_track_ids in enumerate(track_ids_by_scene):
+            for agent_index, track_id in enumerate(scene_track_ids):
+                if bool(valid[scene_index, agent_index]):
+                    track_ids.append(track_id)
+        return track_ids
+
     @torch.no_grad()
-    def predict(self, sample):
-        """Predict trajectories for one raw scene dictionary.
+    def predict(self, samples):
+        """Predict a scene batch or one canonical scene sample.
 
         Args:
-            sample: Scene containing an ``objects`` list.
+            samples: SceneLoader batch or canonical scene dictionary.
 
         Returns:
-            Public prediction dictionary shaped ``[1,N,K,T,...]``.
+            Flat CPU prediction aligned with valid-agent track IDs.
         """
-        if not isinstance(sample, dict):
-            raise TypeError(f"{type(self).__name__}.predict expects a dict.")
-        model_batch = self.preprocess({
-            "layout": "scene",
-            "objects": [sample.get("objects", [])],
-            "samples": [sample],
-        })
+        batch = self.prepare_batch(samples)
+        model_batch = self.preprocess(batch)
         device = next(self.parameters()).device
         inputs = self._move_to_device(model_batch["input"], device)
         was_training = self.training
         self.eval()
-        raw_output = self.forward(inputs)
-        prediction = self._format_prediction(raw_output, inputs)
-        self.train(was_training)
-        return prediction
+        try:
+            raw_output = self.forward(inputs)
+            output = self.postprocess(raw_output, inputs)
+        finally:
+            self.train(was_training)
+
+        agent_mask = inputs["agent_mask"]
+        prediction = {
+            "trajectories": output["trajectories"][agent_mask],
+            "probabilities": (
+                None
+                if output["probabilities"] is None
+                else output["probabilities"][agent_mask]
+            ),
+            "covariances": (
+                None
+                if output["covariances"] is None
+                else output["covariances"][agent_mask]
+            ),
+            "track_ids": self._flatten_valid_track_ids(
+                model_batch["metadata"]["track_ids"],
+                agent_mask,
+            ),
+        }
+        return self._move_to_device(prediction, torch.device("cpu"))

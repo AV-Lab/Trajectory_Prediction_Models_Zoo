@@ -149,7 +149,7 @@ class DatasetExplorer(ScenarioProvider):
                 "ground_truth": obj["future_traj"],
             }
             prediction = predictions_by_track.get(obj["track_id"])
-            item.update(prediction)
+            item.update(prediction or {})
             items.append(item)
         return items
 

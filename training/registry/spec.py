@@ -13,7 +13,7 @@ whole component (its class, params, compatibility rules, and aliases).
 """
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Optional
 
 
 TUNING_DISTRIBUTIONS = {
@@ -54,7 +54,7 @@ class ParamSpec:
     required: bool = False
     choices: tuple = field(default_factory=tuple)
     description: str = ""
-    tuning: dict | None = None
+    tuning: Optional[dict] = None
 
     @classmethod
     def from_dict(cls, name, data):

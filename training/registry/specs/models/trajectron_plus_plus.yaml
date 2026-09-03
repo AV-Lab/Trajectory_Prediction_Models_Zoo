@@ -23,7 +23,10 @@ params:
   angular_epsilon: {type: float, default: 0.01}
   min_log_std: {type: float, default: -10.0}
   max_log_std: {type: float, default: 10.0}
-  covariance_epsilon: {type: float, default: 0.000001}
+  covariance_epsilon:
+    type: float
+    default: 0.000001
+    description: Diagonal regularizer for control and integrated position covariances.
   recurrent_dropout: {type: float, default: 0.0}
   prior_dropout: {type: float, default: 0.0}
   map_learning_rate: {type: float, default: 0.0008}

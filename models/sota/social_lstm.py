@@ -551,28 +551,79 @@ class SocialLSTM(BaseModel):
         )
 
     def postprocess(self, raw_output, model_input):
-        """Translate predicted relative means to world coordinates.
+        """Convert head output to the unified world-coordinate prediction.
 
-        Translation changes only the first two mean channels. Log scales and
-        correlations remain unchanged because covariance is translation
-        invariant.
+        Translation changes trajectory means but leaves covariance unchanged.
+        The prediction head owns the conversion from its raw distribution
+        parameters to explicit covariance matrices.
 
         Args:
             raw_output: Relative bivariate parameters ``[B, N, T, 5]``.
             model_input: Input dictionary containing world anchors.
 
         Returns:
-            Bivariate parameters with world-frame mean channels.
+            Unified prediction dictionary with a single trajectory mode.
         """
-        means = self.prediction_head.position(raw_output)
-        if self.postprocessor is not None:
-            means = self.postprocessor.process(
-                {"pred_traj": means},
-                model_input["last_position"],
-            )["pred_traj"]
-        output = raw_output.clone()
-        output[..., :2] = means
-        return output
+        covariances = self.prediction_head.covariance(raw_output)
+        prediction = {
+            "trajectories": self.prediction_head.position(
+                raw_output
+            ).unsqueeze(-3),
+            "probabilities": None,
+            "covariances": (
+                None
+                if covariances is None
+                else covariances.unsqueeze(-4)
+            ),
+        }
+        if self.postprocessor is None:
+            return prediction
+        return self.postprocessor.process(
+            prediction,
+            model_input["last_position"],
+        )
+
+    def prepare_batch(self, samples):
+        """Normalize a SceneLoader batch or one canonical scene sample.
+
+        Args:
+            samples: A scene-layout batch or one canonical scene sample.
+
+        Returns:
+            A scene-layout batch preserving scene and agent grouping.
+        """
+        if not isinstance(samples, dict):
+            raise TypeError(
+                "SocialLSTM expects a scene-layout batch or one canonical "
+                "sample."
+            )
+        if samples.get("layout") == "scene":
+            return samples
+
+        objects = samples.get("objects")
+        if not isinstance(objects, (list, tuple)):
+            raise TypeError("A canonical sample must contain an objects list.")
+        selected_indices = [
+            index
+            for index, obj in enumerate(objects)
+            if "use_as_past" not in obj or bool(obj["use_as_past"])
+        ]
+        selected_objects = [objects[index] for index in selected_indices]
+        if not selected_objects:
+            raise ValueError("The canonical sample contains no usable objects.")
+
+        sample_id = samples.get("sample_id", samples.get("scenario_id"))
+        return {
+            "layout": "scene",
+            "samples": [samples],
+            "objects": [selected_objects],
+            "selected_indices": [selected_indices],
+            "num_objects": [len(objects)],
+            "num_agents": [len(selected_objects)],
+            "sample_ids": [sample_id],
+            "scenario_ids": [samples.get("scenario_id")],
+            "scene_ids": [samples.get("scene_id")],
+        }
 
     @classmethod
     def _move_to_device(cls, value, device):
@@ -601,25 +652,31 @@ class SocialLSTM(BaseModel):
             )
         return value
 
+    @staticmethod
+    def _flatten_valid_track_ids(track_ids_by_scene, agent_mask):
+        """Select track IDs in flattened valid-agent tensor order."""
+        agent_mask = agent_mask.detach().to(
+            device="cpu",
+            dtype=torch.bool,
+        )
+        track_ids = []
+        for scene_index, scene_track_ids in enumerate(track_ids_by_scene):
+            for agent_index, track_id in enumerate(scene_track_ids):
+                if bool(agent_mask[scene_index, agent_index]):
+                    track_ids.append(track_id)
+        return track_ids
+
     @torch.no_grad()
-    def predict(self, sample):
-        """Predict one loader-selected scene using autoregressive means.
+    def predict(self, samples):
+        """Predict a scene batch or canonical sample autoregressively.
 
         Args:
-            sample: Scene dictionary containing an ``objects`` list.
+            samples: SceneLoader batch or canonical scene sample.
 
         Returns:
-            Public prediction dictionary with mean world trajectories shaped
-            ``[1, N, 1, pred_len, 2]``, unit mode probabilities shaped
-            ``[1, N, 1]``, and ``None`` covariance.
+            Flat CPU prediction dictionary aligned with valid-agent track IDs.
         """
-        if not isinstance(sample, dict):
-            raise TypeError("SocialLSTM.predict expects one scene dictionary.")
-        batch = {
-            "layout": "scene",
-            "objects": [sample.get("objects", [])],
-            "samples": [sample],
-        }
+        batch = self.prepare_batch(samples)
         model_batch = self.preprocess(batch)
         device = next(self.parameters()).device
         model_input = self._move_to_device(
@@ -633,23 +690,28 @@ class SocialLSTM(BaseModel):
         model_input.pop("future_mask", None)
         was_training = self.training
         self.eval()
-        relative_distribution = self.forward(model_input)
-        world_distribution = self.postprocess(
-            relative_distribution,
-            model_input,
-        )
-        self.train(was_training)
+        try:
+            raw_output = self.forward(model_input)
+            output = self.postprocess(raw_output, model_input)
+        finally:
+            self.train(was_training)
 
-        trajectories = self.prediction_head.position(
-            world_distribution
-        ).unsqueeze(-3)
-        probabilities = torch.ones(
-            trajectories.shape[:-2],
-            dtype=trajectories.dtype,
-            device=trajectories.device,
-        )
-        return {
-            "trajectories": trajectories,
-            "probabilities": probabilities,
-            "covariances": None,
+        agent_mask = model_input["agent_mask"]
+        prediction = {
+            "trajectories": output["trajectories"][agent_mask],
+            "probabilities": (
+                None
+                if output["probabilities"] is None
+                else output["probabilities"][agent_mask]
+            ),
+            "covariances": (
+                None
+                if output["covariances"] is None
+                else output["covariances"][agent_mask]
+            ),
+            "track_ids": self._flatten_valid_track_ids(
+                model_batch["metadata"]["track_ids"],
+                agent_mask,
+            ),
         }
+        return self._move_to_device(prediction, torch.device("cpu"))

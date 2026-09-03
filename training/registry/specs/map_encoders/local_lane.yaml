@@ -1,19 +1,18 @@
 component_type: map_encoder
-name: simple_route
-class_path: models.components.map.graph.simple_route_encoder.SimpleRouteEncoder
-description: Encodes K ranked fixed-size target-centered routes into independent map tokens.
+name: local_lane
+class_path: models.components.map.graph.local_lane_encoder.LocalLaneEncoder
+description: Encodes nearby directed lane segments into independent agent-local map tokens.
 
 params:
   embedding_dim: {type: int, default: 32}
-  num_points: {type: int, default: 20}
-  num_routes: {type: int, default: 1}
+  max_segments: {type: int, default: 32}
   hidden_dim: {type: any, default: null}
   num_layers: {type: int, default: 2}
   dropout: {type: float, default: 0.0}
 
 compatibility:
   map:
-    preprocessors: [simple_route]
+    preprocessors: [local_lane]
 
 contracts:
   output: "map_tokens [B,N,K,D], map_mask [B,N,K], map_positions [B,N,K,2]"

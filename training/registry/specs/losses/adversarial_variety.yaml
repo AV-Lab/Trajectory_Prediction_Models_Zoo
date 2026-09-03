@@ -5,7 +5,6 @@ class_path: modules.losses.adversarial_variety_loss.AdversarialVarietyLoss
 description: Randomized adversarial BCE and best-of-K displacement loss for trajectory GANs.
 
 params:
-  best_k: {type: int, default: 1}
   l2_loss_weight: {type: float, default: 1.0}
   positive_label_min: {type: float, default: 0.7}
   positive_label_max: {type: float, default: 1.2}

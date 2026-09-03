@@ -8,6 +8,8 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
+from .caching import MapFeatureCache
+
 
 MAP_LAYER_KEYS = (
     "lanes",
@@ -134,10 +136,13 @@ class BaseMapFeaturePreprocessor(ABC):
         num_points,
         front_radius_m,
         side_back_radius_m,
+        cache_features=False,
     ):
         self.num_points = int(num_points)
         self.front_radius_m = float(front_radius_m)
         self.side_back_radius_m = float(side_back_radius_m)
+        self.cache_features = bool(cache_features)
+        self.feature_cache = MapFeatureCache() if self.cache_features else None
         BaseMapFeaturePreprocessor._validate_parameters(self)
 
         self.crop = MapCropConfig(
@@ -157,12 +162,33 @@ class BaseMapFeaturePreprocessor(ABC):
         if self.num_points <= 0:
             raise ValueError("num_points must be positive.")
 
-    def __call__(self, sample, objects=None):
-        return self.process_sample(sample, objects=objects)
+    def __call__(self, sample, objects=None, **kwargs):
+        return self.process_sample(sample, objects=objects, **kwargs)
 
     @abstractmethod
     def process_sample(self, sample, objects=None):
         pass
+
+    def _get_or_compute_features(
+        self,
+        cache_identity,
+        preprocessor_config,
+        compute,
+    ):
+        """Use the shared cache when enabled and a stable identity is present."""
+        if self.feature_cache is None or cache_identity is None:
+            return compute()
+        return self.feature_cache.get_or_compute(
+            cache_identity,
+            preprocessor_config,
+            compute,
+        )
+
+    def cache_info(self):
+        """Return process-local cache counters."""
+        if self.feature_cache is None:
+            return {"hits": 0, "misses": 0, "writes": 0, "recoveries": 0}
+        return self.feature_cache.info()
 
     def _extract_agents(self, sample, objects=None):
         objects = objects if objects is not None else sample.get("objects", [])
@@ -190,6 +216,11 @@ class BaseMapFeaturePreprocessor(ABC):
         current_state = obj.get("current_state") or {}
         if current_state.get("center") is not None:
             return self._to_xy(current_state.get("center"))
+
+        for key in ("obs_traj", "past_traj"):
+            points = as_xy_array(obj.get(key))
+            if points is not None:
+                return points[-1]
 
         return None
 

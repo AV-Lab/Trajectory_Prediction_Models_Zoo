@@ -11,7 +11,7 @@ contracts:
   output: "always: obs_traj [obs_len,D], obs_disp [obs_len-1,D], obs_mask [obs_len], last_position [D]; when future_traj is provided: future_traj [pred_len,D], future_disp [pred_len,D], future_mask [pred_len]"
 
 compatibility:
-  postprocessors: [position]
+  postprocessors: [position, translation]
 
 metadata:
   allow_extra_params: false

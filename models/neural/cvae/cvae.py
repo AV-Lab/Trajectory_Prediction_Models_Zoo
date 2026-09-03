@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 
 from models.base_model import BaseModel
+from models.components.heads import GMMTrajectoryHead, PointHead
 from models.components.trajectory import LSTMTrajectoryEncoder, MLPDecoder
 from utils.neural import build_mlp
 
@@ -33,8 +34,7 @@ class CVAE(BaseModel):
         future_num_layers,
         dropout,
         latent_dim,
-        num_samples,
-        gmm_num_modes,
+        num_modes,
         min_latent_log_variance,
         max_latent_log_variance,
         decoder_hidden_dim,
@@ -54,8 +54,7 @@ class CVAE(BaseModel):
         self.future_num_layers = int(future_num_layers)
         self.dropout = float(dropout)
         self.latent_dim = int(latent_dim)
-        self.num_samples = int(num_samples)
-        self.gmm_num_modes = int(gmm_num_modes)
+        self.num_modes = int(num_modes)
         self.min_latent_log_variance = float(min_latent_log_variance)
         self.max_latent_log_variance = float(max_latent_log_variance)
         self.trajectory_level_head = bool(
@@ -105,35 +104,34 @@ class CVAE(BaseModel):
                 dropout=self.dropout,
             )
 
-    @property
-    def num_modes(self):
-        """Expose latent sample count through the public prediction API name."""
-        return self.num_samples
-
-    @num_modes.setter
-    def num_modes(self, value):
-        """Set the number of Monte Carlo samples returned during inference."""
-        value = int(value)
-        if value <= 0:
-            raise ValueError("num_modes must be positive.")
-        self.num_samples = value
-
     def set_num_modes(self, num_modes):
-        """Support runtime mode-count selection used by evaluation."""
+        """Set point samples or validate GMM top-mode selection."""
+        num_modes = int(num_modes)
+        if num_modes <= 0:
+            raise ValueError("num_modes must be positive.")
+        if self.trajectory_level_head:
+            if num_modes > self.num_modes:
+                raise ValueError(
+                    f"num_modes={num_modes} exceeds the {self.num_modes} "
+                    "modes learned by the GMM head."
+                )
+            return
         self.num_modes = num_modes
 
     def _validate_parameters(self):
         """Validate the CVAE architecture and composed components."""
         if self.prediction_head is None:
             raise ValueError("CVAE requires a prediction_head.")
+        if not isinstance(self.prediction_head, (PointHead, GMMTrajectoryHead)):
+            raise TypeError("CVAE supports only point and GMM heads.")
         if self.trajectory_level_head:
             if self.input_dim != 2:
                 raise ValueError("GMM head requires CVAE input_dim=2.")
             if int(self.prediction_head.pred_len) != self.pred_len:
                 raise ValueError("GMM head pred_len must match CVAE pred_len.")
-            if int(self.prediction_head.num_modes) != self.gmm_num_modes:
+            if int(self.prediction_head.num_modes) != self.num_modes:
                 raise ValueError(
-                    "GMM head num_modes must match CVAE gmm_num_modes."
+                    "GMM head num_modes must match CVAE num_modes."
                 )
         else:
             if not callable(getattr(self.prediction_head, "position", None)):
@@ -156,12 +154,9 @@ class CVAE(BaseModel):
             )
         if (
             self.latent_dim <= 0
-            or self.num_samples <= 0
-            or self.gmm_num_modes <= 0
+            or self.num_modes <= 0
         ):
-            raise ValueError(
-                "latent_dim, num_samples, and gmm_num_modes must be positive."
-            )
+            raise ValueError("latent_dim and num_modes must be positive.")
         if not 0.0 <= self.dropout < 1.0:
             raise ValueError("dropout must be in [0, 1).")
         if self.min_latent_log_variance > self.max_latent_log_variance:
@@ -432,14 +427,15 @@ class CVAE(BaseModel):
 
     def _sample_prior(self, prior_mean, prior_log_variance):
         """Return the prior mean followed by independent prior samples."""
+        sample_count = 1 if self.trajectory_level_head else self.num_modes
         mean = prior_mean.unsqueeze(1)
-        if self.num_samples == 1:
+        if sample_count == 1:
             return mean
         samples = self._sample_latent(
-            prior_mean.unsqueeze(1).expand(-1, self.num_samples - 1, -1),
+            prior_mean.unsqueeze(1).expand(-1, sample_count - 1, -1),
             prior_log_variance.unsqueeze(1).expand(
                 -1,
-                self.num_samples - 1,
+                sample_count - 1,
                 -1,
             ),
         )
@@ -447,9 +443,10 @@ class CVAE(BaseModel):
 
     def _decode_prior_samples(self, condition, latent_samples):
         """Decode every prior sample for every input trajectory."""
+        sample_count = latent_samples.size(1)
         conditions = condition.unsqueeze(1).expand(
             -1,
-            self.num_samples,
+            sample_count,
             -1,
         )
         return self._decode(conditions, latent_samples)
@@ -469,30 +466,16 @@ class CVAE(BaseModel):
         }
 
     def _prediction_from_prior_raw(self, raw):
-        """Marginalize sampled prior latents into prediction modes."""
+        """Convert point samples or one latent-conditioned GMM to modes."""
         if not self.trajectory_level_head:
             return self._prediction_from_raw(raw, probabilities=None)
 
-        means = raw["mode_means"]
-        covariances = raw["mode_covariances"]
-        probabilities = raw["mode_probabilities"] / self.num_samples
-        batch_size = means.size(0)
-        total_modes = self.num_samples * self.gmm_num_modes
+        if raw["mode_means"].size(1) != 1:
+            raise ValueError("CVAE GMM inference expects one prior latent.")
         return {
-            "trajectories": means.reshape(
-                batch_size,
-                total_modes,
-                self.pred_len,
-                self.input_dim,
-            ),
-            "probabilities": probabilities.reshape(batch_size, total_modes),
-            "covariances": covariances.reshape(
-                batch_size,
-                total_modes,
-                self.pred_len,
-                self.input_dim,
-                self.input_dim,
-            ),
+            "trajectories": raw["mode_means"].squeeze(1),
+            "probabilities": raw["mode_probabilities"].squeeze(1),
+            "covariances": raw["mode_covariances"].squeeze(1),
         }
 
     def postprocess(self, raw_output, model_input):

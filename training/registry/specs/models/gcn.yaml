@@ -16,17 +16,17 @@ params:
 
 contracts:
   training_input: "scene-layout batch with selected agent histories"
-  inference_input: "one raw scene dictionary containing objects"
-  output: "single trajectory tensor or K point trajectories with confidences"
+  inference_input: "one canonical scene dictionary or a scene-layout batch"
+  output: "flattened valid-agent trajectories, optional head covariance, aligned track IDs, and learned probabilities only for multimodal point output"
 
 compatibility:
   trainers: [gradient]
   dataloaders: [scene]
-  preprocessors: [displacement]
+  preprocessors: [displacement, relative_position]
   trajectory_encoders: [lstm, mlp]
   heads: [point, gaussian, bivariate_gaussian]
   losses: [mse, multimodal_min_k, nll, bivariate_nll]
-  postprocessors: [position]
+  postprocessors: [position, translation]
   map: {preprocessors: [], encoders: []}
   interaction:
     preprocessors: [topological_graph]

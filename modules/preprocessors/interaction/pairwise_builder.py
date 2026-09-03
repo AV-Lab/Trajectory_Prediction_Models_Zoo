@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 from dataclasses import dataclass
+from typing import Optional
 
 import torch
 import torch.nn as nn
@@ -14,8 +15,8 @@ class PairwiseNeighbors:
     neighbor_mask: torch.Tensor
     distances: torch.Tensor
     relative_positions: torch.Tensor
-    relative_displacements: torch.Tensor | None
-    neighbor_displacements: torch.Tensor | None
+    relative_displacements: Optional[torch.Tensor]
+    neighbor_displacements: Optional[torch.Tensor]
     pair_mask: torch.Tensor
     num_agents: int
     max_neighbors: int

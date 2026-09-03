@@ -168,6 +168,7 @@ class TrajectronPlusPlus(BaseModel):
             pred_len=self.pred_len,
             dt=self.dt,
             angular_epsilon=self.angular_epsilon,
+            covariance_epsilon=self.covariance_epsilon,
         )
 
     def _validate_parameters(self):

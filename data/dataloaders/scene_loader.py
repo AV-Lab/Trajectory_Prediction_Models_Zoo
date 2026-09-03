@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import hashlib
+import json
+import re
+from pathlib import Path
+
 from torch.utils.data import DataLoader
 
 from data.sensors.sensor_io import load_sensors_data
@@ -44,6 +49,7 @@ class SceneLoader(DataLoader):
         """
         self.include_context_agents = bool(include_context_agents)
         self.load_sensors = bool(load_sensors)
+        self.cache_namespace = self._dataset_cache_namespace(dataset)
         super().__init__(
             dataset,
             batch_size=batch_size,
@@ -51,6 +57,69 @@ class SceneLoader(DataLoader):
             num_workers=num_workers,
             collate_fn=self._collate_fn,
         )
+
+    @staticmethod
+    def _dataset_cache_namespace(dataset):
+        """Build a stable namespace without making the loader own caching."""
+        source = dataset
+        visited = set()
+        while (
+            getattr(source, "dataset", None) is not None
+            and id(source) not in visited
+        ):
+            visited.add(id(source))
+            source = source.dataset
+
+        root = getattr(source, "root", None)
+        split = getattr(source, "split", None)
+        if root is None or split is None:
+            return None
+
+        root = Path(root).expanduser().resolve()
+        source_path = root / f"{split}.pkl"
+        source_state = None
+        if source_path.is_file():
+            stat = source_path.stat()
+            source_state = {
+                "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+            }
+        dataset_name = getattr(
+            source,
+            "dataset_name",
+            source.__class__.__name__,
+        )
+        sequence_config = {
+            name: getattr(source, name, None)
+            for name in (
+                "obs_len",
+                "pred_len",
+                "min_obs_len",
+                "min_pred_len",
+                "sliding_window",
+                "native_fps",
+                "sample_fps",
+            )
+        }
+        payload = {
+            "dataset_class": source.__class__.__qualname__,
+            "dataset_name": str(dataset_name),
+            "root": str(root),
+            "split": str(split),
+            "source_state": source_state,
+            "sequence_config": sequence_config,
+        }
+        digest = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
+                "utf-8"
+            )
+        ).hexdigest()[:16]
+        label = re.sub(
+            r"[^A-Za-z0-9_.-]+",
+            "-",
+            f"{dataset_name}-{split}",
+        ).strip("-._")
+        return f"{label or 'dataset'}-{digest}"
 
     def _collate_fn(self, samples):
         """Load optional sensors and arrange complete scene samples.
@@ -103,6 +172,7 @@ class SceneLoader(DataLoader):
         """
         return {
             "samples": samples,
+            "cache_namespace": self.cache_namespace,
             "sample_ids": [
                 self._sample_id(sample, batch_index)
                 for batch_index, sample in enumerate(samples)

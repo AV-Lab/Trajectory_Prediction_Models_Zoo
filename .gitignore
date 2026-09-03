@@ -36,7 +36,7 @@ wandb/
 # Converted datasets and large raw dataset files
 convert/**/converted/
 data/raw/
-data/cache/
+cache/
 *.pkl
 *.tfrecord
 *.parquet

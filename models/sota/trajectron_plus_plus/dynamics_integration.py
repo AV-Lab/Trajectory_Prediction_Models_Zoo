@@ -21,6 +21,7 @@ class TrajectronDynamicsIntegrator(nn.Module):
         pred_len,
         dt,
         angular_epsilon,
+        covariance_epsilon,
     ):
         """Initialize dynamics parameters and learned heading correction.
 
@@ -29,6 +30,8 @@ class TrajectronDynamicsIntegrator(nn.Module):
             pred_len: Number of future integration steps.
             dt: Dataset timestep in seconds.
             angular_epsilon: Near-zero angular-rate threshold.
+            covariance_epsilon: Positive diagonal regularizer applied to
+                integrated position covariances.
 
         Returns:
             None.
@@ -38,6 +41,7 @@ class TrajectronDynamicsIntegrator(nn.Module):
         self.pred_len = int(pred_len)
         self.dt = float(dt)
         self.angular_epsilon = float(angular_epsilon)
+        self.covariance_epsilon = float(covariance_epsilon)
         self._validate_parameters()
         self.heading_correction = nn.Linear(self.condition_dim + 1, 1)
 
@@ -52,8 +56,33 @@ class TrajectronDynamicsIntegrator(nn.Module):
         """
         if self.condition_dim <= 0 or self.pred_len <= 0:
             raise ValueError("Trajectron dynamics dimensions must be positive.")
-        if self.dt <= 0.0 or self.angular_epsilon <= 0.0:
-            raise ValueError("dt and angular_epsilon must be positive.")
+        if (
+            self.dt <= 0.0
+            or self.angular_epsilon <= 0.0
+            or self.covariance_epsilon <= 0.0
+        ):
+            raise ValueError(
+                "dt, angular_epsilon, and covariance_epsilon must be positive."
+            )
+
+    def _stabilize_position_covariance(self, covariance):
+        """Return symmetric, strictly positive-definite 2D covariances."""
+        covariance = 0.5 * (covariance + covariance.transpose(-1, -2))
+        diagonal_scale = torch.diagonal(
+            covariance,
+            dim1=-2,
+            dim2=-1,
+        ).abs().amax(dim=-1).clamp_min(1.0)
+        identity = torch.eye(
+            2,
+            dtype=covariance.dtype,
+            device=covariance.device,
+        )
+        return covariance + (
+            self.covariance_epsilon
+            * diagonal_scale.unsqueeze(-1).unsqueeze(-1)
+            * identity
+        )
 
     def integrate_single(self, controls, covariance):
         """Integrate velocity distributions using single-integrator dynamics.
@@ -83,7 +112,9 @@ class TrajectronDynamicsIntegrator(nn.Module):
                 position_covariance + covariance[..., step, :, :] * self.dt**2
             )
             means.append(position)
-            covariances.append(position_covariance)
+            covariances.append(
+                self._stabilize_position_covariance(position_covariance)
+            )
         return torch.stack(means, dim=-2), torch.stack(covariances, dim=-3)
 
     def integrate_unicycle(self, controls, covariance, condition, states):
@@ -154,7 +185,11 @@ class TrajectronDynamicsIntegrator(nn.Module):
                 self.angular_epsilon,
             )
             means.append(state[..., :2])
-            covariances.append(state_covariance[..., :2, :2])
+            covariances.append(
+                self._stabilize_position_covariance(
+                    state_covariance[..., :2, :2]
+                )
+            )
         return torch.stack(means, dim=-2), torch.stack(covariances, dim=-3)
 
     def forward(self, controls, covariance, condition, states, agent_types):

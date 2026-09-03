@@ -17,8 +17,10 @@ class ContextLSTM(BaseModel):
 
     A registered trajectory encoder processes every valid agent history. Map
     and interaction branches may be configured independently, together, or
-    omitted. Available context vectors are concatenated with motion and fused
-    before direct decoding over the complete future horizon.
+    omitted. Each available context vector contributes through an independently
+    gated residual branch before direct decoding over the complete future
+    horizon. With no context configured, the motion state reaches the decoder
+    unchanged.
 
     Displacement preprocessing pairs with position postprocessing; relative
     position preprocessing pairs with translation postprocessing. Point,
@@ -122,13 +124,13 @@ class ContextLSTM(BaseModel):
         self.map_key = (
             None if self.map_dim == 0 else nn.Linear(self.map_dim + 2, self.map_dim)
         )
-        self.context_fusion = nn.Sequential(
-            nn.Linear(
-                self.hidden_dim + self.map_dim + self.interaction_dim,
-                self.hidden_dim,
-            ),
-            nn.ReLU(),
+        self.map_context_projection, self.map_context_gate = (
+            self._build_context_residual(self.map_dim)
         )
+        (
+            self.interaction_context_projection,
+            self.interaction_context_gate,
+        ) = self._build_context_residual(self.interaction_dim)
 
         self.decoder = MLPDecoder(
             input_dim=self.hidden_dim,
@@ -195,37 +197,50 @@ class ContextLSTM(BaseModel):
         """
         if self.map_encoder is None:
             return
-        map_num_points = getattr(self.map_encoder, "num_points", None)
-        preprocessor_num_points = getattr(
-            self.map_preprocessor,
-            "num_points",
-            None,
-        )
-        if (
-            map_num_points is not None
-            and preprocessor_num_points is not None
-            and int(map_num_points) != int(preprocessor_num_points)
-        ):
-            raise ValueError(
-                "map_encoder.num_points must match "
-                "map_preprocessor.num_points."
+        for parameter in ("num_points", "num_routes", "max_segments"):
+            encoder_value = getattr(self.map_encoder, parameter, None)
+            preprocessor_value = getattr(
+                self.map_preprocessor,
+                parameter,
+                None,
             )
+            if (
+                encoder_value is not None
+                and preprocessor_value is not None
+                and int(encoder_value) != int(preprocessor_value)
+            ):
+                raise ValueError(
+                    f"map_encoder.{parameter} must match "
+                    f"map_preprocessor.{parameter}."
+                )
 
-        map_num_routes = getattr(self.map_encoder, "num_routes", None)
-        preprocessor_num_routes = getattr(
-            self.map_preprocessor,
-            "num_routes",
-            None,
+    def _build_context_residual(self, context_dim):
+        """Build a near-zero gated residual branch for one context family.
+
+        Args:
+            context_dim: Width of the context vector, or zero when disabled.
+
+        Returns:
+            The residual projection and gate modules, or ``(None, None)``.
+        """
+        if context_dim == 0:
+            return None, None
+        joint_dim = self.hidden_dim + context_dim
+        projection = nn.Sequential(
+            nn.Linear(joint_dim, self.hidden_dim),
+            nn.ReLU(),
+            nn.Linear(self.hidden_dim, self.hidden_dim),
         )
-        if (
-            map_num_routes is not None
-            and preprocessor_num_routes is not None
-            and int(map_num_routes) != int(preprocessor_num_routes)
-        ):
-            raise ValueError(
-                "map_encoder.num_routes must match "
-                "map_preprocessor.num_routes."
-            )
+        gate = nn.Linear(joint_dim, self.hidden_dim)
+        nn.init.zeros_(gate.weight)
+        nn.init.constant_(gate.bias, -4.0)
+        return projection, gate
+
+    @staticmethod
+    def _context_update(motion_hidden, context, projection, gate):
+        """Compute one gated residual update from motion and context."""
+        joint = torch.cat([motion_hidden, context], dim=-1)
+        return torch.sigmoid(gate(joint)) * projection(joint)
 
     def prepare_batch(self, samples):
         """Normalize a SceneLoader batch or one canonical scene sample.
@@ -308,7 +323,7 @@ class ContextLSTM(BaseModel):
         map_features = (
             None
             if self.map_preprocessor is None
-            else self._prepare_map_features(scenes, samples, max_agents)
+            else self._prepare_map_features(scenes, batch, max_agents)
         )
         num_agents = [len(objects) for objects in scenes]
         interaction_features = self._prepare_interaction_features(
@@ -563,17 +578,19 @@ class ContextLSTM(BaseModel):
             batched[key] = output
         return batched
 
-    def _prepare_map_features(self, scenes, samples, max_agents):
+    def _prepare_map_features(self, scenes, batch, max_agents):
         """Build and batch map features for all selected agents.
 
         Args:
             scenes: Filtered object lists, one list per scene.
-            samples: Raw scene samples containing map information.
+            batch: Scene batch containing raw samples and stable identities.
             max_agents: Size of the padded agent dimension.
 
         Returns:
             A dictionary of batched map tensors consumed by ``map_encoder``.
         """
+        samples = batch.get("samples", [])
+        namespace = batch.get("cache_namespace")
         per_scene = []
         for scene_index, objects in enumerate(scenes):
             sample = (
@@ -581,9 +598,26 @@ class ContextLSTM(BaseModel):
                 if scene_index < len(samples)
                 else {}
             )
+            stable_sample_id = (
+                sample.get("sample_id") if isinstance(sample, dict) else None
+            )
+            track_ids = [obj.get("track_id") for obj in objects]
+            cache_identity = None
+            if (
+                namespace is not None
+                and stable_sample_id is not None
+                and all(track_id is not None for track_id in track_ids)
+            ):
+                cache_identity = {
+                    "namespace": namespace,
+                    "sample_id": stable_sample_id,
+                    "scene_id": sample.get("scene_id"),
+                    "track_ids": track_ids,
+                }
             features = self.map_preprocessor.process_sample(
                 sample if isinstance(sample, dict) else {},
                 objects=objects,
+                cache_identity=cache_identity,
             )
             tensor_features = {
                 key: value
@@ -789,18 +823,26 @@ class ContextLSTM(BaseModel):
             motion_hidden,
             inputs,
         )
-        contexts = [motion_hidden]
+        fused = motion_hidden
         if map_context is not None:
-            contexts.append(map_context)
+            fused = fused + self._context_update(
+                motion_hidden,
+                map_context,
+                self.map_context_projection,
+                self.map_context_gate,
+            )
         interaction_context = self._encode_interaction(
             inputs,
             batch_size,
             num_agents,
         )
         if interaction_context is not None:
-            contexts.append(interaction_context)
-
-        fused = self.context_fusion(torch.cat(contexts, dim=-1))
+            fused = fused + self._context_update(
+                motion_hidden,
+                interaction_context,
+                self.interaction_context_projection,
+                self.interaction_context_gate,
+            )
         agent_mask = inputs["agent_mask"]
         fused = fused * agent_mask.to(
             device=fused.device,

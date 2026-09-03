@@ -4,9 +4,9 @@
 from .base import MapEncoder, PolylineMLPEncoder
 from .desire_raster_map_encoder import DESIRERasterMapEncoder
 from .graph import (
+    LocalLaneEncoder,
     LocalSubgraph,
     LocalSubgraphLayer,
-    SimpleRouteEncoder,
     VectorMapEncoder,
 )
 from .matf_raster_map_encoder import MATFRasterMapEncoder
@@ -16,10 +16,10 @@ __all__ = [
     "MapEncoder",
     "DESIRERasterMapEncoder",
     "PolylineMLPEncoder",
+    "LocalLaneEncoder",
     "LocalSubgraph",
     "LocalSubgraphLayer",
     "MATFRasterMapEncoder",
     "TrajectronRasterMapEncoder",
-    "SimpleRouteEncoder",
     "VectorMapEncoder",
 ]

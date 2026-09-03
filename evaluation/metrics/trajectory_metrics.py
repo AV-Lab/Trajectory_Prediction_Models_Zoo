@@ -50,7 +50,7 @@ def minimum_final_displacement_modes(fde_by_mode):
 
 
 def hit_indicators(final_errors, thresholds=HIT_THRESHOLDS):
-    """Return final-displacement hits ``[N,M]`` at metre thresholds."""
+    """Mark valid GT trajectories whose selected FDE meets each threshold."""
     return final_errors.unsqueeze(-1) <= final_errors.new_tensor(thresholds)
 
 
@@ -280,6 +280,8 @@ class TrajectoryMetricsAccumulator:
             values["fde"] = self._value(stats["fde_sum"] / num_tracks)
             values["hit_rate"] = {
                 f"{threshold:g}m": self._value(
+                    # One hit per qualifying valid GT trajectory, divided by
+                    # the total number of valid GT trajectories.
                     stats["hit_counts"][index].to(torch.float64) / num_tracks
                 )
                 for index, threshold in enumerate(HIT_THRESHOLDS)

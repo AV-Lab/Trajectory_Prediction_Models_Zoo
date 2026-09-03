@@ -13,28 +13,28 @@ params:
   num_layers: {type: int, default: 2}
   dropout: {type: float, default: 0.0}
   latent_dim: {type: int, default: 16}
-  num_modes: {type: int, default: 6}
+  num_modes: {type: int, default: 3}
   min_latent_log_variance: {type: float, default: -10.0}
   max_latent_log_variance: {type: float, default: 10.0}
   decoder_hidden_dim: {type: any, default: null}
   decoder_num_layers: {type: int, default: 2}
 
 contracts:
-  training_input: "world-axis scene-layout trajectories with independently optional map and interaction features"
+  training_input: "scene-layout trajectories in the selected representation with independently optional map and interaction features"
   inference_input: "one raw scene sample containing objects and optional map_data"
-  output: "reconstruction and latent distributions during training; prior-sampled trajectories [B,N,K,pred_len,2] during inference"
+  output: "point latent samples without probabilities, or learned GMM components with probabilities and covariance"
 
 compatibility:
   trainers: [gradient]
   dataloaders: [scene]
-  preprocessors: [displacement]
+  preprocessors: [displacement, relative_position]
   trajectory_encoders: [lstm, mlp]
-  postprocessors: [position]
-  heads: [point, gaussian, bivariate_gaussian]
+  postprocessors: [position, translation]
+  heads: [point, gmm]
   losses: [weighted_sum]
   map:
-    preprocessors: [simple_route, vector_map]
-    encoders: [simple_route, vector_map]
+    preprocessors: [local_lane, vector_map]
+    encoders: [local_lane, vector_map]
   interaction:
     preprocessors: [occupancy_grid, directional_grid, pairwise_neighbors]
     encoders: [occupancy_grid, directional_grid, nearest_neighbor_pooling]
@@ -49,14 +49,16 @@ metadata:
     point:
       - {name: mse, key: reconstruction, weight: 1.0}
       - {name: kl_divergence, key: latent, weight: 0.1}
-    gaussian:
-      - {name: nll, key: reconstruction, weight: 1.0}
-      - {name: kl_divergence, key: latent, weight: 0.1}
-    bivariate_gaussian:
-      - {name: bivariate_nll, key: reconstruction, weight: 1.0}
+    gmm:
+      - {name: gmm_nll, key: reconstruction, weight: 1.0}
       - {name: kl_divergence, key: latent, weight: 0.1}
   composition:
-    head: {constructor_arg: prediction_head, input_dim_from: hidden_dim}
+    head:
+      constructor_arg: prediction_head
+      input_dim_from: hidden_dim
+      params_from:
+        pred_len: pred_len
+        num_modes: num_modes
     components:
       trajectory_encoder: trajectory_encoder
       preprocessor: preprocessor

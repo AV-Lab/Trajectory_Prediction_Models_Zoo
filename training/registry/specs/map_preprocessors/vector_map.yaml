@@ -12,10 +12,12 @@ params:
   side_back_radius_m: {type: float, default: 30.0}
   include_agent_polylines: {type: bool, default: false}
   rotate_to_target_heading: {type: bool, default: false}
+  cache_features: {type: bool, default: true}
 
 contracts:
   input:
     map_data: vector_layers
+    cache_identity: "optional stable dataset, sample, and ordered-agent identity"
   output:
     keys: [map_vectors, vector_mask, polyline_mask, polyline_types, map_positions]
     shapes:

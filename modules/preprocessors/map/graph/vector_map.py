@@ -47,6 +47,7 @@ class VectorMapPreprocessor(BaseMapFeaturePreprocessor):
         side_back_radius_m,
         include_agent_polylines,
         rotate_to_target_heading,
+        cache_features=True,
     ):
         # BaseMapFeaturePreprocessor requires num_points, but VectorNet uses a
         # maximum vector count plus a spatial sampling interval instead.
@@ -54,6 +55,7 @@ class VectorMapPreprocessor(BaseMapFeaturePreprocessor):
             num_points=int(max_vectors) + 1,
             front_radius_m=front_radius_m,
             side_back_radius_m=side_back_radius_m,
+            cache_features=cache_features,
         )
 
         self.max_vectors = int(max_vectors)
@@ -100,10 +102,8 @@ class VectorMapPreprocessor(BaseMapFeaturePreprocessor):
         include_agent_polylines=None,
         rotate_to_target_heading=None,
         max_agent_vectors=None,
+        cache_identity=None,
     ):
-        objects = objects if objects is not None else sample.get("objects", [])
-        agents = self._extract_agents(sample, objects=objects)
-        num_agents = len(agents)
         include_agents = (
             self.include_agent_polylines
             if include_agent_polylines is None
@@ -114,6 +114,44 @@ class VectorMapPreprocessor(BaseMapFeaturePreprocessor):
             if rotate_to_target_heading is None
             else bool(rotate_to_target_heading)
         )
+        config = {
+            "name": "vector_map",
+            "implementation_version": 1,
+            "max_vectors": self.max_vectors,
+            "max_polylines": self.max_polylines,
+            "vector_spacing_m": self.vector_spacing_m,
+            "front_radius_m": self.front_radius_m,
+            "side_back_radius_m": self.side_back_radius_m,
+            "include_agent_polylines": include_agents,
+            "rotate_to_target_heading": rotate_to_heading,
+            "max_agent_vectors": max_agent_vectors,
+            "map_layer_keys": self.layer_names,
+            "canonical_agent_classes": tuple(CANONICAL_CLASSES),
+        }
+        return self._get_or_compute_features(
+            cache_identity,
+            config,
+            lambda: self._compute_sample(
+                sample,
+                objects,
+                include_agents,
+                rotate_to_heading,
+                max_agent_vectors,
+            ),
+        )
+
+    def _compute_sample(
+        self,
+        sample,
+        objects,
+        include_agents,
+        rotate_to_heading,
+        max_agent_vectors,
+    ):
+        """Compute vector-map features without consulting the cache."""
+        objects = objects if objects is not None else sample.get("objects", [])
+        agents = self._extract_agents(sample, objects=objects)
+        num_agents = len(agents)
 
         map_vectors = torch.zeros(
             num_agents,
