@@ -36,7 +36,7 @@ params:
 
 contracts:
   training_input: "scene trajectories with a typed directed graph and optional semantic raster map"
-  inference_input: "one raw scene with objects and optional map_data"
+  inference_input: "a scene-layout batch or one raw scene with objects and optional map_data"
   output: "official full-mixture deterministic mode plus ranked latent trajectory distributions"
 
 compatibility:

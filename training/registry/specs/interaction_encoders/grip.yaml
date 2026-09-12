@@ -14,7 +14,7 @@ params:
   normalization_epsilon: {type: float, default: 0.001}
 
 contracts:
-  input: "velocity histories [B,N,T,2], dense direct adjacency [B,N,N], agent_mask [B,N], and model max_hop"
+  input: "displacement histories [B,N,T,2], dense direct adjacency [B,N,N], agent_mask [B,N], and model max_hop"
   output: "spatiotemporal graph features [B,N,T,embedding_dim]"
 
 compatibility:

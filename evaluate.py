@@ -94,8 +94,41 @@ def _dataloader_from_predictor(predictor):
     return dataloader_name, {}
 
 
+def _checkpoint_load_map(predictor):
+    """Read the map-loading contract stored in a checkpoint configuration.
+
+    All configured splits must explicitly contain the same ``load_map`` value.
+    Missing or inconsistent values are configuration errors; silently falling
+    back to the dataset default would change the trained model's input contract.
+    """
+    datasets = predictor.config.get("datasets")
+    if not isinstance(datasets, dict) or not datasets:
+        raise ValueError(
+            "Checkpoint configuration does not contain dataset definitions."
+        )
+
+    split_flags = {}
+    for split, config in datasets.items():
+        params = config.get("params") if isinstance(config, dict) else None
+        if not isinstance(params, dict) or "load_map" not in params:
+            raise ValueError(
+                "Checkpoint dataset {!r} does not explicitly define "
+                "load_map.".format(split)
+            )
+        split_flags[split] = bool(params["load_map"])
+
+    unique_flags = set(split_flags.values())
+    if len(unique_flags) != 1:
+        raise ValueError(
+            "Checkpoint contains inconsistent load_map values across splits: "
+            "{}".format(split_flags)
+        )
+    return unique_flags.pop()
+
+
 def _build_dataset(args, predictor, obs_len, pred_len, min_obs_len, min_pred_len):
     """Build the evaluation dataset from runtime arguments."""
+    dataset_spec = fetch_component("dataset", args.dataset)
     params = coerce_component_params("dataset", args.dataset, {})
     params.update({
         "root": str(args.data_path),
@@ -108,9 +141,21 @@ def _build_dataset(args, predictor, obs_len, pred_len, min_obs_len, min_pred_len
         params["min_obs_len"] = min_obs_len
     if min_pred_len is not None:
         params["min_pred_len"] = min_pred_len
-    if "load_map" in params:
-        params["load_map"] = getattr(predictor.model, "map_preprocessor", None) is not None
-    if "sample_fraction" in params:
+    if "load_map" in dataset_spec.params and args.checkpoint_path is not None:
+        params["load_map"] = _checkpoint_load_map(predictor)
+        model_uses_map = (
+            getattr(predictor.model, "map_preprocessor", None) is not None
+        )
+        if params["load_map"] != model_uses_map:
+            raise ValueError(
+                "Checkpoint dataset load_map={} conflicts with model "
+                "map_preprocessor={}.".format(
+                    params["load_map"],
+                    type(predictor.model.map_preprocessor).__name__
+                    if model_uses_map else None,
+                )
+            )
+    if "sample_fraction" in dataset_spec.params:
         params["sample_fraction"] = args.sample_fraction
 
     config = resolve_component_config(
@@ -192,7 +237,53 @@ def print_metrics_summary(results):
             formatted,
             primary_prefix.strip() or "Single-mode",
         )
+    min_prefix = "scene-min" if results.get("multimodal_selection") == "scene_joint" else "min"
+    categories = results.get("by_category") or {}
+    _print_trajectory_breakdown("By category", categories, formatted, min_prefix)
+    _print_trajectory_breakdown(
+        "By trajectory tag", results.get("by_motion_type"), formatted, min_prefix,
+    )
+    for category, metrics in sorted(categories.items()):
+        _print_trajectory_breakdown(
+            f"Trajectory tags within {category}", metrics.get("by_motion_type"),
+            formatted, min_prefix,
+        )
     print(f"  saved:    {results['metrics_path']}")
+
+
+def _print_trajectory_breakdown(title, groups, formatted, min_prefix):
+    """Display already-computed category/tag metrics without regrouping tracks."""
+    if not groups:
+        return
+    thresholds = list(dict.fromkeys(
+        threshold for metrics in groups.values()
+        for threshold in (metrics.get("hit_rate") or {})
+    ))
+    multimodal = any(metrics.get("num_multimodal_tracks", 0) for metrics in groups.values())
+    header = ["Group", "Tracks", "ADE", "FDE"]
+    if multimodal:
+        header += [f"{min_prefix}ADE", f"{min_prefix}FDE"]
+    header += [f"HR@{threshold}" for threshold in thresholds]
+    rows = [header]
+    for label, metrics in sorted(groups.items()):
+        row = [label, str(metrics["num_tracks"]),
+               formatted(metrics.get("ade")), formatted(metrics.get("fde"))]
+        if multimodal:
+            row += [formatted(metrics.get("min_ade")), formatted(metrics.get("min_fde"))]
+        rates = metrics.get("hit_rate") or {}
+        row += [
+            "n/a" if rates.get(threshold) is None else f"{100.0 * rates[threshold]:.2f}%"
+            for threshold in thresholds
+        ]
+        rows.append(row)
+    widths = [max(len(value) for value in column) for column in zip(*rows)]
+    print(f"\n{title}")
+    for row in rows:
+        print("  " + "  ".join(
+            value.ljust(width) if index == 0 else value.rjust(width)
+            for index, (value, width) in enumerate(zip(row, widths))
+        ))
+    print()
 
 
 def _print_calibration_summary(calibration, prefix, formatted):
@@ -302,6 +393,11 @@ def main(argv=None):
         dataloader,
         pred_len,
         sample_fps=sample_fps,
+        # SDD and converted EMT use image coordinates, not metric trajectories.
+        distance_unit=(
+            "pixels" if str(getattr(dataset, "dataset_name", args.dataset)).lower()
+            in {"sdd", "emt"} else "meters"
+        ),
     )
     results.update({
         "model": predictor.config["model"]["name"],

@@ -4,6 +4,7 @@
 
 import torch
 
+from training.map_cache import TrainingMapCache
 from training.registry import build_component, build_model, build_trainer
 
 
@@ -100,12 +101,18 @@ class TrainingPipeline:
             raise TypeError("TrainingPipeline config must be a dictionary.")
 
         trainer_name = config["trainer"]["name"]
+        sampling_config = config.get("sampling")
+        if sampling_config is not None:
+            from training.config import validate_sampling_config
+            validate_sampling_config(config)
 
         print("[train] building train dataset", flush=True)
         train_dataset = build_component(
             "dataset",
             config["datasets"]["train"],
         )
+        if sampling_config is not None and not train_dataset.has_future:
+            raise ValueError("Track sampling requires training data with future ground truth.")
         print(
             f"[train] train dataset samples={len(train_dataset)}",
             flush=True,
@@ -126,12 +133,44 @@ class TrainingPipeline:
             f"loader={config['dataloader']['name']}",
             flush=True,
         )
+        sampler_kwargs = {}
+        if sampling_config is not None:
+            # Sampling is a training concern: neither model construction nor
+            # evaluation needs the clusterer file or this in-memory ID index.
+            from training.config import resolve_dataset_sample_fps
+            from training.registry import fetch_component
+            from training.sampling import prepare_track_sampler
+
+            assignment_loader = build_component(
+                "dataloader", config["dataloader"], dataset=train_dataset,
+                shuffle=False, require_stable_ids=True,
+            )
+            dataset_config = config["datasets"]["train"]
+            dataset_params = dataset_config["params"]
+            sample_fps = resolve_dataset_sample_fps(
+                fetch_component("dataset", dataset_config["name"]), dataset_params,
+            )
+            # DataLoader draws a worker seed even with shuffle=False. The
+            # assignment pass must not change the later model initialization.
+            with torch.random.fork_rng(devices=[]):
+                sampler, summary = prepare_track_sampler(
+                    assignment_loader, sampling_config,
+                    obs_len=dataset_params["obs_len"], pred_len=dataset_params["pred_len"],
+                    sample_fps=sample_fps,
+                )
+            sampling_config.update(summary)
+            sampler_kwargs["track_sampler"] = sampler
+            del assignment_loader
+
         train_loader = build_component(
             "dataloader",
             config["dataloader"],
             dataset=train_dataset,
             shuffle=trainer_name != "offline",
+            **sampler_kwargs,
         )
+        if sampler_kwargs:
+            print(f"[sampling] training batches per epoch={len(train_loader)}", flush=True)
         val_loader = None
         if val_dataset is not None:
             val_loader = build_component(
@@ -173,4 +212,5 @@ class TrainingPipeline:
             The value returned by the selected trainer's ``fit()`` method.
         """
         print("[train] starting training", flush=True)
-        return self.trainer.fit(self.train_loader, self.val_loader)
+        with TrainingMapCache(self.model):
+            return self.trainer.fit(self.train_loader, self.val_loader)

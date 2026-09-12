@@ -2,7 +2,7 @@ component_type: model
 name: grip_plus_plus
 aliases: [grip++]
 class_path: models.sota.GRIPPlusPlus
-description: Official-code-aligned GRIP++ dense graph-temporal encoder with an averaged GRU velocity ensemble.
+description: Official-code-aligned GRIP++ graph-temporal encoder with a point or moment-matched bivariate GRU ensemble.
 
 params:
   obs_len: {type: int, required: true}
@@ -19,16 +19,16 @@ params:
 
 contracts:
   training_input: "scene-layout batch with selected agent trajectories"
-  inference_input: "one raw scene dictionary containing objects"
-  output: "one deterministic point trajectory for every valid agent"
+  inference_input: "a scene-layout batch or one raw scene dictionary containing objects"
+  output: "one point or bivariate trajectory and aligned track ID for every valid agent"
 
 compatibility:
   trainers: [gradient]
   dataloaders: [scene]
   preprocessors: [displacement]
   postprocessors: [position]
-  heads: [point]
-  losses: [mae]
+  heads: [point, bivariate_gaussian]
+  losses: [mae, bivariate_nll]
   map: {preprocessors: [], encoders: []}
   interaction:
     preprocessors: [grip_graph]

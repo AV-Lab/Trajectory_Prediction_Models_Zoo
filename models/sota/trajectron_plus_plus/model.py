@@ -724,19 +724,6 @@ class TrajectronPlusPlus(BaseModel):
             condition, states, self.prediction_head, sample_feedback=training
         )
 
-    def _mixture_control_mode(self, raw, prior_logits, agent_mask):
-        """Find deterministic modes of the full control mixtures.
-
-        Args:
-            raw: Per-category control distributions ``[B,N,K,T,5]``.
-            prior_logits: Categorical prior logits ``[B,N,K]``.
-            agent_mask: Valid-agent mask ``[B,N]``.
-
-        Returns:
-            Mixture-mode controls shaped ``[B,N,T,2]``.
-        """
-        return self.control_decoder.mixture_mode(raw, prior_logits, agent_mask)
-
     def _integrate(self, raw, condition, inputs):
         """Integrate type-specific probabilistic controls.
 
@@ -754,21 +741,6 @@ class TrajectronPlusPlus(BaseModel):
             condition,
             inputs["raw_states"],
             inputs["agent_types"],
-        )
-
-    def _integrate_deterministic_controls(self, controls, condition, inputs):
-        """Integrate one deterministic control sequence per agent.
-
-        Args:
-            controls: Controls shaped ``[B,N,T,2]``.
-            condition: Encoded scene context shaped ``[B,N,C]``.
-            inputs: Inputs containing states and agent types.
-
-        Returns:
-            Relative position trajectories shaped ``[B,N,T,2]``.
-        """
-        return self.dynamics_integrator.integrate_deterministic(
-            controls, condition, inputs["raw_states"], inputs["agent_types"]
         )
 
     def forward(self, inputs, sample=False):
@@ -849,6 +821,9 @@ class TrajectronPlusPlus(BaseModel):
             k=count,
             dim=-1,
         )
+        selected_probabilities = selected_probabilities / (
+            selected_probabilities.sum(dim=-1, keepdim=True)
+        )
         mean_index = (
             indices.unsqueeze(-1)
             .unsqueeze(-1)
@@ -870,33 +845,24 @@ class TrajectronPlusPlus(BaseModel):
             -4,
             covariance_index,
         )
-        deterministic_controls = self._mixture_control_mode(
-            raw_output["control_parameters"],
-            raw_output["prior_logits"],
-            model_input["agent_mask"],
-        )
-        deterministic_relative = self._integrate_deterministic_controls(
-            deterministic_controls,
-            raw_output["encoded_condition"],
-            model_input,
-        )
-        absolute = self.postprocessor.process(
-            means,
+        absolute_prediction = self.postprocessor.process(
+            {
+                "trajectories": means,
+                "probabilities": selected_probabilities,
+                "covariances": covariances,
+            },
             model_input["last_position"],
         )
-        deterministic_absolute = self.postprocessor.process(
-            deterministic_relative,
-            model_input["last_position"],
-        )
+        absolute = absolute_prediction["trajectories"]
         mask = model_input["agent_mask"].to(
             device=absolute.device,
             dtype=absolute.dtype,
         )
         return {
             "trajectories": absolute * mask.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1),
-            "probabilities": selected_probabilities * mask.unsqueeze(-1),
-            "pred_traj": deterministic_absolute * mask.unsqueeze(-1).unsqueeze(-1),
-            "covariances": covariances
+            "probabilities": absolute_prediction["probabilities"]
+            * mask.unsqueeze(-1),
+            "covariances": absolute_prediction["covariances"]
             * mask.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1).unsqueeze(-1),
         }
 
@@ -919,31 +885,86 @@ class TrajectronPlusPlus(BaseModel):
             }
         if isinstance(value, list):
             return [cls._move_to_device(item, device) for item in value]
+        if isinstance(value, tuple):
+            return tuple(cls._move_to_device(item, device) for item in value)
         return value
 
+    def prepare_batch(self, samples):
+        """Normalize a SceneLoader batch or one canonical scene sample."""
+        if not isinstance(samples, dict):
+            raise TypeError(
+                "TrajectronPlusPlus expects a scene-layout batch or one "
+                "canonical sample."
+            )
+        if samples.get("layout") == "scene":
+            return samples
+
+        objects = samples.get("objects")
+        if not isinstance(objects, (list, tuple)):
+            raise TypeError("A canonical sample must contain an objects list.")
+        selected_indices = [
+            index
+            for index, obj in enumerate(objects)
+            if "use_as_past" not in obj or bool(obj["use_as_past"])
+        ]
+        selected_objects = [objects[index] for index in selected_indices]
+        if not selected_objects:
+            raise ValueError("The canonical sample contains no usable objects.")
+
+        sample_id = samples.get("sample_id", samples.get("scenario_id"))
+        return {
+            "layout": "scene",
+            "samples": [samples],
+            "objects": [selected_objects],
+            "selected_indices": [selected_indices],
+            "num_objects": [len(objects)],
+            "num_agents": [len(selected_objects)],
+            "sample_ids": [sample_id],
+            "scenario_ids": [samples.get("scenario_id")],
+            "scene_ids": [samples.get("scene_id")],
+        }
+
+    @staticmethod
+    def _flatten_valid_track_ids(track_ids_by_scene, agent_mask):
+        """Select track IDs in flattened valid-agent tensor order."""
+        valid = agent_mask.detach().to(device="cpu", dtype=torch.bool)
+        track_ids = []
+        for scene_index, scene_track_ids in enumerate(track_ids_by_scene):
+            for agent_index, track_id in enumerate(scene_track_ids):
+                if bool(valid[scene_index, agent_index]):
+                    track_ids.append(track_id)
+        return track_ids
+
     @torch.no_grad()
-    def predict(self, sample):
-        """Predict highest-probability latent modes for one raw scene.
+    def predict(self, samples):
+        """Predict latent modes for a scene batch or canonical sample.
 
         Args:
-            sample: Unified raw scene dictionary.
+            samples: SceneLoader batch or canonical scene sample.
 
         Returns:
-            Public prediction dictionary shaped ``[1,N,K,T,...]``.
+            Flat CPU prediction aligned with valid-agent track IDs.
         """
-        if not isinstance(sample, dict):
-            raise TypeError("TrajectronPlusPlus.predict expects one scene dictionary.")
-        batch = {
-            "layout": "scene",
-            "objects": [sample.get("objects", [])],
-            "samples": [sample],
-        }
+        batch = self.prepare_batch(samples)
         model_batch = self.preprocess(batch)
         device = next(self.parameters()).device
         inputs = self._move_to_device(model_batch["input"], device)
         was_training = self.training
         self.eval()
-        raw = self.forward(inputs)
-        output = self.postprocess(raw, inputs)
-        self.train(was_training)
-        return output
+        try:
+            raw = self.forward(inputs)
+            output = self.postprocess(raw, inputs)
+        finally:
+            self.train(was_training)
+
+        agent_mask = inputs["agent_mask"]
+        prediction = {
+            "trajectories": output["trajectories"][agent_mask],
+            "probabilities": output["probabilities"][agent_mask],
+            "covariances": output["covariances"][agent_mask],
+            "track_ids": self._flatten_valid_track_ids(
+                model_batch["metadata"]["track_ids"],
+                agent_mask,
+            ),
+        }
+        return self._move_to_device(prediction, torch.device("cpu"))

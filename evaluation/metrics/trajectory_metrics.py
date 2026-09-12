@@ -103,8 +103,11 @@ class TrajectoryMetricsAccumulator:
         self.overall = self._empty_stats()
         self.category_stats = {}
         self.raw_class_stats = {}
+        self.motion_stats = {}
+        self.category_motion_stats = {}
 
-    def update(self, prediction, target, mask=None, categories=None, raw_classes=None):
+    def update(self, prediction, target, mask=None, categories=None, raw_classes=None,
+               motion_types=None):
         """Compute one batch once and add it to all requested aggregations.
 
         Args:
@@ -113,6 +116,7 @@ class TrajectoryMetricsAccumulator:
             mask (Tensor or None): Valid future points ``[N,T]``.
             categories (Sequence or None): Canonical category per track.
             raw_classes (Sequence or None): Optional native class per track.
+            motion_types (Sequence or None): Optional GT motion label per track.
 
         Returns:
             None.
@@ -123,7 +127,7 @@ class TrajectoryMetricsAccumulator:
             return
 
         target, mask = self._prepare_target(target, mask, trajectories)
-        self._validate_labels(categories, raw_classes, target.size(0))
+        self._validate_labels(categories, raw_classes, target.size(0), motion_types)
         valid = mask.any(dim=-1)
         if not valid.any():
             return
@@ -132,8 +136,8 @@ class TrajectoryMetricsAccumulator:
         mask = mask[valid]
         trajectories = trajectories[valid]
         probabilities = self._valid_probabilities(probabilities, valid, trajectories)
-        categories, raw_classes = self._valid_labels(
-            valid, categories, raw_classes
+        categories, raw_classes, motion_types = self._valid_labels(
+            valid, categories, raw_classes, motion_types
         )
 
         errors = displacement_errors(trajectories, target)
@@ -149,10 +153,11 @@ class TrajectoryMetricsAccumulator:
             mask.sum(dim=-1), probabilities,
         )
 
+        category_groups = group_indices(categories, selected_ade.device)
         self._accumulate(self.overall, metrics)
         self._accumulate_groups(
             self.category_stats,
-            group_indices(categories, selected_ade.device),
+            category_groups,
             metrics,
         )
         self._accumulate_groups(
@@ -160,6 +165,18 @@ class TrajectoryMetricsAccumulator:
             group_indices(raw_classes, selected_ade.device),
             metrics,
         )
+        self._accumulate_groups(
+            self.motion_stats, group_indices(motion_types, selected_ade.device), metrics,
+        )
+        if motion_types is not None:
+            for category, indices in category_groups.items():
+                storage = self.category_motion_stats.setdefault(category, {})
+                labels = [motion_types[index] for index in indices.tolist()]
+                groups = {
+                    label: indices[local_indices]
+                    for label, local_indices in group_indices(labels, selected_ade.device).items()
+                }
+                self._accumulate_groups(storage, groups, metrics)
 
     def compute(self):
         """Return overall accumulated trajectory metrics."""
@@ -167,7 +184,14 @@ class TrajectoryMetricsAccumulator:
 
     def compute_by_category(self):
         """Return metrics grouped by canonical agent category."""
-        return self._compute_groups(self.category_stats)
+        groups = self._compute_groups(self.category_stats)
+        for category, storage in self.category_motion_stats.items():
+            groups[category]["by_motion_type"] = self._compute_groups(storage)
+        return groups
+
+    def compute_by_motion_type(self):
+        """Return metrics grouped by ground-truth motion pattern."""
+        return self._compute_groups(self.motion_stats)
 
     def compute_by_raw_class(self):
         """Return metrics grouped by available native agent class."""
@@ -341,20 +365,20 @@ class TrajectoryMetricsAccumulator:
         return target, mask
 
     @staticmethod
-    def _validate_labels(categories, raw_classes, num_tracks):
+    def _validate_labels(categories, raw_classes, num_tracks, motion_types=None):
         """Validate optional label counts against the track dimension."""
-        if categories is not None and len(categories) != num_tracks:
-            raise ValueError("categories must align with the prediction tracks.")
-        if raw_classes is not None and len(raw_classes) != num_tracks:
-            raise ValueError("raw_classes must align with the prediction tracks.")
+        for name, labels in (("categories", categories), ("raw_classes", raw_classes),
+                             ("motion_types", motion_types)):
+            if labels is not None and len(labels) != num_tracks:
+                raise ValueError(f"{name} must align with the prediction tracks.")
 
     @staticmethod
-    def _valid_labels(valid, categories, raw_classes):
+    def _valid_labels(valid, categories, raw_classes, motion_types=None):
         """Select labels belonging to tracks with future ground truth."""
         indices = torch.nonzero(valid, as_tuple=False).flatten().tolist()
-        return (
-            None if categories is None else [categories[index] for index in indices],
-            None if raw_classes is None else [raw_classes[index] for index in indices],
+        return tuple(
+            None if labels is None else [labels[index] for index in indices]
+            for labels in (categories, raw_classes, motion_types)
         )
 
     @staticmethod

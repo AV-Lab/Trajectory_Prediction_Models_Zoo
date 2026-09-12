@@ -15,7 +15,6 @@ params:
   split_seed: {type: int, default: 42}
   split_ratios: {type: list, default: [0.7, 0.15, 0.15]}
   recording_cache_size: {type: int, default: 2}
-  map_connection_tolerance: {type: float, default: 1.0}
   scene_origins:
     type: any
     default:

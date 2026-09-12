@@ -1,15 +1,32 @@
 # Trajectory Tagging
 
 Trajectory tagging assigns one motion-pattern label to a trajectory. The GUI
-uses these labels to filter target agents during dataset exploration.
+uses these labels during dataset exploration; evaluation uses them to report
+accuracy by motion type. Canonical samples, training and dataloading are unchanged.
 
-Tagging happens in `DatasetExplorer`. The explorer passes the current position
-followed by `future_traj` to `TrajectoryTagger`. Past history is excluded
-because it may contain a maneuver that has already ended. Canonical dataset
-samples are not modified, and tagging is not part of training or dataloading.
+`DatasetExplorer` tags past history + current position + future for each object
+with a current position. Evaluation instead tags current position + valid
+ground-truth future within the evaluated prediction horizon, excluding history,
+predictions and padding.
 
-Only objects with `target_agent=true` are tagged. Context-only objects use
-`None`.
+## Evaluation output
+
+Existing `evaluate.py` commands automatically add `by_motion_type` and
+`by_category[category]["by_motion_type"]` to `metrics.json`. Each group contains
+`num_tracks`, ADE, FDE and the existing hit-rate/multimodal accuracy metrics.
+These reuse the same per-track errors and mode selection as the overall metrics;
+overall, category and raw-class results are unchanged. Calibration is not grouped
+by motion type.
+
+Only evaluated targets with valid future points contribute. Missing current
+positions or fewer than three points (including current) produce `unclassified`,
+without excluding those targets from accuracy metrics. Partial futures use only
+their available points. SDD and converted EMT use pixels and are reported as
+`unclassified`, since the tagger's metre thresholds do not apply.
+
+`motion_tagging` records the input definition, coordinate unit and effective
+thresholds. These are heuristic motion labels, not clustering IDs. Compare runs
+with the same test set, horizon and tagging settings.
 
 ## Algorithm
 
@@ -41,6 +58,10 @@ The criteria are evaluated in this order:
 
 Turn direction comes from the sign of the wrapped heading change. Merge
 direction comes from the sign of the lateral offset.
+
+The stationary rule uses net displacement, not speed or path length; a loop
+ending near its start can therefore be tagged stationary. Evaluation reuses
+these rules unchanged, except that insufficient input is `unclassified`.
 
 The output labels are:
 

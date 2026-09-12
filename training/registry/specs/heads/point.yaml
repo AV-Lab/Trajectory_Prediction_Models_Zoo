@@ -2,7 +2,7 @@ component_type: head
 name: point
 aliases: []
 class_path: models.components.heads.trajectory_head.PointHead
-description: Output projection from decoder features to deterministic 2D points.
+description: Output projection from decoder features to deterministic D-dimensional points.
 
 params:
   output_dim: {type: int, default: 2}

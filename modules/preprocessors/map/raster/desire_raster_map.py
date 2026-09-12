@@ -5,7 +5,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw
 
-from .base import map_layers_from_data
+from ..base import map_layers_from_data, require_map_data
 
 
 class DESIRERasterMapPreprocessor:
@@ -97,7 +97,7 @@ class DESIRERasterMapPreprocessor:
         extent = self.raster_size * self.meters_per_pixel
         origin_tensor = center - extent / 2.0
         origin = origin_tensor.detach().cpu().numpy()
-        map_data = sample.get("map_data") or {}
+        map_data = require_map_data(sample)
         layers = map_layers_from_data(map_data)
         available = bool(map_data.get("available", False)) and any(
             layers.get(name) for name in self.layer_names

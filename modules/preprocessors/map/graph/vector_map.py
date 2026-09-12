@@ -8,7 +8,12 @@ import torch
 
 from utils.categories import CANONICAL_CLASSES, UNKNOWN
 
-from ..base import BaseMapFeaturePreprocessor, MAP_LAYER_KEYS, as_xy_array
+from ..base import (
+    BaseMapFeaturePreprocessor,
+    MAP_LAYER_KEYS,
+    as_xy_array,
+    require_map_data,
+)
 
 
 class VectorMapPreprocessor(BaseMapFeaturePreprocessor):
@@ -104,6 +109,7 @@ class VectorMapPreprocessor(BaseMapFeaturePreprocessor):
         max_agent_vectors=None,
         cache_identity=None,
     ):
+        require_map_data(sample)
         include_agents = (
             self.include_agent_polylines
             if include_agent_polylines is None

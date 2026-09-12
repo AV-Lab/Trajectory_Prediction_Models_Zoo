@@ -5,7 +5,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw
 
-from .base import map_layers_from_data
+from ..base import map_layers_from_data, require_map_data
 
 
 class MATFRasterMapPreprocessor:
@@ -93,7 +93,7 @@ class MATFRasterMapPreprocessor:
         origin = torch.as_tensor(spatial_frame["origin"]).detach().cpu().numpy()
         cell_size = float(torch.as_tensor(spatial_frame["cell_size"]).item())
         grid_size = int(torch.as_tensor(spatial_frame["grid_size"]).item())
-        map_data = sample.get("map_data") or {}
+        map_data = require_map_data(sample)
         layers = map_layers_from_data(map_data)
         available = bool(map_data.get("available", False)) and any(
             layers.get(name) for name in self.layer_names

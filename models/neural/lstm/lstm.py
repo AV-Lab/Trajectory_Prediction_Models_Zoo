@@ -129,8 +129,23 @@ class LSTM(BaseModel):
             raise ValueError("pred_len must be positive.")
         if self.input_dim <= 0:
             raise ValueError("input_dim must be positive.")
-        if int(self.trajectory_encoder.input_dim) != self.input_dim:
-            raise ValueError("trajectory_encoder.input_dim must match model input_dim.")
+        fixed_observation_dim = getattr(
+            self.preprocessor,
+            "observation_dim",
+            None,
+        )
+        observation_dim = (
+            int(fixed_observation_dim)
+            if fixed_observation_dim is not None
+            else self.input_dim + int(
+                getattr(self.preprocessor, "observation_dim_offset", 0)
+            )
+        )
+        if int(self.trajectory_encoder.input_dim) != observation_dim:
+            raise ValueError(
+                "trajectory_encoder.input_dim must match the preprocessor "
+                "observation dimension."
+            )
         encoder_obs_len = getattr(self.trajectory_encoder, "obs_len", None)
         expected_encoder_obs_len = (
             self.obs_len + int(self.preprocessor.sequence_length_offset)
@@ -381,8 +396,11 @@ class LSTM(BaseModel):
         """
         observation = inputs["observation"]
         observation_mask = inputs["observation_mask"]
-        if observation.dim() != 3 or observation.size(-1) != self.input_dim:
-            raise ValueError("observation must have shape [N,T,input_dim].")
+        observation_dim = int(self.trajectory_encoder.input_dim)
+        if observation.dim() != 3 or observation.size(-1) != observation_dim:
+            raise ValueError(
+                "observation must have shape [N,T,trajectory_encoder.input_dim]."
+            )
         if observation_mask.shape != observation.shape[:-1]:
             raise ValueError("observation_mask must have shape [N,T].")
         return observation, observation_mask.to(dtype=torch.bool)

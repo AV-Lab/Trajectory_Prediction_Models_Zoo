@@ -8,6 +8,23 @@ from tuning.tuning_parameters import apply_tuned_params
 from utils.sequence_lengths import resolve_sequence_length
 
 
+def _disable_runtime_map_cache(model):
+    """Ensure evaluation and inference never read or write feature caches."""
+    preprocessor = getattr(model, "map_preprocessor", None)
+    if preprocessor is None:
+        return
+
+    disable_cache = getattr(preprocessor, "disable_cache", None)
+    if callable(disable_cache):
+        disable_cache()
+        return
+
+    if getattr(preprocessor, "feature_cache", None) is not None:
+        raise TypeError(
+            "Runtime model has a map cache but its preprocessor cannot disable it."
+        )
+
+
 class Predictor:
     """
     Public runtime API for reconstructing a model and producing predictions.
@@ -88,6 +105,7 @@ class Predictor:
 
         device = torch.device(device)
         model = build_model(config)
+        _disable_runtime_map_cache(model)
         model.to(device)
         model.eval()
         predictor = cls()
@@ -134,6 +152,7 @@ class Predictor:
 
         model = build_model(config)
         model.load_state_dict(checkpoint["model_state_dict"])
+        _disable_runtime_map_cache(model)
         model.to(device)
         model.eval()
 

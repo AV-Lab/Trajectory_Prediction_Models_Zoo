@@ -18,6 +18,47 @@ from utils.categories import to_canonical
 from utils.map_geometry import resample_polyline
 
 
+LEVELX_LANE_DIRECTION_CORRECTIONS = {
+    "ind": {
+        "location2.osm": frozenset({
+            "1088", "1090", "1093", "1170", "1171", "1180", "1181",
+            "1182", "1188", "1209",
+        }),
+        "location3.osm": frozenset({"1082", "1083", "1084"}),
+        "location4.osm": frozenset({"1034", "1037"}),
+    },
+    "roundd": {
+        "location0.osm": frozenset({
+            "3788", "3789", "3790", "3791", "3792", "3793", "3794",
+            "3795", "3804", "3815", "3816", "3817", "3833", "3835",
+            "3839", "3840", "3844", "3846", "3849", "3852", "3853",
+            "3856", "3857", "3858", "3871",
+        }),
+        "location1.osm": frozenset({
+            "1021", "1026", "1027", "1039", "1040", "1042", "1051",
+            "1052", "1053", "1063", "1064", "1065", "1084",
+        }),
+        "location2.osm": frozenset({"1007", "1082"}),
+    },
+    "unid": {
+        "location0.osm": frozenset({"1003"}),
+    },
+    "hetrod": {
+        "3.osm": frozenset({
+            "1138", "1139", "1140", "1141", "1142", "1143", "1144",
+            "1145", "1216", "1217", "1219", "1220", "1221", "1222",
+            "1223", "1224", "1225", "1226", "1298", "1299", "1300", "1301",
+            "1303", "1304", "1305",
+        }),
+        "4.osm": frozenset({"1011", "1013", "1015", "1036", "1070"}),
+        "5.osm": frozenset({
+            "1003", "1004", "1031", "1034", "1043", "1052", "1064",
+            "1066", "1091", "1095", "1100",
+        }),
+    },
+}
+
+
 class LevelXDataset(BaseTrajectoryDataset):
     """Unified lazy reader for four map-equipped LevelX trajectory datasets.
 
@@ -62,7 +103,6 @@ class LevelXDataset(BaseTrajectoryDataset):
         split_seed,
         split_ratios,
         recording_cache_size,
-        map_connection_tolerance,
         scene_origins,
         min_obs_len,
         min_pred_len,
@@ -85,8 +125,6 @@ class LevelXDataset(BaseTrajectoryDataset):
             split_seed: Seed for deterministic recording-level partitioning.
             split_ratios: Train, validation, and test recording fractions.
             recording_cache_size: Number of parsed recording CSVs retained.
-            map_connection_tolerance: Maximum endpoint distance in metres when
-                inferring Lanelet2 predecessor/successor connectivity.
             scene_origins: Dataset/recording-specific coordinate origins.
             min_obs_len: Minimum accepted observation length.
             min_pred_len: Minimum accepted future length.
@@ -118,7 +156,6 @@ class LevelXDataset(BaseTrajectoryDataset):
             recording_cache_size=recording_cache_size,
             load_map=load_map,
         )
-        self.map_connection_tolerance = float(map_connection_tolerance)
         self.scene_origins = list(scene_origins or [])
         self._validate_parameters()
         self._prepare_map_sources()
@@ -286,8 +323,6 @@ class LevelXDataset(BaseTrajectoryDataset):
             None.
         """
         self._validate_recording_parameters()
-        if self.map_connection_tolerance <= 0.0:
-            raise ValueError("map_connection_tolerance must be positive.")
         for entry in getattr(self, "scene_origins", []):
             if not isinstance(entry, dict):
                 raise ValueError("scene_origins entries must be dictionaries.")
@@ -921,10 +956,14 @@ class LevelXDataset(BaseTrajectoryDataset):
             }
             left_id = member_by_role.get("left")
             right_id = member_by_role.get("right")
-            left = ways.get(left_id, {}).get("points", [])
-            right = ways.get(right_id, {}).get("points", [])
+            left_way = ways.get(left_id, {})
+            right_way = ways.get(right_id, {})
+            left = left_way.get("points", [])
+            right = right_way.get("points", [])
             if len(left) < 2 or len(right) < 2:
                 continue
+            left_node_ids = list(left_way.get("node_ids", ()))
+            right_node_ids = list(right_way.get("node_ids", ()))
             used_boundary_ways.update((left_id, right_id))
             count = max(len(left), len(right), 2)
             left_points = resample_polyline(left, count)
@@ -937,6 +976,7 @@ class LevelXDataset(BaseTrajectoryDataset):
             ) + np.linalg.norm(left_points[-1] - right_points[0])
             if reversed_cost < direct:
                 right_points = right_points[::-1]
+                right_node_ids.reverse()
             subtype = relation["tags"].get("subtype", "")
             if subtype == "crosswalk":
                 polygon = np.concatenate((left_points, right_points[::-1]), axis=0)
@@ -959,6 +999,8 @@ class LevelXDataset(BaseTrajectoryDataset):
                 "centerline": centerline,
                 "left_way": left_id,
                 "right_way": right_id,
+                "start_nodes": (left_node_ids[0], right_node_ids[0]),
+                "end_nodes": (left_node_ids[-1], right_node_ids[-1]),
                 "predecessors": [],
                 "successors": [],
                 "left_neighbor": None,
@@ -970,7 +1012,10 @@ class LevelXDataset(BaseTrajectoryDataset):
                 "turn_direction": self._turn_direction(centerline),
             })
 
-        self._connect_lanelets(lane_work)
+        corrected_lane_ids = self._apply_lane_direction_corrections(
+            lane_work, path
+        )
+        topology_diagnostics = self._connect_lanelets(lane_work)
         polylines = []
         for way_id in used_boundary_ways:
             way = ways.get(way_id)
@@ -993,6 +1038,8 @@ class LevelXDataset(BaseTrajectoryDataset):
             output = dict(lane)
             output.pop("left_way")
             output.pop("right_way")
+            output.pop("start_nodes")
+            output.pop("end_nodes")
             output["centerline"] = output["centerline"].tolist()
             lanes.append(output)
         return {
@@ -1005,6 +1052,8 @@ class LevelXDataset(BaseTrajectoryDataset):
                 "dataset": self.variant,
                 "format": "lanelet2",
                 "path": str(path),
+                "direction_corrections": corrected_lane_ids,
+                "topology": topology_diagnostics,
             },
         }
 
@@ -1032,7 +1081,7 @@ class LevelXDataset(BaseTrajectoryDataset):
         return "none"
 
     def _connect_lanelets(self, lanes):
-        """Infer topology and lateral neighbours using temporary indices.
+        """Derive directed topology from Lanelet2 boundary-node continuity.
 
         Args:
             lanes: Mutable intermediate lane dictionaries.
@@ -1042,18 +1091,15 @@ class LevelXDataset(BaseTrajectoryDataset):
         """
         left_boundary_lanes = {}
         right_boundary_lanes = {}
-        start_cells = {}
-        cell_size = self.map_connection_tolerance
+        start_nodes = {}
+        exact_edges = []
 
         for lane_index, lane in enumerate(lanes):
             left_boundary_lanes.setdefault(lane["left_way"], []).append(lane_index)
             right_boundary_lanes.setdefault(lane["right_way"], []).append(lane_index)
-            start = lane["centerline"][0]
-            cell = (
-                math.floor(float(start[0]) / cell_size),
-                math.floor(float(start[1]) / cell_size),
-            )
-            start_cells.setdefault(cell, []).append(lane_index)
+            start_nodes.setdefault(
+                frozenset(lane["start_nodes"]), []
+            ).append(lane_index)
 
         for lane_index, lane in enumerate(lanes):
             left_candidates = [
@@ -1072,34 +1118,67 @@ class LevelXDataset(BaseTrajectoryDataset):
             if right_candidates:
                 lane["right_neighbor"] = lanes[right_candidates[-1]]["id"]
 
-            end = lane["centerline"][-1]
-            end_cell = (
-                math.floor(float(end[0]) / cell_size),
-                math.floor(float(end[1]) / cell_size),
+            source_direction = self._lane_endpoint_direction(
+                lane["centerline"], at_end=True
             )
-            candidate_indices = set()
-            for x_offset in (-1, 0, 1):
-                for y_offset in (-1, 0, 1):
-                    candidate_indices.update(
-                        start_cells.get(
-                            (end_cell[0] + x_offset, end_cell[1] + y_offset),
-                            (),
-                        )
-                    )
-            for candidate_index in sorted(candidate_indices):
+            for candidate_index in start_nodes.get(
+                frozenset(lane["end_nodes"]), ()
+            ):
                 if candidate_index == lane_index:
                     continue
-                candidate = lanes[candidate_index]
-                distance = np.linalg.norm(
-                    end - candidate["centerline"][0]
+                candidate_direction = self._lane_endpoint_direction(
+                    lanes[candidate_index]["centerline"], at_end=False
                 )
-                if distance <= self.map_connection_tolerance:
-                    lane["successors"].append(candidate["id"])
-                    candidate["predecessors"].append(lane["id"])
+                if float(np.dot(source_direction, candidate_direction)) >= 0.0:
+                    lane["successors"].append(lanes[candidate_index]["id"])
+                    lanes[candidate_index]["predecessors"].append(lane["id"])
+                    exact_edges.append((lane["id"], lanes[candidate_index]["id"]))
 
         for lane in lanes:
             lane["predecessors"] = sorted(set(lane["predecessors"]))
             lane["successors"] = sorted(set(lane["successors"]))
+        return {
+            "method": "boundary_nodes_with_direction",
+            "edge_count": len(set(exact_edges)),
+        }
+
+    def _apply_lane_direction_corrections(self, lanes, map_path):
+        """Apply fixed, audited direction corrections before topology build."""
+        lane_ids = LEVELX_LANE_DIRECTION_CORRECTIONS.get(
+            self.variant, {}
+        ).get(Path(map_path).name, frozenset())
+        corrected = []
+        for lane in lanes:
+            if lane["id"] not in lane_ids:
+                continue
+            self._reverse_lanelet(lane)
+            corrected.append(lane["id"])
+        return sorted(corrected)
+
+    def _reverse_lanelet(self, lane):
+        """Invert one lanelet while preserving boundary semantics."""
+        start_nodes = lane["start_nodes"]
+        end_nodes = lane["end_nodes"]
+        lane["centerline"] = lane["centerline"][::-1].copy()
+        lane["left_way"], lane["right_way"] = (
+            lane["right_way"], lane["left_way"]
+        )
+        lane["start_nodes"] = (end_nodes[1], end_nodes[0])
+        lane["end_nodes"] = (start_nodes[1], start_nodes[0])
+        lane["turn_direction"] = self._turn_direction(lane["centerline"])
+
+    @staticmethod
+    def _lane_endpoint_direction(centerline, at_end):
+        """Return a unit tangent at one end of a lane centerline."""
+        centerline = np.asarray(centerline, dtype=np.float64)
+        differences = np.diff(centerline, axis=0)
+        if at_end:
+            differences = differences[::-1]
+        for difference in differences:
+            norm = float(np.linalg.norm(difference))
+            if norm > 1.0e-9:
+                return difference / norm
+        return np.zeros((2,), dtype=np.float64)
 
 
 class HighDDataset(LevelXDataset):
@@ -1259,7 +1338,6 @@ class HetroDDataset(LevelXDataset):
         split_seed,
         split_ratios,
         recording_cache_size,
-        map_connection_tolerance,
         min_obs_len,
         min_pred_len,
         sliding_window,
@@ -1281,8 +1359,6 @@ class HetroDDataset(LevelXDataset):
             split_seed: Seed for deterministic recording-level partitioning.
             split_ratios: Train, validation, and test recording fractions.
             recording_cache_size: Number of parsed recording CSVs retained.
-            map_connection_tolerance: Maximum endpoint distance in metres when
-                inferring Lanelet2 predecessor/successor connectivity.
             min_obs_len: Minimum accepted observation length.
             min_pred_len: Minimum accepted future length.
             sliding_window: Stride between consecutive sample anchors.
@@ -1317,7 +1393,6 @@ class HetroDDataset(LevelXDataset):
             recording_cache_size=recording_cache_size,
             load_map=load_map,
         )
-        self.map_connection_tolerance = float(map_connection_tolerance)
         self.scene_origins = []
         self._validate_parameters()
         self._prepare_map_sources()

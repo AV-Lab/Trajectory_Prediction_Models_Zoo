@@ -19,7 +19,15 @@ class BaseTrajectoryHead(nn.Module, ABC):
         self.configured_output_dim = (
             None if output_dim is None else int(output_dim)
         )
-        self.output_dim = int(type(self).output_dim)
+        declared_output_dim = type(self).output_dim
+        if declared_output_dim is None:
+            if self.configured_output_dim is None:
+                raise ValueError(
+                    f"{type(self).__name__} requires output_dim."
+                )
+            self.output_dim = self.configured_output_dim
+        else:
+            self.output_dim = int(declared_output_dim)
         self._validate_parameters()
         self.projection = nn.Linear(self.input_dim, self.output_dim)
 
@@ -67,10 +75,11 @@ class _MeanPositionHead(BaseTrajectoryHead):
         return output[..., :2]
 
 
-class PointHead(_MeanPositionHead):
-    """Predict one deterministic 2D point from each decoder feature."""
+class PointHead(BaseTrajectoryHead):
+    """Predict one deterministic D-dimensional point per decoder feature."""
 
-    output_dim = 2
+    def position(self, output):
+        return output
 
 
 class GaussianHead(_MeanPositionHead):

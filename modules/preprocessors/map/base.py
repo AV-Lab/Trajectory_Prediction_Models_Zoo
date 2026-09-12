@@ -66,6 +66,19 @@ def item_geometry(item):
     return item
 
 
+def require_map_data(sample):
+    """Return map data or fail when a map-aware pipeline received none."""
+    if not isinstance(sample, dict):
+        raise TypeError("Map preprocessing requires a scene sample dictionary.")
+    map_data = sample.get("map_data")
+    if not isinstance(map_data, dict):
+        raise ValueError(
+            "Map-aware preprocessing received no map_data. Construct the "
+            "dataset with load_map=True; motion-only fallback is not allowed."
+        )
+    return map_data
+
+
 def map_layers_from_data(map_data):
     """
     Group the unified map contract into geometry layers keyed by layer name.
@@ -142,7 +155,10 @@ class BaseMapFeaturePreprocessor(ABC):
         self.front_radius_m = float(front_radius_m)
         self.side_back_radius_m = float(side_back_radius_m)
         self.cache_features = bool(cache_features)
-        self.feature_cache = MapFeatureCache() if self.cache_features else None
+        # Cache use is activated explicitly by TrainingPipeline.fit().  A map
+        # preprocessor constructed for evaluation or inference must always
+        # compute from its input sample and must never read persistent features.
+        self.feature_cache = None
         BaseMapFeaturePreprocessor._validate_parameters(self)
 
         self.crop = MapCropConfig(
@@ -175,7 +191,7 @@ class BaseMapFeaturePreprocessor(ABC):
         preprocessor_config,
         compute,
     ):
-        """Use the shared cache when enabled and a stable identity is present."""
+        """Use the active training cache when a stable identity is present."""
         if self.feature_cache is None or cache_identity is None:
             return compute()
         return self.feature_cache.get_or_compute(
@@ -189,6 +205,20 @@ class BaseMapFeaturePreprocessor(ABC):
         if self.feature_cache is None:
             return {"hits": 0, "misses": 0, "writes": 0, "recoveries": 0}
         return self.feature_cache.info()
+
+    def enable_training_cache(self, root):
+        """Activate a cache owned by the current training run."""
+        if not self.cache_features:
+            raise RuntimeError(
+                "Cannot enable a training cache when cache_features=False."
+            )
+        if self.feature_cache is not None:
+            raise RuntimeError("A map-feature cache is already active.")
+        self.feature_cache = MapFeatureCache(root=root)
+
+    def disable_cache(self):
+        """Disable map-feature caching without deleting external files."""
+        self.feature_cache = None
 
     def _extract_agents(self, sample, objects=None):
         objects = objects if objects is not None else sample.get("objects", [])

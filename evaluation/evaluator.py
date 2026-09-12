@@ -3,6 +3,7 @@
 
 import torch
 
+from data.taggers import TrajectoryTagger
 from evaluation.metrics import (
     TrajectoryMetricsAccumulator,
     UncertaintyMetricsAccumulator,
@@ -73,6 +74,20 @@ def _ground_truth(batch, pred_len, prediction_track_ids):
     return targets, masks, categories, raw_classes
 
 
+def _motion_types(batch, target, mask, tagger, distance_unit):
+    """Tag current + evaluated GT future, never history, predictions or padding."""
+    labels = []
+    for obj, future, valid in zip(_prediction_objects(batch), target, mask):
+        label = "unclassified"
+        center = (obj.get("current_state") or {}).get("center")
+        if distance_unit == "meters" and center is not None and valid.any():
+            points = [center[:2], *future[valid].tolist()]
+            if len(points) >= tagger.min_points:
+                label = tagger.tag_trajectory(points)
+        labels.append(label)
+    return labels
+
+
 def _progress(dataloader):
     """Wrap a dataloader with a progress bar when tqdm is installed."""
     if tqdm is None:
@@ -85,7 +100,9 @@ def _progress(dataloader):
 
 
 @torch.no_grad()
-def evaluate_metrics(predictor, dataloader, pred_len, sample_fps=None):
+def evaluate_metrics(
+    predictor, dataloader, pred_len, sample_fps=None, distance_unit="meters",
+):
     """Evaluate trajectory accuracy and optional predictive uncertainty.
 
     Args:
@@ -95,6 +112,7 @@ def evaluate_metrics(predictor, dataloader, pred_len, sample_fps=None):
         sample_fps (float or None): Dataset sampling frequency used to locate
             the one-second prediction. When omitted, one-second calibration is
             not computed.
+        distance_unit (str): Only metre-space trajectories receive motion tags.
 
     Returns:
         tuple[dict, UncertaintyMetricsAccumulator]: Computed metrics and the
@@ -102,6 +120,7 @@ def evaluate_metrics(predictor, dataloader, pred_len, sample_fps=None):
     """
     trajectory_metrics = TrajectoryMetricsAccumulator()
     uncertainty_metrics = UncertaintyMetricsAccumulator(sample_fps=sample_fps)
+    tagger = TrajectoryTagger()
     num_batches = 0
 
     for batch in _progress(dataloader):
@@ -112,7 +131,8 @@ def evaluate_metrics(predictor, dataloader, pred_len, sample_fps=None):
             prediction["track_ids"],
         )
         trajectory_metrics.update(
-            prediction, target, mask, categories, raw_classes
+            prediction, target, mask, categories, raw_classes,
+            motion_types=_motion_types(batch, target, mask, tagger, distance_unit),
         )
         uncertainty_metrics.update(
             prediction, target, mask, categories, raw_classes
@@ -126,6 +146,15 @@ def evaluate_metrics(predictor, dataloader, pred_len, sample_fps=None):
         "num_batches": num_batches,
         **trajectory_metrics.compute(),
         **uncertainty_metrics.compute(),
+        "by_motion_type": trajectory_metrics.compute_by_motion_type(),
+        "motion_tagging": {
+            "enabled": distance_unit == "meters",
+            "distance_unit": distance_unit,
+            "input": "current_position+evaluated_ground_truth_future",
+            "thresholds": {key: getattr(tagger, key) for key in tagger._DEFAULT_THRESHOLDS},
+            "unclassified": "Non-metric coordinates, missing current position, or too few valid points.",
+            "partial_futures": "Only available points within the evaluated horizon; padding excluded.",
+        },
     }
     trajectory_categories = trajectory_metrics.compute_by_category()
     uncertainty_categories = uncertainty_metrics.compute_by_category()

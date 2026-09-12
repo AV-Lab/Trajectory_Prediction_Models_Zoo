@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 
-MAP_FEATURE_CACHE_SCHEMA_VERSION = 1
+MAP_FEATURE_CACHE_SCHEMA_VERSION = 5
 DEFAULT_MAP_FEATURE_CACHE_ROOT = (
     Path(__file__).resolve().parents[4] / "cache" / "map_features"
 )

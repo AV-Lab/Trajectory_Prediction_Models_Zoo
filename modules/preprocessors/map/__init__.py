@@ -2,16 +2,30 @@
 # -*- coding: utf-8 -*-
 
 from .base import BaseMapFeaturePreprocessor, MapCropConfig
-from .desire_raster_map import DESIRERasterMapPreprocessor
-from .graph import LocalLanePreprocessor, VectorMapPreprocessor
-from .matf_raster_map import MATFRasterMapPreprocessor
-from .trajectron_raster_map import TrajectronRasterMapPreprocessor
+from .indexing import MapSpatialIndex, SpatialQueryResult
+from .graph import (
+    LightMapPreprocessor,
+    RouteExtractionResult,
+    RouteHypothesis,
+    SeedSelection,
+    VectorMapPreprocessor,
+)
+from .raster import (
+    DESIRERasterMapPreprocessor,
+    MATFRasterMapPreprocessor,
+    TrajectronRasterMapPreprocessor,
+)
 
 __all__ = [
     "BaseMapFeaturePreprocessor",
     "DESIRERasterMapPreprocessor",
-    "LocalLanePreprocessor",
+    "LightMapPreprocessor",
     "MapCropConfig",
+    "MapSpatialIndex",
+    "SpatialQueryResult",
+    "RouteExtractionResult",
+    "RouteHypothesis",
+    "SeedSelection",
     "MATFRasterMapPreprocessor",
     "TrajectronRasterMapPreprocessor",
     "VectorMapPreprocessor",

@@ -75,6 +75,8 @@ class GradientTrainer(BaseTrainer):
         self.epochs = train_cfg["epochs"]
         self.save_dir = train_cfg["save_dir"]
         self.best_val_loss = float("inf")
+        self.last_train_loss_diagnostics = {}
+        self.last_val_loss_diagnostics = {}
         self._validate_parameters()
         self.model = self.model.to(self.device)
         if hasattr(self.criterion, "to"):
@@ -253,8 +255,8 @@ class GradientTrainer(BaseTrainer):
 
         Args:
             dataloader: Iterable of model-facing batch dicts.
-            epoch (int or None): Epoch number, used only for the progress
-                bar label.
+            epoch (int or None): Epoch number for the progress label and any
+                epoch-aware sampling; required when sampling is enabled.
 
         Returns:
             float: Mean training loss over all non-skipped batches.
@@ -263,12 +265,14 @@ class GradientTrainer(BaseTrainer):
             RuntimeError: If every batch in the epoch was skipped (empty
                 target), so no loss could be computed.
         """
+        self._set_loader_epoch(dataloader, epoch)
         self.model.train()
         if hasattr(self.criterion, "train"):
             self.criterion.train()
         running_loss = 0.0
         num_steps = 0
         skipped_batches = 0
+        loss_diagnostics = self._empty_loss_diagnostics()
 
         description = "train" if epoch is None else f"train epoch {epoch}"
         progress = self._progress(dataloader, description)
@@ -321,6 +325,7 @@ class GradientTrainer(BaseTrainer):
                 step_annealers()
 
             running_loss += loss.item()
+            self._accumulate_loss_diagnostics(loss_diagnostics)
             num_steps += 1
             self._set_progress_loss(progress, running_loss / num_steps)
 
@@ -331,6 +336,9 @@ class GradientTrainer(BaseTrainer):
                 "Check dataset object flags such as use_as_past/target_agent and split labels."
             )
 
+        self.last_train_loss_diagnostics = self._average_loss_diagnostics(
+            loss_diagnostics, num_steps
+        )
         return running_loss / max(num_steps, 1)
 
     @torch.no_grad()
@@ -356,6 +364,7 @@ class GradientTrainer(BaseTrainer):
         running_loss = 0.0
         num_steps = 0
         skipped_batches = 0
+        loss_diagnostics = self._empty_loss_diagnostics()
 
         description = "val" if epoch is None else f"val epoch {epoch}"
         progress = self._progress(dataloader, description)
@@ -380,6 +389,7 @@ class GradientTrainer(BaseTrainer):
             loss = self.criterion(prediction, batch["output"])
 
             running_loss += loss.item()
+            self._accumulate_loss_diagnostics(loss_diagnostics)
             num_steps += 1
             self._set_progress_loss(progress, running_loss / num_steps)
 
@@ -390,7 +400,71 @@ class GradientTrainer(BaseTrainer):
                 "Check dataset object flags such as use_as_past/target_agent and split labels."
             )
 
+        self.last_val_loss_diagnostics = self._average_loss_diagnostics(
+            loss_diagnostics, num_steps
+        )
         return running_loss / max(num_steps, 1)
+
+    @staticmethod
+    def _empty_loss_diagnostics():
+        return {"terms": {}, "weighted_terms": {}, "counts": {}}
+
+    def _accumulate_loss_diagnostics(self, accumulated):
+        """Record successful batches only; diagnostic counts are additive."""
+        for attribute, destination in (
+            ("last_terms", "terms"),
+            ("last_weighted_terms", "weighted_terms"),
+        ):
+            values = getattr(self.criterion, attribute, {})
+            if not isinstance(values, dict):
+                raise TypeError(f"Criterion {attribute} must be a dictionary.")
+            for name, value in values.items():
+                accumulated[destination][name] = (
+                    accumulated[destination].get(name, 0.0) + float(value)
+                )
+
+        counts = getattr(self.criterion, "last_diagnostics", {})
+        if not isinstance(counts, dict):
+            raise TypeError("Criterion last_diagnostics must be a dictionary.")
+        for name, values in counts.items():
+            if not isinstance(values, dict):
+                raise TypeError(f"Criterion diagnostics for {name!r} must be a dictionary.")
+            destination = accumulated["counts"].setdefault(name, {})
+            for key, value in values.items():
+                destination[key] = destination.get(key, 0.0) + float(value)
+
+    @staticmethod
+    def _average_loss_diagnostics(accumulated, num_steps):
+        """Use the same equal-per-batch mean as the reported total loss."""
+        return {
+            "terms": {
+                name: value / num_steps for name, value in accumulated["terms"].items()
+            },
+            "weighted_terms": {
+                name: value / num_steps
+                for name, value in accumulated["weighted_terms"].items()
+            },
+            "counts": accumulated["counts"],
+        }
+
+    @staticmethod
+    def _print_loss_diagnostics(split, summary):
+        details = []
+        for name, value in summary.get("terms", {}).items():
+            detail = f"{name}={value:.6f}"
+            if name in summary["weighted_terms"]:
+                detail += f" (weighted={summary['weighted_terms'][name]:.6f})"
+            details.append(detail)
+        for name, counts in summary.get("counts", {}).items():
+            if "covered_count" in counts and "eligible_count" in counts:
+                details.append(
+                    f"{name} coverage={counts['covered_count']:g}/{counts['eligible_count']:g}"
+                )
+            for key, value in counts.items():
+                if key not in {"covered_count", "eligible_count"}:
+                    details.append(f"{name} {key}={value:g}")
+        if details:
+            print(f"  {split} components: " + "; ".join(details))
 
     def save_checkpoint(self, epoch, filename, train_loss=None, val_loss=None):
         """
@@ -414,6 +488,10 @@ class GradientTrainer(BaseTrainer):
                 "epoch": epoch,
                 "train_loss": train_loss,
                 "val_loss": val_loss,
+                "loss_diagnostics": {
+                    "train": self.last_train_loss_diagnostics,
+                    "val": self.last_val_loss_diagnostics if val_loss is not None else None,
+                },
                 "config": self.checkpoint_cfg,
                 "model_state_dict": self.model.state_dict(),
                 "optimizer_state_dict": self.optimizer.state_dict(),
@@ -492,6 +570,10 @@ class GradientTrainer(BaseTrainer):
                     print(f"Epoch {epoch}: train_loss={train_loss:.6f}")
                 else:
                     print(f"Epoch {epoch}: train_loss={train_loss:.6f}, val_loss=skipped")
+
+            self._print_loss_diagnostics("train", self.last_train_loss_diagnostics)
+            if should_validate:
+                self._print_loss_diagnostics("val", self.last_val_loss_diagnostics)
 
             if (
                 self.scheduler is not None

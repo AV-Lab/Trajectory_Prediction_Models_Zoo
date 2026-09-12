@@ -202,7 +202,11 @@ def build_config(args, raw_component_params, default_components):
                 f"model/{model_spec.name} has no default objective for "
                 f"head/{head_cfg['name']}; provide --loss.terms."
             )
-        loss_params["terms"] = default_terms
+        # Optional objectives remain valid explicit ablations, but are not
+        # constructed or evaluated by the default training objective.
+        loss_params["terms"] = [
+            term for term in default_terms if not term.get("optional", False)
+        ]
 
     cfg = {
         "datasets": {
@@ -301,8 +305,42 @@ def build_config(args, raw_component_params, default_components):
         },
     }
 
+    if args.sampling_path is not None:
+        cfg["sampling"] = {
+            "path": args.sampling_path,
+            "max_tracks_per_cluster": args.max_tracks_per_cluster,
+            "seed": args.sampling_seed,
+        }
+    elif args.max_tracks_per_cluster is not None:
+        raise ValueError("--max_tracks_per_cluster requires --sampling_path.")
+    validate_sampling_config(cfg)
     validate_compatibility(cfg)
     return cfg
+
+
+def validate_sampling_config(cfg):
+    """Validate optional training undersampling without opening its artifact."""
+    sampling = cfg.get("sampling")
+    if sampling is None:
+        return
+    if not isinstance(sampling.get("path"), str) or not sampling["path"].strip():
+        raise ValueError("sampling.path must be the fitted clustering JSON file path.")
+    cap = sampling.get("max_tracks_per_cluster")
+    if cap is not None and (type(cap) is not int or cap <= 0):
+        raise ValueError("--max_tracks_per_cluster must be a positive integer when supplied.")
+    if type(sampling.get("seed")) is not int:
+        raise ValueError("sampling.seed must be an integer.")
+    if cfg["dataloader"]["name"] != "track":
+        raise ValueError("Cluster undersampling currently requires dataloader=track.")
+    if cfg["trainer"]["name"] not in {"gradient", "adversarial"}:
+        raise ValueError("Cluster undersampling requires trainer=gradient or adversarial.")
+    params = cfg["datasets"]["train"]["params"]
+    for field in ("obs_len", "pred_len"):
+        if params[field] <= 0 or params.get("min_" + field, -1) not in (-1, params[field]):
+            raise ValueError(
+                "Cluster undersampling requires complete past/future windows: "
+                "dataset.min_{} must be -1 or {}.".format(field, params[field])
+            )
 
 
 def parse_component_param_args(tokens, component_types):
@@ -722,6 +760,52 @@ def _inject_shared_sequence_lengths(
             component_params["trajectory_encoder"],
             "obs_len",
             encoder_obs_len,
+            "trajectory_encoder",
+        )
+    if (
+        trajectory_encoder_spec is not None
+        and preprocessor_spec is not None
+        and "input_dim" in trajectory_encoder_spec.params
+    ):
+        fixed_observation_dim = preprocessor_spec.metadata.get(
+            "observation_dim"
+        )
+        observation_dim_offset = preprocessor_spec.metadata.get(
+            "observation_dim_offset"
+        )
+        if (
+            fixed_observation_dim is not None
+            and observation_dim_offset is not None
+        ):
+            raise ValueError(
+                "A preprocessor cannot declare both observation_dim and "
+                "observation_dim_offset."
+            )
+        observation_dim = fixed_observation_dim
+        if observation_dim_offset is not None:
+            input_param = model_spec.params.get("input_dim")
+            if input_param is None:
+                raise ValueError(
+                    "A preprocessor with observation_dim_offset requires "
+                    "the model to declare input_dim."
+                )
+            model_input_dim = component_params["model"].get("input_dim")
+            if model_input_dim is None:
+                if not input_param.has_default:
+                    raise ValueError(
+                        "model.input_dim is required to resolve the "
+                        "preprocessor observation dimension."
+                    )
+                model_input_dim = input_param.default
+            observation_dim = int(model_input_dim) + int(
+                observation_dim_offset
+            )
+        if observation_dim is None:
+            return
+        _set_shared_param(
+            component_params["trajectory_encoder"],
+            "input_dim",
+            int(observation_dim),
             "trajectory_encoder",
         )
 

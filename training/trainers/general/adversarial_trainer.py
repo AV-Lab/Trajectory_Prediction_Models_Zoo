@@ -591,6 +591,7 @@ class AdversarialTrainer(BaseTrainer):
             None.
         """
         for epoch in range(self.start_epoch, self.epochs + 1):
+            self._set_loader_epoch(train_loader, epoch)
             train_losses = self.train_epoch(train_loader)
             should_validate = (
                 val_loader is not None

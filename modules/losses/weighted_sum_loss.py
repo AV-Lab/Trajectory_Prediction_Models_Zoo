@@ -16,6 +16,8 @@ class WeightedSumLoss(nn.Module):
         self.names = [str(term["name"]) for term in self.terms]
         self.weights = [float(term["weight"]) for term in self.terms]
         self.last_terms = {}
+        self.last_weighted_terms = {}
+        self.last_diagnostics = {}
 
     def _validate_parameters(self):
         """Validate configured composite-loss parameters.
@@ -34,6 +36,8 @@ class WeightedSumLoss(nn.Module):
             raise TypeError("WeightedSumLoss expects a prediction dictionary.")
         total = None
         recorded = {}
+        recorded_weighted = {}
+        diagnostics = {}
         for name, key, weight, loss in zip(
             self.names, self.keys, self.weights, self.losses
         ):
@@ -44,6 +48,17 @@ class WeightedSumLoss(nn.Module):
                 value = value.mean()
             recorded[name] = value.detach()
             weighted = weight * value
+            recorded_weighted[name] = weighted.detach()
+            child_diagnostics = getattr(loss, "last_diagnostics", None)
+            if child_diagnostics is not None:
+                if not isinstance(child_diagnostics, dict):
+                    raise TypeError(f"Loss {name!r} last_diagnostics must be a dictionary.")
+                diagnostics[name] = {
+                    key: item.detach() if isinstance(item, torch.Tensor) else item
+                    for key, item in child_diagnostics.items()
+                }
             total = weighted if total is None else total + weighted
         self.last_terms = recorded
+        self.last_weighted_terms = recorded_weighted
+        self.last_diagnostics = diagnostics
         return total if total is not None else torch.tensor(0.0)

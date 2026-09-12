@@ -99,6 +99,7 @@ class SceneLoader(DataLoader):
                 "sliding_window",
                 "native_fps",
                 "sample_fps",
+                "load_map",
             )
         }
         payload = {

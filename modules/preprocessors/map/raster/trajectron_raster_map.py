@@ -7,7 +7,11 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw
 
-from .base import BaseMapFeaturePreprocessor, map_layers_from_data
+from ..base import (
+    BaseMapFeaturePreprocessor,
+    map_layers_from_data,
+    require_map_data,
+)
 
 
 class TrajectronRasterMapPreprocessor(BaseMapFeaturePreprocessor):
@@ -147,7 +151,7 @@ class TrajectronRasterMapPreprocessor(BaseMapFeaturePreprocessor):
                 "TrajectronRasterMapPreprocessor requires a valid center for every "
                 "selected object."
             )
-        map_data = sample.get("map_data") or {}
+        map_data = require_map_data(sample)
         layers = map_layers_from_data(map_data)
         available = bool(map_data.get("available", False)) and any(
             layers.get(name) for name in self.layer_names

@@ -114,7 +114,7 @@ class _GRIPGraphBlock(nn.Module):
 
 
 class GRIPGraphEncoder(InteractionEncoder):
-    """Encode velocity histories using GRIP++ graph-temporal blocks.
+    """Encode displacement histories using GRIP++ graph-temporal blocks.
 
     This component reproduces the released implementation's dense graph
     operation: exact-hop fixed partitions are normalized, a separate learned
@@ -127,7 +127,7 @@ class GRIPGraphEncoder(InteractionEncoder):
     (self/direct/two-hop) at forward time, keeping ``max_hop`` a model property.
 
     Args:
-        input_dim: Velocity feature dimension.
+        input_dim: Displacement feature dimension.
         embedding_dim: Output graph-feature dimension.
         num_layers: Number of graph-temporal blocks.
         temporal_kernel_size: Odd temporal convolution kernel size.
@@ -136,7 +136,7 @@ class GRIPGraphEncoder(InteractionEncoder):
         normalization_epsilon: Positive degree stabilizer.
 
     Input:
-        velocity_history: Tensor shaped ``[B,N,T,input_dim]``.
+        displacement_history: Tensor shaped ``[B,N,T,input_dim]``.
         graph_features: Dictionary with ``spatial_adjacency [B,N,N]``.
         agent_mask: Valid-agent mask shaped ``[B,N]``.
         max_hop: Either one or two.
@@ -264,7 +264,7 @@ class GRIPGraphEncoder(InteractionEncoder):
 
     def forward(
         self,
-        velocity_history,
+        displacement_history,
         graph_features,
         agent_mask,
         max_hop,
@@ -272,7 +272,7 @@ class GRIPGraphEncoder(InteractionEncoder):
         """Apply fixed-plus-learned graph and temporal convolutions.
 
         Args:
-            velocity_history: Tensor shaped ``[B,N,T,input_dim]``.
+            displacement_history: Tensor shaped ``[B,N,T,input_dim]``.
             graph_features: Dictionary containing direct spatial adjacency.
             agent_mask: Valid-agent mask shaped ``[B,N]``.
             max_hop: Maximum graph hop, either one or two.
@@ -280,20 +280,23 @@ class GRIPGraphEncoder(InteractionEncoder):
         Returns:
             Encoded tensor shaped ``[B,N,T,embedding_dim]``.
         """
-        if velocity_history.dim() != 4:
-            raise ValueError("velocity_history must have shape [B,N,T,C].")
-        batch_size, num_agents, _, feature_dim = velocity_history.shape
+        if displacement_history.dim() != 4:
+            raise ValueError("displacement_history must have shape [B,N,T,C].")
+        batch_size, num_agents, _, feature_dim = displacement_history.shape
         if feature_dim != self.input_dim:
-            raise ValueError("velocity_history feature dimension is incorrect.")
+            raise ValueError("displacement_history feature dimension is incorrect.")
         if num_agents != self.max_agents:
             raise ValueError("GRIP++ inputs must use configured max_agents.")
-        if agent_mask.shape != velocity_history.shape[:2]:
+        if agent_mask.shape != displacement_history.shape[:2]:
             raise ValueError("agent_mask must have shape [B,N].")
         spatial_adjacency = graph_features["spatial_adjacency"]
         if spatial_adjacency.shape != (batch_size, num_agents, num_agents):
             raise ValueError("spatial_adjacency must have shape [B,N,N].")
 
-        agent_mask = agent_mask.to(device=velocity_history.device, dtype=torch.bool)
+        agent_mask = agent_mask.to(
+            device=displacement_history.device,
+            dtype=torch.bool,
+        )
         fixed_graph = self._build_fixed_graph(
             spatial_adjacency,
             agent_mask,
@@ -301,7 +304,7 @@ class GRIPGraphEncoder(InteractionEncoder):
         )
         num_partitions = fixed_graph.size(1)
         pair_mask = agent_mask[:, None, :, None] & agent_mask[:, None, None, :]
-        features = velocity_history.permute(0, 3, 2, 1).contiguous()
+        features = displacement_history.permute(0, 3, 2, 1).contiguous()
         features = self.input_normalization(features)
         for index, layer in enumerate(self.layers):
             graph = fixed_graph + self.trainable_graphs[

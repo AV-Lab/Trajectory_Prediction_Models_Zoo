@@ -24,7 +24,8 @@ class TrackLoader:
     reads every scene once per epoch, keeps objects whose ``use_as_past`` flag
     is true, and buffers those tracks until ``batch_size`` is reached. Map,
     sensor, ego, and surrounding-agent context are intentionally excluded; a
-    model requiring any scene context must use ``SceneLoader`` instead.
+    model requiring any scene context must use ``SceneLoader`` instead. An
+    optional track sampler filters epoch membership before this same buffering.
     """
 
     layout = "track"
@@ -35,6 +36,8 @@ class TrackLoader:
         batch_size,
         shuffle,
         num_workers,
+        track_sampler=None,
+        require_stable_ids=False,
     ):
         """Initialize buffered track batching over a scene dataset.
 
@@ -43,6 +46,9 @@ class TrackLoader:
             batch_size: Maximum number of independent tracks per output batch.
             shuffle: Whether to shuffle scene and within-scene track order.
             num_workers: Number of worker processes used to load scenes.
+            track_sampler: Optional epoch selection over stable track-window IDs.
+            require_stable_ids: Reject scenes without a real sample_id, including
+                during the assignment pass before a sampler has been attached.
 
         Returns:
             None.
@@ -51,6 +57,8 @@ class TrackLoader:
         self.batch_size = int(batch_size)
         self.shuffle = bool(shuffle)
         self.num_workers = int(num_workers)
+        self.track_sampler = track_sampler
+        self.require_stable_ids = bool(require_stable_ids) or track_sampler is not None
         self._known_num_batches = None
         self._validate_parameters()
 
@@ -87,10 +95,16 @@ class TrackLoader:
         """
         buffer = []
         num_batches = 0
+        if self.track_sampler is not None:
+            self.track_sampler.start_iteration()
 
         for sample in self._scene_loader:
             if not isinstance(sample, dict):
                 raise TypeError("Track datasets must return sample dictionaries.")
+            if self.require_stable_ids:
+                sample_id = sample.get("sample_id")
+                if sample_id is None or not str(sample_id):
+                    raise ValueError("Track sampling requires a non-empty source sample_id.")
 
             objects = sample.get("objects", [])
             if not isinstance(objects, (list, tuple)):
@@ -100,6 +114,11 @@ class TrackLoader:
                 obj for obj in objects
                 if bool(obj["use_as_past"])
             ]
+            if self.track_sampler is not None:
+                eligible_objects = [
+                    obj for obj in eligible_objects
+                    if self.track_sampler.accept(sample["sample_id"], obj)
+                ]
             if self.shuffle and len(eligible_objects) > 1:
                 order = torch.randperm(len(eligible_objects)).tolist()
                 eligible_objects = [eligible_objects[index] for index in order]
@@ -111,14 +130,21 @@ class TrackLoader:
                 num_batches += 1
                 yield self._build_batch(records)
 
+        if self.track_sampler is not None:
+            self.track_sampler.finish_iteration()
         if buffer:
             num_batches += 1
             yield self._build_batch(buffer)
 
         self._known_num_batches = num_batches
 
+    def set_epoch(self, epoch):
+        """Select an explicit sampling epoch without advancing it on iteration."""
+        if self.track_sampler is not None:
+            self.track_sampler.set_epoch(epoch)
+
     def __len__(self):
-        """Return the batch count once one complete epoch has established it.
+        """Return the selected count, or the ordinary loader's observed count.
 
         Args:
             None.
@@ -127,9 +153,11 @@ class TrackLoader:
             Number of batches emitted by a complete epoch.
 
         Raises:
-            TypeError: Before the first complete iteration, because determining
-                the exact track count would require eagerly loading all scenes.
+            TypeError: Without sampling, before the first complete iteration:
+                determining the track count requires reading all scenes.
         """
+        if self.track_sampler is not None:
+            return (self.track_sampler.num_selected + self.batch_size - 1) // self.batch_size
         if self._known_num_batches is None:
             raise TypeError(
                 "TrackLoader length is unknown until its first complete epoch."
@@ -151,7 +179,7 @@ class TrackLoader:
         scene_ids = []
 
         for batch_index, (sample, source_object) in enumerate(records):
-            sample_id = (
+            sample_id = sample["sample_id"] if self.require_stable_ids else (
                 sample.get("sample_id")
                 or sample.get("scenario_id")
                 or f"sample_{batch_index}"

@@ -1,7 +1,7 @@
 component_type: map_preprocessor
 name: trajectron_raster_map
 aliases: []
-class_path: modules.preprocessors.map.trajectron_raster_map.TrajectronRasterMapPreprocessor
+class_path: modules.preprocessors.map.raster.TrajectronRasterMapPreprocessor
 description: Heading-aligned semantic raster patches from unified vector maps.
 
 params:

@@ -1,0 +1,67 @@
+component_type: model
+name: light_map_lstm
+aliases: []
+class_path: models.neural.lstm.light_map_lstm.LightMapLSTM
+description: Motion and route encoders with hierarchical route-point attention and fusion before a temporal LSTM decoder and prediction head.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  input_dim: {type: int, default: 2}
+  hidden_dim: {type: int, default: 256}
+  dropout: {type: float, default: 0.0}
+  num_modes: {type: int, default: 1}
+  decoder_hidden_dim:
+    type: any
+    default: null
+    description: Post-fusion LSTM hidden width; null uses hidden_dim.
+  decoder_num_layers:
+    type: int
+    default: 2
+    description: Number of recurrent layers in the post-fusion temporal LSTM.
+  attention_num_heads: {type: int, default: 4}
+
+contracts:
+  training_input: "scene-layout trajectories and lane map"
+  inference_input: "one raw scene sample containing objects and map_data"
+  output: "one trajectory, horizon route weights [B,N,R], route-following loss payload, and optional diagnostic point attention [B,N,R,T,P]"
+
+compatibility:
+  dataloaders: [scene]
+  preprocessors: [displacement, relative_position]
+  postprocessors: [position, translation]
+  trajectory_encoders: [lstm, mlp]
+  heads: [point, gaussian, bivariate_gaussian]
+  losses: [weighted_sum]
+  map:
+    preprocessors: [light_map]
+    encoders: [light_map]
+
+metadata:
+  allow_extra_params: false
+  trainable: true
+  default_trainer: gradient
+  default_loss: weighted_sum
+  default_trajectory_encoder: lstm
+  objectives:
+    point:
+      - {name: mse, key: trajectory, weight: 1.0}
+      - {name: route_following, key: route_following, weight: 1.0}
+    gaussian:
+      - {name: nll, key: trajectory, weight: 1.0}
+      - {name: route_following, key: route_following, weight: 1.0}
+    bivariate_gaussian:
+      - {name: bivariate_nll, key: trajectory, weight: 1.0}
+      - {name: route_following, key: route_following, weight: 1.0}
+  composition:
+    head:
+      constructor_arg: prediction_head
+      input_dim_from: hidden_dim
+      params_from:
+        num_modes: num_modes
+    components:
+      trajectory_encoder: trajectory_encoder
+      preprocessor: preprocessor
+      postprocessor: postprocessor
+      map_preprocessor: map_preprocessor
+      map_encoder: map_encoder

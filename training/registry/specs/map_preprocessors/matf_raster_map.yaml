@@ -1,7 +1,7 @@
 component_type: map_preprocessor
 name: matf_raster_map
 aliases: []
-class_path: modules.preprocessors.map.MATFRasterMapPreprocessor
+class_path: modules.preprocessors.map.raster.MATFRasterMapPreprocessor
 description: One global non-rotated semantic raster aligned with the MATF scene grid.
 
 params:
