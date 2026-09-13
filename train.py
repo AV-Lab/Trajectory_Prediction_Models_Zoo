@@ -24,8 +24,11 @@ training/trainers/
     Owns optimization, validation loss, scheduling, and checkpointing.
 """
 
-import torch
 import argparse
+import random
+
+import numpy as np
+import torch
 
 from training.config import build_config, parse_component_param_args
 from training.pipeline import TrainingPipeline
@@ -88,8 +91,10 @@ def build_parser():
     parser.add_argument("--min_obs_len", type=str, default=None)
     parser.add_argument("--min_pred_len", type=str, default=None)
     parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--seed", type=int, default=None, help="Optional training seed for Python, NumPy, and PyTorch (0 <= seed < 2**32); does not force deterministic kernels.")
     parser.add_argument("--eval_every", type=int, default=1)
     parser.add_argument("--save_dir", default="checkpoints")
+    parser.add_argument("--light_map_diagnostics_every", type=int, default=0, help="Log LightMap fusion diagnostics for the first 3 updates and every N updates after that; 0 disables logging.")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--model", dest="model", default=DEFAULT_COMPONENTS["model"], choices=list_component_names("model"), help=f"Model component name (default: {DEFAULT_COMPONENTS['model']}).")
     parser.add_argument("--trainer", default=DEFAULT_COMPONENTS["trainer"], choices=["auto", *list_component_names("trainer")], help="Training strategy component (default: selected by the model).")
@@ -124,6 +129,10 @@ def parse_args(argv=None):
     """
     parser = build_parser()
     args, unknown = parser.parse_known_args(argv)
+    if args.seed is not None and not 0 <= args.seed < 2**32:
+        parser.error("--seed must satisfy 0 <= seed < 2**32.")
+    if args.light_map_diagnostics_every < 0:
+        parser.error("--light_map_diagnostics_every must be nonnegative.")
     raw_component_params = parse_component_param_args(unknown, COMPONENT_TYPES)
     return args, raw_component_params
 
@@ -144,8 +153,22 @@ def main(argv=None):
     """
     args, raw_component_params = parse_args(argv)
     cfg = build_config(args, raw_component_params, DEFAULT_COMPONENTS)
+    if args.seed is not None:
+        random.seed(args.seed)
+        np.random.seed(args.seed)
+        # Seeds CPU and CUDA RNGs without enabling deterministic algorithms.
+        torch.manual_seed(args.seed)
     pipeline = TrainingPipeline.from_config(cfg)
-    pipeline.fit()
+    if args.light_map_diagnostics_every:
+        from training.light_map_diagnostics import LightMapDiagnostics
+
+        with LightMapDiagnostics(
+            pipeline.model, getattr(pipeline.trainer, "optimizer", None),
+            args.save_dir, every=args.light_map_diagnostics_every,
+        ):
+            pipeline.fit()
+    else:
+        pipeline.fit()
 
 
 if __name__ == "__main__":

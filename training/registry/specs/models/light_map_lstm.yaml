@@ -2,7 +2,7 @@ component_type: model
 name: light_map_lstm
 aliases: []
 class_path: models.neural.lstm.light_map_lstm.LightMapLSTM
-description: Motion and route encoders with hierarchical route-point attention and fusion before a temporal LSTM decoder and prediction head.
+description: Motion and route encoders with hierarchical route-point attention and normalized residual fusion before a temporal LSTM decoder and prediction head.
 
 params:
   obs_len: {type: int, required: true}
@@ -20,6 +20,14 @@ params:
     default: 2
     description: Number of recurrent layers in the post-fusion temporal LSTM.
   attention_num_heads: {type: int, default: 4}
+  route_fusion_scale_init:
+    type: float
+    default: 0.1
+    description: Initial learned sigmoid scale of the normalized map-conditioned residual; strictly between 0 and 1. Not a loss weight.
+  use_map_context:
+    type: bool
+    default: true
+    description: Temporary debug ablation. False zeros projected map context before fusion, preserving the residual, route eligibility and corridor loss.
 
 contracts:
   training_input: "scene-layout trajectories and lane map"

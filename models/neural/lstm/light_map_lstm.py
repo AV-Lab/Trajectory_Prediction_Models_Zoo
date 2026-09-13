@@ -15,16 +15,17 @@ class LightMapLSTM(ContextLSTM):
     """Attend to routes before temporally decoding the fused future sequence.
 
     Observed motion plus learned timestep embeddings query route geometry.
-    A recurrent decoder then processes the fused sequence before the head
-    predicts coordinates. Agents without usable routes use the same decoder
-    with motion-only queries. Ground-truth routes are never decoder inputs.
+    A normalized, scaled map-conditioned residual augments the motion queries
+    before recurrent decoding and coordinate prediction. Agents without usable
+    routes use the same decoder with motion-only queries. Ground-truth routes
+    are never decoder inputs.
     """
 
     def __init__(
         self, prediction_head, trajectory_encoder, map_encoder, obs_len,
         pred_len, input_dim, hidden_dim, dropout, num_modes, decoder_hidden_dim,
         decoder_num_layers, attention_num_heads, preprocessor, map_preprocessor,
-        postprocessor,
+        postprocessor, route_fusion_scale_init=0.1, use_map_context=True,
     ):
         super().__init__(
             prediction_head=prediction_head,
@@ -79,6 +80,18 @@ class LightMapLSTM(ContextLSTM):
             nn.GELU(), nn.Dropout(self.dropout),
             nn.Linear(self.hidden_dim, self.hidden_dim),
         )
+        # Control the map update at the decoder boundary while keeping a direct
+        # motion path. A non-affine norm cannot learn to undo this scale control.
+        self.route_fusion_norm = nn.LayerNorm(
+            self.hidden_dim, elementwise_affine=False,
+        )
+        scale = float(route_fusion_scale_init)
+        if not math.isfinite(scale) or not 0.0 < scale < 1.0:
+            raise ValueError("route_fusion_scale_init must be finite and between 0 and 1.")
+        self.route_fusion_scale_logit = nn.Parameter(
+            torch.tensor(math.log(scale / (1.0 - scale))),
+        )
+        self.use_map_context = bool(use_map_context)
 
     def preprocess(self, batch):
         """Add relative GT positions to loss targets, never to model inputs."""
@@ -199,7 +212,13 @@ class LightMapLSTM(ContextLSTM):
         )
         context = torch.einsum("bnr,bnrtd->bntd", route_attention, route_context)
         context = self.point_output(context)
+        if not self.use_map_context:
+            # Temporary debugging control: keep execution/RNG, residual fusion,
+            # eligibility and corridor supervision; remove only decoder context.
+            context = torch.zeros_like(context)
         fused = self.route_fusion(torch.cat((future_queries, context), dim=-1))
+        update = self.route_fusion_norm(fused)
+        fused = future_queries + self.route_fusion_scale_logit.sigmoid() * update
         decoder_inputs = torch.where(eligible[:, :, None, None], fused, future_queries)
         features = self._temporal_decode(decoder_inputs)
         return features, route_attention, point_attention

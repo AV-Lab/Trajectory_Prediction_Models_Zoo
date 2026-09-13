@@ -49,7 +49,7 @@ def build_config(args, raw_component_params, default_components):
             `preprocessor`, `postprocessor`, `scheduler`,
             `trajectory_encoder`, `map_preprocessor` (each a resolved
             `{"name", "params"}` config or None), `training`
-            (epochs/save_dir/device/eval_every), and
+            (epochs/save_dir/device/eval_every/seed), and
             `data` (echoed data-related CLI args for logging/checkpoints).
 
     Raises:
@@ -293,6 +293,7 @@ def build_config(args, raw_component_params, default_components):
             "save_dir": args.save_dir,
             "device": args.device,
             "eval_every": args.eval_every,
+            "seed": args.seed,
         },
         "data": {
             "data_path": args.data_path,
