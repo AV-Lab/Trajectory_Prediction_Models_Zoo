@@ -4,7 +4,9 @@
 
 import torch
 
+from data.datasets.trajectory_cache_dataset import TrajectoryCacheDataset
 from training.map_cache import TrainingMapCache
+from training.trajectory_cache import TrainingTrajectoryCache
 from training.registry import build_component, build_model, build_trainer
 
 
@@ -128,6 +130,19 @@ class TrainingPipeline:
                 flush=True,
             )
 
+        preprocessor_config = config.get("preprocessor")
+        cache_trajectories = (
+            isinstance(preprocessor_config, dict)
+            and preprocessor_config.get("name") not in (None, "none")
+            and preprocessor_config.get("params", {}).get("cache_features", True)
+        )
+        if cache_trajectories:
+            # Install wrappers before DataLoader construction, but leave them
+            # dormant until fit(). Assignment passes and inference stay raw.
+            train_dataset = TrajectoryCacheDataset(train_dataset)
+            if val_dataset is not None:
+                val_dataset = TrajectoryCacheDataset(val_dataset)
+
         print(
             "[train] building dataloaders "
             f"loader={config['dataloader']['name']}",
@@ -212,5 +227,7 @@ class TrainingPipeline:
             The value returned by the selected trainer's ``fit()`` method.
         """
         print("[train] starting training", flush=True)
-        with TrainingMapCache(self.model):
+        with TrainingMapCache(self.model), TrainingTrajectoryCache(
+            self.model, self.train_dataset, self.val_dataset,
+        ):
             return self.trainer.fit(self.train_loader, self.val_loader)

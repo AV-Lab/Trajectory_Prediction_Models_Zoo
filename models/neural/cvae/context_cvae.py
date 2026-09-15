@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Direct conditional VAE with optional map and interaction context."""
-
-import math
+"""Direct conditional VAE with optional category and interaction context."""
 
 import torch
 import torch.nn as nn
 from torch.nn.utils.rnn import pack_padded_sequence
 
 from models.base_model import BaseModel
+from models.components.context import (
+    build_context_residual,
+    category_ids_for_scenes,
+    context_update,
+)
 from models.components.heads import GMMTrajectoryHead, PointHead
 from models.components.trajectory import MLPDecoder
+from utils.categories import CANONICAL_CLASSES
 from utils.neural import build_mlp
 
 
@@ -17,8 +21,7 @@ class ContextCVAE(BaseModel):
     """Direct scene-level CVAE with independently optional context branches.
 
     A registered trajectory encoder represents each valid agent's past.
-    Optional map tokens are pooled with target-conditioned attention, and
-    optional interaction features are encoded into one vector per agent. The
+    Optional categories and interaction features provide context per agent. The
     available representations are fused into the condition used by both the
     learned prior ``p(z | context)`` and posterior
     ``q(z | context, future)``.
@@ -26,7 +29,7 @@ class ContextCVAE(BaseModel):
     Training draws one posterior sample and directly reconstructs the complete
     future sequence. For a point head, public inference draws ``num_modes``
     latent values from the prior. For a GMM head, one latent decode produces
-    ``num_modes`` learned mixture components and their probabilities. Map and
+    ``num_modes`` learned mixture components and their probabilities. Category and
     interaction components can each be absent, present alone, or together.
 
     The model uses the scene dataloader and the configured trajectory
@@ -40,7 +43,6 @@ class ContextCVAE(BaseModel):
         self,
         prediction_head,
         trajectory_encoder,
-        map_encoder,
         obs_len,
         pred_len,
         input_dim,
@@ -55,17 +57,17 @@ class ContextCVAE(BaseModel):
         decoder_hidden_dim,
         decoder_num_layers,
         preprocessor,
-        map_preprocessor,
         interaction_preprocessor,
         interaction_encoder,
         postprocessor,
+        use_category=False,
+        category_embedding_dim=8,
     ):
         """Initialize composed motion, context, latent, and decoder modules.
 
         Args:
             prediction_head: Converts decoder features to trajectory values.
             trajectory_encoder: Encodes the masked past of each agent.
-            map_encoder: Optional encoder returning map tokens and masks.
             obs_len: Number of observed positions.
             pred_len: Number of future positions.
             input_dim: Coordinate or displacement feature dimension.
@@ -80,10 +82,11 @@ class ContextCVAE(BaseModel):
             decoder_hidden_dim: Hidden dimension of the direct decoder MLP.
             decoder_num_layers: Number of direct decoder linear layers.
             preprocessor: Per-agent trajectory preprocessor.
-            map_preprocessor: Optional per-scene map feature preprocessor.
             interaction_preprocessor: Optional per-scene interaction builder.
             interaction_encoder: Optional per-agent interaction encoder.
             postprocessor: Converts predictions to absolute trajectories.
+            use_category: Condition latent distributions and decoding on category.
+            category_embedding_dim: Width of the canonical category embedding.
 
         Returns:
             None.
@@ -91,8 +94,6 @@ class ContextCVAE(BaseModel):
         super().__init__(preprocessor=preprocessor, postprocessor=postprocessor)
         self.prediction_head = prediction_head
         self.trajectory_encoder = trajectory_encoder
-        self.map_encoder = map_encoder
-        self.map_preprocessor = map_preprocessor
         self.interaction_preprocessor = interaction_preprocessor
         self.interaction_encoder = interaction_encoder
         self.obs_len = int(obs_len)
@@ -104,6 +105,8 @@ class ContextCVAE(BaseModel):
         self.dropout = float(dropout)
         self.latent_dim = int(latent_dim)
         self.num_modes = int(num_modes)
+        self.use_category = bool(use_category)
+        self.category_embedding_dim = int(category_embedding_dim)
         self.min_latent_log_variance = float(min_latent_log_variance)
         self.max_latent_log_variance = float(max_latent_log_variance)
         self.trajectory_level_head = bool(
@@ -129,25 +132,12 @@ class ContextCVAE(BaseModel):
             dropout=self.dropout if self.num_layers > 1 else 0.0,
         )
 
-        self.map_dim = (
-            0 if self.map_encoder is None else int(self.map_encoder.embedding_dim)
-        )
         self.interaction_dim = (
             0
             if self.interaction_encoder is None
             else int(self.interaction_encoder.embedding_dim)
         )
-        self.map_query = (
-            None
-            if self.map_encoder is None
-            else nn.Linear(self.hidden_dim, self.map_dim)
-        )
-        self.map_key = (
-            None
-            if self.map_encoder is None
-            else nn.Linear(self.map_dim + 2, self.map_dim)
-        )
-        context_dim = self.map_dim + self.interaction_dim
+        context_dim = self.interaction_dim
         self.context_fusion = (
             None
             if context_dim == 0
@@ -184,6 +174,19 @@ class ContextCVAE(BaseModel):
                 num_layers=decoder_num_layers,
                 dropout=self.dropout,
             )
+
+        # Keep every shared parameter's seeded initialization unchanged when
+        # category conditioning is toggled.
+        self.category_embedding = (
+            nn.Embedding(len(CANONICAL_CLASSES), self.category_embedding_dim)
+            if self.use_category else None
+        )
+        self.category_context_projection, self.category_context_gate = (
+            build_context_residual(
+                self.hidden_dim,
+                self.category_embedding_dim if self.use_category else 0,
+            )
+        )
 
     def set_num_modes(self, num_modes):
         """Set point samples or validate GMM top-mode selection."""
@@ -234,9 +237,17 @@ class ContextCVAE(BaseModel):
                 )
         if self.trajectory_encoder is None:
             raise ValueError("ContextCVAE requires a trajectory_encoder.")
-        if int(self.trajectory_encoder.input_dim) != self.input_dim:
+        if self.preprocessor is None or self.postprocessor is None:
             raise ValueError(
-                "trajectory_encoder.input_dim must match model input_dim."
+                "ContextCVAE requires trajectory pre- and postprocessors."
+            )
+        observation_dim = self.input_dim + int(
+            getattr(self.preprocessor, "observation_dim_offset", 0)
+        )
+        if int(self.trajectory_encoder.input_dim) != observation_dim:
+            raise ValueError(
+                "trajectory_encoder.input_dim must match the preprocessor "
+                "observation dimension."
             )
         encoder_obs_len = getattr(
             self.trajectory_encoder,
@@ -251,15 +262,6 @@ class ContextCVAE(BaseModel):
             raise ValueError(
                 "trajectory_encoder.obs_len does not match preprocessing."
             )
-        if self.preprocessor is None or self.postprocessor is None:
-            raise ValueError(
-                "ContextCVAE requires trajectory pre- and postprocessors."
-            )
-        if (self.map_encoder is None) != (self.map_preprocessor is None):
-            raise ValueError(
-                "ContextCVAE map_preprocessor and map_encoder must be "
-                "configured together."
-            )
         if (self.interaction_encoder is None) != (
             self.interaction_preprocessor is None
         ):
@@ -269,29 +271,13 @@ class ContextCVAE(BaseModel):
             )
         if self.latent_dim < 1 or self.num_modes < 1:
             raise ValueError("latent_dim and num_modes must be positive.")
+        if self.category_embedding_dim < 1:
+            raise ValueError("category_embedding_dim must be positive.")
         if self.min_latent_log_variance > self.max_latent_log_variance:
             raise ValueError(
                 "min_latent_log_variance must not exceed "
                 "max_latent_log_variance."
             )
-        if self.map_encoder is None:
-            return
-        for parameter in ("num_points", "num_routes", "max_segments"):
-            encoder_value = getattr(self.map_encoder, parameter, None)
-            preprocessor_value = getattr(
-                self.map_preprocessor,
-                parameter,
-                None,
-            )
-            if (
-                encoder_value is not None
-                and preprocessor_value is not None
-                and int(encoder_value) != int(preprocessor_value)
-            ):
-                raise ValueError(
-                    f"map_encoder.{parameter} must match "
-                    f"map_preprocessor.{parameter}."
-                )
 
     def prepare_batch(self, samples):
         """Normalize a SceneLoader batch or one canonical scene sample."""
@@ -357,11 +343,6 @@ class ContextCVAE(BaseModel):
             max_agents,
         )
         num_agents = [len(objects) for objects in scenes]
-        map_features = self._prepare_map_features(
-            scenes,
-            batch,
-            max_agents,
-        )
         interaction_features = self._prepare_interaction_features(
             tensors["last_position"],
             tensors["obs_disp"],
@@ -382,8 +363,10 @@ class ContextCVAE(BaseModel):
             "last_position": tensors["last_position"],
             "pred_len": self.pred_len,
         }
-        if map_features is not None:
-            model_input["map_features"] = map_features
+        if self.use_category:
+            model_input["category_ids"] = category_ids_for_scenes(
+                scenes, max_agents, agent_mask=agent_mask,
+            )
         if interaction_features is not None:
             model_input["interaction_features"] = interaction_features
 
@@ -481,6 +464,16 @@ class ContextCVAE(BaseModel):
                 dtype=torch.bool,
             ),
         }
+        observation_field = self.preprocessor.observation_field
+        if observation_field not in tensors:
+            tensors[observation_field] = torch.zeros(
+                batch_size,
+                max_agents,
+                self.obs_len + int(self.preprocessor.sequence_length_offset),
+                self.input_dim + int(
+                    getattr(self.preprocessor, "observation_dim_offset", 0)
+                ),
+            )
         agent_mask = torch.zeros(
             batch_size,
             max_agents,
@@ -489,13 +482,7 @@ class ContextCVAE(BaseModel):
         target_agent = torch.zeros_like(agent_mask)
         for scene_index, objects in enumerate(scenes):
             for agent_index, obj in enumerate(objects):
-                processed = self.preprocessor.process(
-                    past_traj=obj.get("past_traj", []),
-                    current_state=obj.get("current_state"),
-                    future_traj=obj.get("future_traj"),
-                    obs_len=self.obs_len,
-                    pred_len=self.pred_len,
-                )
+                processed = self._preprocess_object(obj)
                 if processed is None:
                     continue
                 self._assign_agent_features(
@@ -528,20 +515,13 @@ class ContextCVAE(BaseModel):
         Returns:
             None.
         """
-        for key in ("obs_traj", "obs_mask", "last_position"):
-            tensors[key][scene_index, agent_index] = processed[key]
-        if "obs_disp" in processed:
-            obs_disp = processed["obs_disp"]
-        else:
-            obs_disp = processed["obs_traj"][1:] - processed["obs_traj"][:-1]
-        tensors["obs_disp"][scene_index, agent_index] = obs_disp
-        if "future_mask" in processed:
-            tensors["future_mask"][scene_index, agent_index] = processed[
-                "future_mask"
-            ]
-            for key in ("future_traj", "future_disp"):
-                if key in processed:
-                    tensors[key][scene_index, agent_index] = processed[key]
+        for key, value in processed.items():
+            if key in tensors:
+                tensors[key][scene_index, agent_index] = value
+        if "obs_disp" not in processed:
+            tensors["obs_disp"][scene_index, agent_index] = (
+                processed["obs_traj"][1:] - processed["obs_traj"][:-1]
+            )
 
     def _observation_mask(self, position_mask):
         """Return the mask matching the configured observation representation."""
@@ -627,58 +607,6 @@ class ContextCVAE(BaseModel):
                 output[scene_index, :count] = value[:count]
             batched[key] = output
         return batched
-
-    def _prepare_map_features(self, scenes, batch, max_agents):
-        """Build optional map features for selected agents.
-
-        Args:
-            scenes: Selected object lists.
-            batch: Scene batch containing raw samples and stable identities.
-            max_agents: Shared padded agent dimension.
-
-        Returns:
-            Batched map tensors, or ``None`` when map context is disabled.
-        """
-        if self.map_preprocessor is None:
-            return None
-        samples = batch.get("samples", [])
-        namespace = batch.get("cache_namespace")
-        per_scene = []
-        for scene_index, objects in enumerate(scenes):
-            sample = (
-                samples[scene_index]
-                if scene_index < len(samples)
-                else {}
-            )
-            stable_sample_id = (
-                sample.get("sample_id") if isinstance(sample, dict) else None
-            )
-            track_ids = [obj.get("track_id") for obj in objects]
-            cache_identity = None
-            if (
-                namespace is not None
-                and stable_sample_id is not None
-                and all(track_id is not None for track_id in track_ids)
-            ):
-                cache_identity = {
-                    "namespace": namespace,
-                    "sample_id": stable_sample_id,
-                    "scene_id": sample.get("scene_id"),
-                    "track_ids": track_ids,
-                }
-            features = self.map_preprocessor.process_sample(
-                sample if isinstance(sample, dict) else {},
-                objects=objects,
-                cache_identity=cache_identity,
-            )
-            tensors = {
-                key: value
-                for key, value in features.items()
-                if torch.is_tensor(value)
-            }
-            tensors.pop("target_headings", None)
-            per_scene.append(tensors)
-        return self._batch_features(per_scene, max_agents, "Map")
 
     def _prepare_interaction_features(
         self,
@@ -808,66 +736,6 @@ class ContextCVAE(BaseModel):
         )
         return self.motion_projection(encoded)
 
-    def _encode_map(self, motion, inputs):
-        """Encode and attend to optional map tokens.
-
-        Args:
-            motion: Motion features shaped ``[B, N, hidden_dim]``.
-            inputs: Model input containing optional map tensors.
-
-        Returns:
-            ``(map_context, map_attention)``, or ``(None, None)``.
-        """
-        if self.map_encoder is None:
-            return None, None
-        features = inputs.get("map_features")
-        if not isinstance(features, dict):
-            raise TypeError("inputs['map_features'] must be a dictionary.")
-        encoded = self.map_encoder(**features)
-        if not isinstance(encoded, tuple) or len(encoded) != 3:
-            raise TypeError(
-                "Map encoder must return "
-                "(map_tokens, map_mask, map_positions)."
-            )
-        tokens, map_mask, positions = encoded
-        agent_mask = inputs.get("agent_mask")
-        if agent_mask is not None:
-            map_mask = map_mask & agent_mask.to(
-                device=map_mask.device,
-                dtype=torch.bool,
-            ).unsqueeze(-1)
-        return self._attend_map(motion, tokens, map_mask, positions)
-
-    def _attend_map(self, motion, tokens, map_mask, positions):
-        """Pool map tokens with masked motion-conditioned attention.
-
-        Args:
-            motion: Motion queries shaped ``[B, N, hidden_dim]``.
-            tokens: Map tokens shaped ``[B, N, P, map_dim]``.
-            map_mask: Valid-map mask shaped ``[B, N, P]``.
-            positions: Map-token positions shaped ``[B, N, P, 2]``.
-
-        Returns:
-            Map context ``[B, N, map_dim]`` and attention ``[B, N, P]``.
-        """
-        map_mask = map_mask.to(device=tokens.device, dtype=torch.bool)
-        positions = positions.to(device=tokens.device, dtype=tokens.dtype)
-        query = self.map_query(motion).unsqueeze(-2)
-        keys = self.map_key(torch.cat([tokens, positions], dim=-1))
-        scores = (query * keys).sum(dim=-1) / math.sqrt(self.map_dim)
-        scores = scores.masked_fill(
-            ~map_mask,
-            torch.finfo(scores.dtype).min,
-        )
-        weights = torch.softmax(scores, dim=-1)
-        weights = weights * map_mask.to(dtype=weights.dtype)
-        weights = weights / weights.sum(
-            dim=-1,
-            keepdim=True,
-        ).clamp_min(1.0)
-        context = (weights.unsqueeze(-1) * tokens).sum(dim=-2)
-        return torch.nan_to_num(context), torch.nan_to_num(weights)
-
     def _encode_interaction(self, inputs, batch_size, num_agents):
         """Encode optional interaction features.
 
@@ -900,24 +768,22 @@ class ContextCVAE(BaseModel):
     def _fuse_context(
         self,
         motion,
-        map_context,
         interaction_context,
         agent_mask,
+        category_ids=None,
     ):
         """Fuse motion with every configured context representation.
 
         Args:
             motion: Motion features shaped ``[B, N, hidden_dim]``.
-            map_context: Optional map features shaped ``[B, N, map_dim]``.
             interaction_context: Optional interaction features.
             agent_mask: Valid-agent mask shaped ``[B, N]``.
+            category_ids: Canonical category indices shaped ``[B, N]``.
 
         Returns:
             Conditional features shaped ``[B, N, hidden_dim]``.
         """
         features = [motion]
-        if map_context is not None:
-            features.append(map_context)
         if interaction_context is not None:
             features.append(interaction_context)
         condition = (
@@ -925,6 +791,16 @@ class ContextCVAE(BaseModel):
             if self.context_fusion is None
             else self.context_fusion(torch.cat(features, dim=-1))
         )
+        if self.use_category:
+            if not torch.is_tensor(category_ids) or category_ids.shape != motion.shape[:2]:
+                raise ValueError("category_ids must have shape [B,N].")
+            category = self.category_embedding(category_ids)
+            condition = condition + context_update(
+                motion,
+                category,
+                self.category_context_projection,
+                self.category_context_gate,
+            )
         if agent_mask is not None:
             condition = condition * agent_mask.to(
                 device=condition.device,
@@ -1029,10 +905,9 @@ class ContextCVAE(BaseModel):
             inputs: Model-input dictionary.
 
         Returns:
-            Fused condition and optional map-attention weights.
+            Fused condition used by the prior, posterior, and decoder.
         """
         motion = self._encode_motion(inputs)
-        map_context, map_attention = self._encode_map(motion, inputs)
         interaction = self._encode_interaction(
             inputs,
             motion.size(0),
@@ -1040,11 +915,11 @@ class ContextCVAE(BaseModel):
         )
         condition = self._fuse_context(
             motion,
-            map_context,
             interaction,
             inputs.get("agent_mask"),
+            inputs.get("category_ids"),
         )
-        return condition, map_attention
+        return condition
 
     def forward(self, inputs):
         """Reconstruct futures and return loss-facing latent parameters.
@@ -1055,14 +930,14 @@ class ContextCVAE(BaseModel):
 
         Returns:
             Dictionary containing ``reconstruction``, target-only ``latent``
-            parameters, and optional ``map_attention``.
+            parameters.
         """
         pred_len = int(inputs.get("pred_len", self.pred_len))
         if pred_len != self.pred_len:
             raise ValueError(
                 "ContextCVAE pred_len must match its configured horizon."
             )
-        condition, map_attention = self._encode_condition(inputs)
+        condition = self._encode_condition(inputs)
         future = inputs.get("future")
         future_mask = inputs.get("future_mask")
         distributions = self._compute_latent_distributions(
@@ -1145,7 +1020,6 @@ class ContextCVAE(BaseModel):
                     else posterior_log_variance[latent_mask]
                 ),
             },
-            "map_attention": map_attention,
         }
 
     def postprocess(self, raw_output, model_input):
@@ -1265,7 +1139,7 @@ class ContextCVAE(BaseModel):
         was_training = self.training
         self.eval()
         try:
-            condition, _ = self._encode_condition(inputs)
+            condition = self._encode_condition(inputs)
             prior_mean, prior_log_variance, _, _ = (
                 self._compute_latent_distributions(condition)
             )
@@ -1278,6 +1152,7 @@ class ContextCVAE(BaseModel):
                 inputs["last_position"],
             )
             valid_agents = inputs["agent_mask"]
+            valid_agent_rows = valid_agents.detach().cpu().tolist()
             prediction = {
                 "trajectories": output["trajectories"][valid_agents],
                 "probabilities": (
@@ -1292,8 +1167,11 @@ class ContextCVAE(BaseModel):
                 ),
                 "track_ids": [
                     track_id
-                    for scene_track_ids in model_batch["metadata"]["track_ids"]
-                    for track_id in scene_track_ids
+                    for scene_track_ids, scene_mask in zip(
+                        model_batch["metadata"]["track_ids"], valid_agent_rows,
+                    )
+                    for track_id, valid in zip(scene_track_ids, scene_mask)
+                    if valid
                 ],
             }
             return self._move_to_device(prediction, torch.device("cpu"))

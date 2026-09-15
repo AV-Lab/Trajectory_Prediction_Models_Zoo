@@ -57,10 +57,10 @@ class LightMapDiagnostics:
         try:
             self._write({
                 "type": "metadata", "model": type(self.model).__name__,
-                "use_map_context": self.model.use_map_context,
+                "route_pooling": "uniform",
                 "optimizer": type(self.optimizer).__name__, "every": self.every,
                 "first_updates": 3, "step_origin": "1-based within this fit",
-                "activation_scope": "valid route-following agents with usable routes",
+                "activation_scope": "valid map-eligible agents with usable routes",
                 "tensor_gradient_scope": "active agents, ordinary batch loss backward",
                 "parameter_gradient_scope": "whole batch, pre-step, after trainer clipping",
                 "gate_scope": "layer 0, t=0 only, zero initial hidden/cell state",
@@ -175,7 +175,7 @@ class LightMapDiagnostics:
                 "map_encoder": list(self.model.map_encoder.parameters()),
                 "motion_encoder": list(self.model.trajectory_encoder.parameters())
                                   + list(self.model.motion_projection.parameters()),
-                "attention": [p for name in ("map_query", "map_key", "point_query", "point_key", "point_value", "point_output")
+                "point_attention": [p for name in ("point_query", "point_key", "point_value", "point_output")
                               for p in getattr(self.model, name).parameters()],
                 "fusion": list(self.model.route_fusion.parameters())
                           + [self.model.route_fusion_scale_logit],

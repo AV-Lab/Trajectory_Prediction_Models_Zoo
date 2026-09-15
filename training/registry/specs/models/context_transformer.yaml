@@ -2,7 +2,7 @@ component_type: model
 name: context_transformer
 aliases: []
 class_path: models.neural.transformer.context_transformer.ContextTransformer
-description: Scene Transformer with independently optional vector-map and topological agent-graph context.
+description: Scene Transformer with optional canonical category and topological agent-graph context.
 
 params:
   obs_len: {type: int, required: true}
@@ -17,22 +17,24 @@ params:
   activation: {type: str, default: gelu, choices: [relu, gelu]}
   norm_first: {type: bool, default: true}
   num_modes: {type: int, default: 1}
+  use_category: {type: bool, default: false}
+  category_embedding_dim: {type: int, default: 8}
 
 contracts:
-  training_input: "scene-layout observations with independently optional map and graph context"
-  inference_input: "one raw scene dictionary containing objects and optional map data"
+  training_input: "scene-layout observations with optional category and graph context"
+  inference_input: "one raw scene dictionary containing objects and canonical categories"
   output: "single raw trajectory or K point trajectories with confidence logits"
 
 compatibility:
   trainers: [gradient]
   dataloaders: [scene]
-  preprocessors: [displacement, relative_position]
+  preprocessors: [displacement, relative_position, heading_relative_position]
   postprocessors: [position, translation]
   heads: [point, gaussian, bivariate_gaussian]
   losses: [mse, multimodal_min_k, nll, bivariate_nll]
   map:
-    preprocessors: [vector_map]
-    encoders: [vector_map]
+    preprocessors: []
+    encoders: []
   interaction:
     preprocessors: [topological_graph]
     encoders: [gcn, gat]
@@ -47,7 +49,5 @@ metadata:
     components:
       preprocessor: preprocessor
       postprocessor: postprocessor
-      map_preprocessor: map_preprocessor
-      map_encoder: map_encoder
       interaction_preprocessor: interaction_preprocessor
       interaction_encoder: interaction_encoder

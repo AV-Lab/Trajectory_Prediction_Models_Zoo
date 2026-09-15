@@ -2,7 +2,7 @@ component_type: model
 name: light_map_lstm
 aliases: []
 class_path: models.neural.lstm.light_map_lstm.LightMapLSTM
-description: Motion and route encoders with hierarchical route-point attention and normalized residual fusion before a temporal LSTM decoder and prediction head.
+description: Motion and route-point encoders with timestep point attention, uniform valid-route pooling and normalized residual fusion before a temporal LSTM decoder.
 
 params:
   obs_len: {type: int, required: true}
@@ -19,20 +19,19 @@ params:
     type: int
     default: 2
     description: Number of recurrent layers in the post-fusion temporal LSTM.
-  attention_num_heads: {type: int, default: 4}
+  attention_num_heads:
+    type: int
+    default: 4
+    description: Number of learned point-attention heads within each route; route pooling is uniform.
   route_fusion_scale_init:
     type: float
     default: 0.1
     description: Initial learned sigmoid scale of the normalized map-conditioned residual; strictly between 0 and 1. Not a loss weight.
-  use_map_context:
-    type: bool
-    default: true
-    description: Temporary debug ablation. False zeros projected map context before fusion, preserving the residual, route eligibility and corridor loss.
 
 contracts:
   training_input: "scene-layout trajectories and lane map"
   inference_input: "one raw scene sample containing objects and map_data"
-  output: "one trajectory, horizon route weights [B,N,R], route-following loss payload, and optional diagnostic point attention [B,N,R,T,P]"
+  output: "raw head values [B,N,T,C]; optional diagnostics include route_pool_weights [B,N,R] and point_attention [B,N,R,T,P]; public predictions use the standard trajectory/covariance/track-ID contract"
 
 compatibility:
   dataloaders: [scene]
@@ -40,27 +39,20 @@ compatibility:
   postprocessors: [position, translation]
   trajectory_encoders: [lstm, mlp]
   heads: [point, gaussian, bivariate_gaussian]
-  losses: [weighted_sum]
+  losses: [mse, nll, bivariate_nll]
   map:
     preprocessors: [light_map]
     encoders: [light_map]
+  interaction:
+    preprocessors: []
+    encoders: []
 
 metadata:
   allow_extra_params: false
   trainable: true
   default_trainer: gradient
-  default_loss: weighted_sum
+  default_loss: mse
   default_trajectory_encoder: lstm
-  objectives:
-    point:
-      - {name: mse, key: trajectory, weight: 1.0}
-      - {name: route_following, key: route_following, weight: 1.0}
-    gaussian:
-      - {name: nll, key: trajectory, weight: 1.0}
-      - {name: route_following, key: route_following, weight: 1.0}
-    bivariate_gaussian:
-      - {name: bivariate_nll, key: trajectory, weight: 1.0}
-      - {name: route_following, key: route_following, weight: 1.0}
   composition:
     head:
       constructor_arg: prediction_head

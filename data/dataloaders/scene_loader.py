@@ -58,6 +58,13 @@ class SceneLoader(DataLoader):
             collate_fn=self._collate_fn,
         )
 
+    def __iter__(self):
+        iterator = super().__iter__()
+        track_iterator = getattr(self.dataset, "track_iterator", None)
+        if callable(track_iterator):
+            track_iterator(iterator)
+        return iterator
+
     @staticmethod
     def _dataset_cache_namespace(dataset):
         """Build a stable namespace without making the loader own caching."""

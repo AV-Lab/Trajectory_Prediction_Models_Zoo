@@ -73,7 +73,10 @@ def build_parser():
         description="Train a TrajZoo predictor.",
         epilog=(
             "Component params use --component.param value, for example "
-            "--model.hidden_dim 256 --optimizer.lr 0.0005."
+            "--model.hidden_dim 256 --optimizer.lr 0.0005. "
+            "Trajectory caching during fit defaults to enabled; disable it "
+            "with --trajectory_preprocessor.cache_features false "
+            "(alias of --preprocessor.cache_features)."
         ),
     )
 
@@ -85,7 +88,8 @@ def build_parser():
     parser.add_argument("--dataset_seed", type=int, default=42)
     parser.add_argument("--sampling_path", help="Fitted clustering JSON for track undersampling; hierarchical artifacts use mean curvature caps and balanced speed allocation.")
     parser.add_argument("--max_tracks_per_cluster", type=int, help="Positive per-cluster epoch cap, required only for flat version-1 artifacts; forbidden with hierarchical artifacts.")
-    parser.add_argument("--sampling_seed", type=int, default=42, help="Seed for fresh without-replacement training draws each epoch (default: 42).")
+    parser.add_argument("--sampling_seed", type=int, default=42, help="Seed for without-replacement training subset selection (default: 42).")
+    parser.add_argument("--sampling_refresh", choices=["epoch", "fixed"], default="epoch", help="Redraw the training subset each epoch, or keep the first epoch's subset fixed (default: epoch).")
     parser.add_argument("--obs_len", type=str, default=None, help="Observation length as points (8) or duration (3.2s).")
     parser.add_argument("--pred_len", type=str, default=None, help="Prediction length as points (12) or duration (4.8s).")
     parser.add_argument("--min_obs_len", type=str, default=None)

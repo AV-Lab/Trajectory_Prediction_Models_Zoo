@@ -247,13 +247,7 @@ class LSTM(BaseModel):
         for obj in batch["objects"]:
             if not bool(obj["use_as_past"]):
                 continue
-            processed = self.preprocessor.process(
-                past_traj=obj.get("past_traj", []),
-                current_state=obj.get("current_state"),
-                future_traj=obj.get("future_traj"),
-                obs_len=self.obs_len,
-                pred_len=self.pred_len,
-            )
+            processed = self._preprocess_object(obj)
             if processed is None:
                 continue
             observation = processed[self.preprocessor.observation_field]

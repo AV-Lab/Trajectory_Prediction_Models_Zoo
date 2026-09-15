@@ -4,7 +4,11 @@ aliases: []
 class_path: modules.preprocessors.trajectory.RelativePositionPreprocessor
 description: Translates observed and future positions by the final observed position.
 
-params: {}
+params:
+  cache_features:
+    type: bool
+    default: true
+    description: Enable persistent trajectory-feature caching during fit only; standalone preprocessing and inference remain uncached.
 
 contracts:
   input: "one absolute trajectory with optional current and future positions"

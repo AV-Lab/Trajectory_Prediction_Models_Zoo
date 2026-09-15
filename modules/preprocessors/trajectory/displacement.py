@@ -17,6 +17,12 @@ class DisplacementPreprocessor:
     target_field = "future_disp"
     sequence_length_offset = -1
 
+    def __init__(self, cache_features=True):
+        """Record the fit-time cache preference without activating caching."""
+        if not isinstance(cache_features, bool):
+            raise TypeError("cache_features must be a boolean.")
+        self.cache_features = cache_features
+
     def _build_observation(self, past_traj, current_center, obs_len):
         """
         Assemble, pad, and mask the observation sequence (past + current), and

@@ -2,7 +2,7 @@ component_type: model
 name: context_cvae
 aliases: []
 class_path: models.neural.cvae.context_cvae.ContextCVAE
-description: Direct scene-level CVAE with independently optional map and interaction context.
+description: Direct scene-level CVAE with independently optional category and interaction context.
 
 params:
   obs_len: {type: int, required: true}
@@ -18,23 +18,25 @@ params:
   max_latent_log_variance: {type: float, default: 10.0}
   decoder_hidden_dim: {type: any, default: null}
   decoder_num_layers: {type: int, default: 2}
+  use_category: {type: bool, default: false}
+  category_embedding_dim: {type: int, default: 8}
 
 contracts:
-  training_input: "scene-layout trajectories in the selected representation with independently optional map and interaction features"
-  inference_input: "one raw scene sample containing objects and optional map_data"
+  training_input: "scene-layout trajectories with optional canonical category IDs and interaction features; heading features augment observations only"
+  inference_input: "one raw scene sample containing objects with optional canonical agent_class labels"
   output: "point latent samples without probabilities, or learned GMM components with probabilities and covariance"
 
 compatibility:
   trainers: [gradient]
   dataloaders: [scene]
-  preprocessors: [displacement, relative_position]
+  preprocessors: [displacement, relative_position, heading_relative_position]
   trajectory_encoders: [lstm, mlp]
   postprocessors: [position, translation]
   heads: [point, gmm]
   losses: [weighted_sum]
   map:
-    preprocessors: [vector_map]
-    encoders: [vector_map]
+    preprocessors: []
+    encoders: []
   interaction:
     preprocessors: [occupancy_grid, directional_grid, pairwise_neighbors]
     encoders: [occupancy_grid, directional_grid, nearest_neighbor_pooling]
@@ -63,7 +65,5 @@ metadata:
       trajectory_encoder: trajectory_encoder
       preprocessor: preprocessor
       postprocessor: postprocessor
-      map_preprocessor: map_preprocessor
-      map_encoder: map_encoder
       interaction_preprocessor: interaction_preprocessor
       interaction_encoder: interaction_encoder

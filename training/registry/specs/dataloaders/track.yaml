@@ -23,4 +23,4 @@ contracts:
   output: Track-layout dictionary containing unpadded objects with use_as_past=true and aligned identifier lists.
 
 compatibility:
-  preprocessors: [displacement, heading_displacement, heading_relative_position, relative_position]
+  preprocessors: [displacement, heading_relative_position, relative_position]

@@ -217,13 +217,7 @@ class GaussianHMMModel(BaseModel):
         last_positions = []
         track_ids = []
         for obj in batch["objects"]:
-            processed = self.preprocessor.process(
-                past_traj=obj["past_traj"],
-                current_state=obj["current_state"],
-                future_traj=obj["future_traj"],
-                obs_len=self.obs_len,
-                pred_len=self.pred_len,
-            )
+            processed = self._preprocess_object(obj)
             if processed is None:
                 continue
 

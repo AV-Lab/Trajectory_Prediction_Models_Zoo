@@ -4,7 +4,11 @@ aliases: []
 class_path: modules.preprocessors.trajectory.HeadingRelativePositionPreprocessor
 description: Augments D-dimensional relative positions with planar sine/cosine heading change while retaining D-dimensional targets.
 
-params: {}
+params:
+  cache_features:
+    type: bool
+    default: true
+    description: Enable persistent trajectory-feature caching during fit only; standalone preprocessing and inference remain uncached.
 
 contracts:
   input: "one trajectory [T,D], D>=2, with x/y in the first two coordinates"

@@ -29,7 +29,7 @@ class _MaskedResidualConv1D(nn.Module):
 
 
 class LightMapEncoder(nn.Module):
-    """Encode ordered routes into point features and pooled route summaries."""
+    """Encode ordered routes into masked point features."""
 
     def __init__(
         self,
@@ -62,10 +62,6 @@ class LightMapEncoder(nn.Module):
             )
             for dilation in dilations
         ])
-        self.route_projection = nn.Sequential(
-            nn.Linear(3 * self.embedding_dim, self.embedding_dim),
-            nn.LayerNorm(self.embedding_dim),
-        )
 
     def forward(
         self,
@@ -74,7 +70,7 @@ class LightMapEncoder(nn.Module):
         route_mask,
         **unused,
     ):
-        """Return masked point features, route summaries, and both masks."""
+        """Return masked point features and the point/route validity masks."""
         del unused
         if route_points.dim() != 5 or route_points.size(-1) != 4:
             raise ValueError("route_points must have shape [B,N,R,P,4].")
@@ -113,21 +109,7 @@ class LightMapEncoder(nn.Module):
         for convolution in self.route_convolutions:
             values = convolution(values, flat_point_mask)
 
-        safe_lengths = lengths.clamp_min(1)
-        first = values[:, 0]
-        last_indices = (safe_lengths - 1).view(-1, 1, 1).expand(
-            -1, 1, self.embedding_dim,
-        )
-        last = values.gather(1, last_indices).squeeze(1)
-        mean = values.sum(dim=1) / safe_lengths.to(values).unsqueeze(-1)
-        tokens = self.route_projection(torch.cat((first, mean, last), dim=-1))
-        flat_route_mask = route_mask.reshape(-1)
-        tokens = tokens * flat_route_mask.to(tokens).unsqueeze(-1)
-        tokens = tokens.reshape(
-            batch_size, num_agents, num_routes, self.embedding_dim,
-        )
         return {
-            "route_tokens": tokens,
             "point_features": values.reshape(
                 batch_size, num_agents, num_routes, num_points, self.embedding_dim,
             ),

@@ -15,4 +15,4 @@ compatibility:
     preprocessors: [light_map]
 
 contracts:
-  output: "dictionary containing route_tokens [B,N,R,D], point_features [B,N,R,P,D], route_mask [B,N,R], and point_mask [B,N,R,P]"
+  output: "dictionary containing point_features [B,N,R,P,D], route_mask [B,N,R], and point_mask [B,N,R,P]"

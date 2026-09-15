@@ -301,13 +301,7 @@ class MMTransformer(BaseModel):
             for target_index, target in enumerate(scene):
                 if not bool(target["target_agent"]):
                     continue
-                processed = self.preprocessor.process(
-                    past_traj=target.get("past_traj", []),
-                    current_state=target.get("current_state"),
-                    future_traj=target.get("future_traj"),
-                    obs_len=self.obs_len,
-                    pred_len=self.pred_len,
-                )
+                processed = self._preprocess_object(target)
                 center = self._center(target)
                 if processed is None or center is None or "future_traj" not in processed:
                     continue
@@ -415,13 +409,7 @@ class MMTransformer(BaseModel):
                 if not bool(target["target_agent"]):
                     continue
                 center = self._center(target)
-                processed = self.preprocessor.process(
-                    past_traj=target.get("past_traj", []),
-                    current_state=target.get("current_state"),
-                    future_traj=target.get("future_traj"),
-                    obs_len=self.obs_len,
-                    pred_len=self.pred_len,
-                )
+                processed = self._preprocess_object(target)
                 if center is None or processed is None or "future_traj" not in processed:
                     continue
                 valid = torch.nonzero(processed["future_mask"], as_tuple=False)

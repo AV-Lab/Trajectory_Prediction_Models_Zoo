@@ -311,9 +311,12 @@ def build_config(args, raw_component_params, default_components):
             "path": args.sampling_path,
             "max_tracks_per_cluster": args.max_tracks_per_cluster,
             "seed": args.sampling_seed,
+            "refresh": args.sampling_refresh,
         }
     elif args.max_tracks_per_cluster is not None:
         raise ValueError("--max_tracks_per_cluster requires --sampling_path.")
+    elif args.sampling_refresh != "epoch":
+        raise ValueError("--sampling_refresh fixed requires --sampling_path.")
     validate_sampling_config(cfg)
     validate_compatibility(cfg)
     return cfg
@@ -331,6 +334,8 @@ def validate_sampling_config(cfg):
         raise ValueError("--max_tracks_per_cluster must be a positive integer when supplied.")
     if type(sampling.get("seed")) is not int:
         raise ValueError("sampling.seed must be an integer.")
+    if sampling.get("refresh", "epoch") not in ("epoch", "fixed"):
+        raise ValueError("sampling.refresh must be 'epoch' or 'fixed'.")
     if cfg["dataloader"]["name"] != "track":
         raise ValueError("Cluster undersampling currently requires dataloader=track.")
     if cfg["trainer"]["name"] not in {"gradient", "adversarial"}:
@@ -397,7 +402,18 @@ def parse_component_param_args(tokens, component_types):
             valid = ", ".join(component_types)
             raise ValueError(f"Unknown component namespace: {component_type}. Expected one of: {valid}.")
 
-        params_by_component[component_type][param_name] = value
+        component_params = params_by_component[component_type]
+        if (
+            component_type == "preprocessor"
+            and param_name == "cache_features"
+            and param_name in component_params
+            and _parse_bool(component_params[param_name]) != _parse_bool(value)
+        ):
+            raise ValueError(
+                "Conflicting values for --preprocessor.cache_features / "
+                "--trajectory_preprocessor.cache_features."
+            )
+        component_params[param_name] = value
 
     return params_by_component
 
@@ -944,6 +960,7 @@ def _normalize_component_type(component_type):
     aliases = {
         "loader": "dataloader",
         "loader_name": "dataloader",
+        "trajectory_preprocessor": "preprocessor",
     }
     return aliases.get(component_type, component_type)
 

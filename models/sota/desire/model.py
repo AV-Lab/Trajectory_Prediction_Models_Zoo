@@ -223,13 +223,7 @@ class DESIRE(BaseModel):
         }
         for scene_index, objects in enumerate(scenes):
             for agent_index, obj in enumerate(objects):
-                processed = self.preprocessor.process(
-                    past_traj=obj.get("past_traj", []),
-                    current_state=obj.get("current_state"),
-                    future_traj=obj.get("future_traj"),
-                    obs_len=self.obs_len,
-                    pred_len=self.pred_len,
-                )
+                processed = self._preprocess_object(obj)
                 if processed is None:
                     continue
                 for key in ("obs_traj", "obs_mask", "last_position"):

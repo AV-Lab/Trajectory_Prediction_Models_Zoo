@@ -36,16 +36,21 @@ def _capped_equal_budgets(counts, budget):
 
 
 class TrackClusterSampler:
-    """Keep compact window IDs, then draw a capped subset for an explicit epoch.
+    """Keep compact window IDs, drawing per epoch or freezing the first draw.
 
     A window is identified by (sample_id, track_id), not by the physical track
     alone. Selection happens before loader batching and never repeats a window
     within an epoch. No trajectory coordinates or feature arrays are retained.
     """
 
-    def __init__(self, assignments, max_tracks_per_cluster=None, seed=42, *, policy="flat_cap"):
+    def __init__(
+        self, assignments, max_tracks_per_cluster=None, seed=42, *,
+        policy="flat_cap", refresh="epoch",
+    ):
         if policy not in {"flat_cap", "hierarchical_mean"}:
             raise ValueError(f"Unsupported sampling policy: {policy!r}.")
+        if refresh not in ("epoch", "fixed"):
+            raise ValueError("sampling.refresh must be 'epoch' or 'fixed'.")
         if policy == "flat_cap":
             if type(max_tracks_per_cluster) is not int or max_tracks_per_cluster <= 0:
                 raise ValueError("Flat sampling requires a positive integer --max_tracks_per_cluster.")
@@ -54,6 +59,7 @@ class TrackClusterSampler:
         if type(seed) is not int:
             raise ValueError("sampling_seed must be an integer.")
         self.policy = policy
+        self.refresh = refresh
         self.max_tracks_per_cluster = max_tracks_per_cluster
         self.seed = seed
         self._group_by_key = {}
@@ -129,14 +135,16 @@ class TrackClusterSampler:
         ]
 
     def set_epoch(self, epoch):
+        """Select the epoch's subset, retaining the first draw in fixed mode."""
         if type(epoch) is not int or epoch < 0:
             raise ValueError("Sampling requires an explicit non-negative integer epoch.")
-        rng = random.Random(self.seed + epoch)
-        selected = set()
-        for group, keys in self.groups.items():
-            budget = self.budgets[group]
-            selected.update(keys if len(keys) == budget else rng.sample(keys, budget))
-        self._selected = frozenset(selected)
+        if self._selected is None or self.refresh == "epoch":
+            rng = random.Random(self.seed + epoch)
+            selected = set()
+            for group, keys in self.groups.items():
+                budget = self.budgets[group]
+                selected.update(keys if len(keys) == budget else rng.sample(keys, budget))
+            self._selected = frozenset(selected)
         self._seen = None
         self.epoch = epoch
 
@@ -178,7 +186,8 @@ def prepare_track_sampler(dataloader, config, *, obs_len, pred_len, sample_fps):
     )
     cap = config.get("max_tracks_per_cluster")
     policy = "flat_cap" if clusterer.artifact_version == 1 else "hierarchical_mean"
-    print(f"[sampling] policy={policy}", flush=True)
+    refresh = config.get("refresh", "epoch")
+    print(f"[sampling] policy={policy} | refresh={refresh}", flush=True)
     print(f"[sampling] assigning training trajectories using {config['path']}", flush=True)
 
     def assignments():
@@ -186,10 +195,13 @@ def prepare_track_sampler(dataloader, config, *, obs_len, pred_len, sample_fps):
             targets = [obj for obj in batch["objects"] if bool(obj["target_agent"])]
             yield from assign_trajectory_clusters(clusterer, targets)
 
-    sampler = TrackClusterSampler(assignments(), cap, config["seed"], policy=policy)
+    sampler = TrackClusterSampler(
+        assignments(), cap, config["seed"], policy=policy, refresh=refresh,
+    )
     summary = {
         "artifact_id": clusterer.artifact_id,
         "policy": policy,
+        "refresh": refresh,
         "available_tracks": sampler.num_available,
         "retained_tracks": sampler.num_selected,
         "group_counts": sampler.counts,

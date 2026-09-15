@@ -21,7 +21,7 @@ contracts:
 
 compatibility:
   dataloaders: [track]
-  preprocessors: [displacement, heading_displacement, heading_relative_position, relative_position]
+  preprocessors: [displacement, heading_relative_position, relative_position]
   postprocessors: [position, translation]
   trajectory_encoders: [lstm, mlp]
   heads: [point, gaussian, bivariate_gaussian]

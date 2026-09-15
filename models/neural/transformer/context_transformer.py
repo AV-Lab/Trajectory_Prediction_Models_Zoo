@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""Scene Transformer with independently optional map and graph context."""
+"""Scene Transformer with optional category and graph context."""
 
 import torch
 import torch.nn as nn
 
 from models.base_model import BaseModel
+from models.components.context import (
+    build_context_residual,
+    category_ids_for_scenes,
+    context_update,
+)
+from utils.categories import CANONICAL_CLASSES, UNKNOWN
 
 
 class ContextTransformer(BaseModel):
     """Predict scene-agent futures from past motion and optional context.
 
-    Observed displacements are encoded temporally for every valid agent. When
-    configured, a graph encoder exchanges information between agent tokens and
-    a map encoder supplies local vector-map tokens. The future-query decoder
-    attends only to those past-derived memories, so future targets cannot leak
-    into prediction. Map and interaction branches are independently optional.
+    Observed motion is encoded temporally for every valid agent. Optional
+    canonical category embeddings condition the motion through a gated
+    residual, and a graph encoder can exchange information between agents.
+    The future-query decoder attends only to past-derived memories, so future
+    targets cannot leak into prediction.
 
     Input:
-        Scene-layout batches containing object dictionaries and optional maps.
+        Scene-layout batches containing object dictionaries.
 
     Returns:
         A raw ``[B,N,T,C]`` tensor for one mode, or point trajectories and
@@ -43,10 +49,10 @@ class ContextTransformer(BaseModel):
         num_modes,
         preprocessor,
         postprocessor,
-        map_preprocessor=None,
-        map_encoder=None,
         interaction_preprocessor=None,
         interaction_encoder=None,
+        use_category=False,
+        category_embedding_dim=8,
     ):
         """Initialize trajectory, context, attention, and output components.
 
@@ -54,7 +60,7 @@ class ContextTransformer(BaseModel):
             prediction_head: Decoder-feature projection.
             obs_len: Number of observed positions.
             pred_len: Number of predicted positions.
-            input_dim: Per-step trajectory feature dimension.
+            input_dim: Trajectory coordinate dimension.
             model_dim: Transformer token dimension.
             num_heads: Attention heads per Transformer layer.
             num_encoder_layers: Temporal encoder depth.
@@ -64,20 +70,18 @@ class ContextTransformer(BaseModel):
             activation: Transformer activation name.
             norm_first: Whether normalization precedes each sublayer.
             num_modes: Number of directly decoded modes.
-            preprocessor: Trajectory displacement preprocessor.
-            postprocessor: Displacement integration postprocessor.
-            map_preprocessor: Optional per-scene map preprocessor.
-            map_encoder: Optional map-token encoder.
+            preprocessor: Deterministic trajectory representation preprocessor.
+            postprocessor: Absolute-position reconstruction postprocessor.
             interaction_preprocessor: Optional graph constructor.
             interaction_encoder: Optional graph message-passing encoder.
+            use_category: Condition motion on the canonical agent category.
+            category_embedding_dim: Width of the learned category embedding.
 
         Returns:
             None.
         """
         super().__init__(preprocessor=preprocessor, postprocessor=postprocessor)
         self.prediction_head = prediction_head
-        self.map_preprocessor = map_preprocessor
-        self.map_encoder = map_encoder
         self.interaction_preprocessor = interaction_preprocessor
         self.interaction_encoder = interaction_encoder
         self.obs_len = int(obs_len)
@@ -92,12 +96,22 @@ class ContextTransformer(BaseModel):
         self.activation = str(activation)
         self.norm_first = bool(norm_first)
         self.num_modes = int(num_modes)
+        self.use_category = bool(use_category)
+        self.category_embedding_dim = int(category_embedding_dim)
+        fixed_observation_dim = getattr(self.preprocessor, "observation_dim", None)
+        self.observation_dim = (
+            int(fixed_observation_dim)
+            if fixed_observation_dim is not None
+            else self.input_dim + int(
+                getattr(self.preprocessor, "observation_dim_offset", 0)
+            )
+        )
         self.observation_len = (
             self.obs_len + int(self.preprocessor.sequence_length_offset)
         )
         self._validate_parameters()
 
-        self.input_projection = nn.Linear(self.input_dim, self.model_dim)
+        self.input_projection = nn.Linear(self.observation_dim, self.model_dim)
         self.observation_embeddings = nn.Parameter(
             torch.empty(self.observation_len, self.model_dim)
         )
@@ -136,22 +150,23 @@ class ContextTransformer(BaseModel):
             num_layers=self.num_decoder_layers,
             norm=nn.LayerNorm(self.model_dim),
         )
-        map_dim = (
-            int(self.map_encoder.embedding_dim)
-            if self.map_encoder is not None
-            else self.model_dim
-        )
-        self.map_projection = (
-            nn.Identity()
-            if map_dim == self.model_dim
-            else nn.Linear(map_dim, self.model_dim)
-        )
         self.confidence_head = (
             nn.Linear(self.model_dim, self.num_modes)
             if self.num_modes > 1
             else None
         )
         self._reset_parameters()
+        # Keep all shared seeded weights identical when toggling categories.
+        self.category_embedding = (
+            nn.Embedding(len(CANONICAL_CLASSES), self.category_embedding_dim)
+            if self.use_category else None
+        )
+        self.category_context_projection, self.category_context_gate = (
+            build_context_residual(
+                self.model_dim,
+                self.category_embedding_dim if self.use_category else 0,
+            )
+        )
 
     def _validate_parameters(self):
         """Validate scalar parameters and composed-component contracts.
@@ -166,8 +181,6 @@ class ContextTransformer(BaseModel):
             raise ValueError("ContextTransformer requires a prediction_head.")
         if self.preprocessor is None or self.postprocessor is None:
             raise ValueError("ContextTransformer requires trajectory processors.")
-        if (self.map_preprocessor is None) != (self.map_encoder is None):
-            raise ValueError("Map preprocessor and encoder must be configured together.")
         if (self.interaction_preprocessor is None) != (
             self.interaction_encoder is None
         ):
@@ -178,6 +191,10 @@ class ContextTransformer(BaseModel):
             raise ValueError("obs_len must be at least two and pred_len positive.")
         if self.input_dim <= 0 or self.model_dim <= 0:
             raise ValueError("input_dim and model_dim must be positive.")
+        if self.observation_dim <= 0:
+            raise ValueError("The observation dimension must be positive.")
+        if self.category_embedding_dim < 1:
+            raise ValueError("category_embedding_dim must be positive.")
         if self.observation_len <= 0:
             raise ValueError("The selected preprocessor yields no observations.")
         if self.num_heads <= 0 or self.model_dim % self.num_heads != 0:
@@ -262,13 +279,7 @@ class ContextTransformer(BaseModel):
         for scene_index, objects in enumerate(batch["objects"]):
             valid_objects, valid_processed, valid_indices = [], [], []
             for object_index, obj in enumerate(objects):
-                processed = self.preprocessor.process(
-                    past_traj=obj["past_traj"],
-                    current_state=obj["current_state"],
-                    future_traj=obj["future_traj"],
-                    obs_len=self.obs_len,
-                    pred_len=self.pred_len,
-                )
+                processed = self._preprocess_object(obj)
                 if processed is None:
                     continue
                 valid_objects.append(obj)
@@ -294,7 +305,7 @@ class ContextTransformer(BaseModel):
                 batch_size,
                 max_agents,
                 self.observation_len,
-                self.input_dim,
+                self.observation_dim,
             ),
             "observation_mask": torch.zeros(
                 batch_size,
@@ -330,83 +341,6 @@ class ContextTransformer(BaseModel):
                 agent_mask[scene_index, agent_index] = True
                 target_agent[scene_index, agent_index] = bool(obj["target_agent"])
         return tensors, agent_mask, target_agent
-
-    @staticmethod
-    def _batch_features(per_scene, max_agents, label):
-        """Pad and stack feature dictionaries along their agent dimension.
-
-        Args:
-            per_scene: Per-scene tensor dictionaries.
-            max_agents: Padded agent dimension.
-            label: Feature family for error messages.
-
-        Returns:
-            Batched tensor dictionary.
-        """
-        if not per_scene:
-            return {}
-        keys = tuple(sorted(per_scene[0]))
-        result = {}
-        for key in keys:
-            reference = per_scene[0][key]
-            output = torch.zeros(
-                len(per_scene), max_agents, *reference.shape[1:],
-                dtype=reference.dtype, device=reference.device,
-            )
-            for scene_index, features in enumerate(per_scene):
-                if tuple(sorted(features)) != keys:
-                    raise ValueError(f"{label} keys must match across scenes.")
-                value = features[key]
-                if value.shape[1:] != reference.shape[1:]:
-                    raise ValueError(f"{label} feature {key!r} shape mismatch.")
-                count = min(max_agents, int(value.shape[0]))
-                output[scene_index, :count] = value[:count]
-            result[key] = output
-        return result
-
-    def _prepare_map_features(self, scenes, batch, max_agents):
-        """Preprocess optional local maps for every selected agent.
-
-        Args:
-            scenes: Selected object lists.
-            batch: Scene batch containing raw samples and stable identities.
-            max_agents: Padded agent dimension.
-
-        Returns:
-            Batched map features or ``None``.
-        """
-        if self.map_preprocessor is None:
-            return None
-        samples = batch.get("samples", [])
-        namespace = batch.get("cache_namespace")
-        per_scene = []
-        for scene_index, objects in enumerate(scenes):
-            sample = samples[scene_index] if scene_index < len(samples) else {}
-            stable_sample_id = (
-                sample.get("sample_id") if isinstance(sample, dict) else None
-            )
-            track_ids = [obj.get("track_id") for obj in objects]
-            cache_identity = None
-            if (
-                namespace is not None
-                and stable_sample_id is not None
-                and all(track_id is not None for track_id in track_ids)
-            ):
-                cache_identity = {
-                    "namespace": namespace,
-                    "sample_id": stable_sample_id,
-                    "scene_id": sample.get("scene_id"),
-                    "track_ids": track_ids,
-                }
-            features = self.map_preprocessor.process_sample(
-                sample if isinstance(sample, dict) else {},
-                objects=objects,
-                cache_identity=cache_identity,
-            )
-            tensors = {k: v for k, v in features.items() if torch.is_tensor(v)}
-            tensors.pop("target_headings", None)
-            per_scene.append(tensors)
-        return self._batch_features(per_scene, max_agents, "Map")
 
     def _prepare_graphs(self, last_position, agent_mask, num_agents):
         """Construct optional sparse graph topology per scene.
@@ -446,7 +380,7 @@ class ContextTransformer(BaseModel):
             "sample_ids": batch["sample_ids"],
             "scene_ids": batch["scene_ids"],
             "track_ids": [[obj["track_id"] for obj in scene] for scene in scenes],
-            "class_names": [[obj["agent_class"] for obj in scene] for scene in scenes],
+            "class_names": [[obj.get("agent_class") or UNKNOWN for obj in scene] for scene in scenes],
             "selected_indices": selected,
             "num_agents": num_agents,
             "num_objects": batch["num_objects"],
@@ -479,14 +413,11 @@ class ContextTransformer(BaseModel):
             "agent_mask": agent_mask,
             "target_agent": target_agent,
         }
-        map_features = self._prepare_map_features(
-            scenes, batch, max_agents
-        )
+        if self.use_category:
+            model_input["category_ids"] = category_ids_for_scenes(scenes, max_agents)
         graphs = self._prepare_graphs(
             tensors["last_position"], agent_mask, num_agents
         )
-        if map_features is not None:
-            model_input["map_features"] = map_features
         if graphs is not None:
             model_input["graph_features"] = graphs
         training_mask = (
@@ -508,18 +439,18 @@ class ContextTransformer(BaseModel):
         }
 
     def _encode_observations(self, inputs):
-        """Encode valid observed displacement tokens per scene agent.
+        """Encode valid observed trajectory tokens per scene agent.
 
         Args:
             inputs: Model input dictionary.
 
         Returns:
-            Tuple ``(memory, displacement_mask, node_features)``.
+            Tuple ``(memory, observation_mask, node_features)``.
         """
         observation = inputs["observation"]
         observation_mask = inputs["observation_mask"].to(dtype=torch.bool)
-        if observation.dim() != 4 or observation.size(-1) != self.input_dim:
-            raise ValueError("observation must have shape [B,N,T,input_dim].")
+        if observation.dim() != 4 or observation.size(-1) != self.observation_dim:
+            raise ValueError("observation must have shape [B,N,T,observation_dim].")
         if observation_mask.shape != observation.shape[:-1]:
             raise ValueError("observation_mask must have shape [B,N,T].")
         clean = torch.where(
@@ -549,7 +480,7 @@ class ContextTransformer(BaseModel):
         return encoded, observation_mask, nodes
 
     def _context_memory(self, inputs, temporal_memory, temporal_mask, nodes):
-        """Append optional graph and map tokens to each agent's memory.
+        """Condition observed memory on categories and append graph tokens.
 
         Args:
             inputs: Model input dictionary with optional context features.
@@ -560,6 +491,21 @@ class ContextTransformer(BaseModel):
         Returns:
             Tuple ``(memory, valid_mask, confidence_features)``.
         """
+        if self.use_category:
+            category_ids = inputs["category_ids"]
+            if category_ids.shape != inputs["agent_mask"].shape:
+                raise ValueError("category_ids must have shape [B,N].")
+            residual = context_update(
+                nodes,
+                self.category_embedding(category_ids),
+                self.category_context_projection,
+                self.category_context_gate,
+            )
+            residual = residual * inputs["agent_mask"].unsqueeze(-1).to(residual.dtype)
+            nodes = nodes + residual
+            temporal_memory = temporal_memory + (
+                residual.unsqueeze(-2) * temporal_mask.unsqueeze(-1).to(residual.dtype)
+            )
         memories = [temporal_memory]
         masks = [temporal_mask]
         confidence = nodes
@@ -571,16 +517,6 @@ class ContextTransformer(BaseModel):
             memories.append(graph_nodes.unsqueeze(-2))
             masks.append(graph_mask)
             confidence = confidence + graph_nodes
-        if self.map_encoder is not None:
-            map_tokens, map_mask, _ = self.map_encoder(**inputs["map_features"])
-            map_tokens = self.map_projection(map_tokens)
-            map_mask = map_mask.to(dtype=torch.bool) & inputs["agent_mask"].unsqueeze(-1)
-            memories.append(map_tokens)
-            masks.append(map_mask)
-            denominator = map_mask.sum(-1, keepdim=True).clamp_min(1)
-            confidence = confidence + (
-                map_tokens * map_mask.unsqueeze(-1).to(map_tokens.dtype)
-            ).sum(-2) / denominator
         memory = torch.cat(memories, dim=-2)
         valid_mask = torch.cat(masks, dim=-1)
         empty_rows = ~valid_mask.any(dim=-1)

@@ -1,64 +1,21 @@
 #!/usr/bin/env python3
 """Deterministic on-disk cache for CPU map-preprocessor outputs."""
 
-import hashlib
-import json
 import os
 import pickle
 import re
 import tempfile
 from pathlib import Path
 
-import numpy as np
 import torch
+
+from utils.cache import cache_fingerprint
 
 
 MAP_FEATURE_CACHE_SCHEMA_VERSION = 5
 DEFAULT_MAP_FEATURE_CACHE_ROOT = (
     Path(__file__).resolve().parents[4] / "cache" / "map_features"
 )
-
-
-def _canonical_value(value):
-    """Convert cache-key values into deterministic JSON-compatible values."""
-    if isinstance(value, dict):
-        return {
-            str(key): _canonical_value(item)
-            for key, item in sorted(
-                value.items(),
-                key=lambda pair: str(pair[0]),
-            )
-        }
-    if isinstance(value, (list, tuple)):
-        return [_canonical_value(item) for item in value]
-    if isinstance(value, set):
-        normalized = [_canonical_value(item) for item in value]
-        return sorted(
-            normalized,
-            key=lambda item: json.dumps(item, sort_keys=True),
-        )
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, np.generic):
-        return value.item()
-    if torch.is_tensor(value):
-        return value.detach().cpu().tolist()
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    raise TypeError(
-        f"Unsupported cache-key value of type {type(value).__name__}."
-    )
-
-
-def cache_fingerprint(value):
-    """Return a stable SHA-256 digest for a nested cache-key value."""
-    encoded = json.dumps(
-        _canonical_value(value),
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _cpu_copy(value):

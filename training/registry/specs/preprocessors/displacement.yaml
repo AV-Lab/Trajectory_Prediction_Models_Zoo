@@ -4,7 +4,11 @@ aliases: []
 class_path: modules.preprocessors.trajectory.DisplacementPreprocessor
 description: Transforms one agent's observed trajectory and optional future trajectory into fixed-length displacement tensors with validity masks. Stateless; observation and prediction lengths are passed to process() by the caller.
 
-params: {}
+params:
+  cache_features:
+    type: bool
+    default: true
+    description: Enable persistent trajectory-feature caching during fit only; standalone preprocessing and inference remain uncached.
 
 contracts:
   input: "process(past_traj [P,D], current_state{center [D]} or None, future_traj [F,D] or None, obs_len, pred_len) for one agent; when current_state is None, past_traj already includes the current observation"

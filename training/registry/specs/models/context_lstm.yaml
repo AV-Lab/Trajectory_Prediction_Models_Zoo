@@ -2,7 +2,7 @@ component_type: model
 name: context_lstm
 aliases: []
 class_path: models.neural.lstm.context_lstm.ContextLSTM
-description: Direct multimodal LSTM with independently optional map and agent-interaction context.
+description: Direct multimodal LSTM with independently optional agent-category and interaction context.
 
 params:
   obs_len: {type: int, required: true}
@@ -13,22 +13,30 @@ params:
   num_modes: {type: int, default: 6}
   decoder_hidden_dim: {type: any, default: null}
   decoder_num_layers: {type: int, default: 2}
+  use_category:
+    type: bool
+    default: false
+    description: Condition the motion state on the canonical agent category through a gated residual; false preserves the category-free model.
+  category_embedding_dim:
+    type: int
+    default: 8
+    description: Positive width of the learned canonical-category embedding when category conditioning is enabled.
 
 contracts:
-  training_input: "world-axis scene-layout batch with trajectories and optional map and interaction features"
-  inference_input: "one raw scene sample containing objects and optional map_data"
-  output: "trajectories [N,K,pred_len,2], probabilities, optional covariances, track IDs, and optional map attention"
+  training_input: "world-axis scene-layout trajectories, optional canonical category IDs [B,N], and optional interaction features"
+  inference_input: "one raw scene sample containing objects; optional agent_class uses the canonical vocabulary, with absent labels treated as unknown"
+  output: "trajectories [N,K,pred_len,2], probabilities, optional covariances, and track IDs"
 
 compatibility:
   dataloaders: [scene]
-  preprocessors: [displacement, relative_position]
+  preprocessors: [displacement, relative_position, heading_relative_position]
   postprocessors: [position, translation]
   trajectory_encoders: [lstm, mlp]
   heads: [point, gaussian, bivariate_gaussian]
   losses: [mse, multimodal_min_k, nll, bivariate_nll]
   map:
-    preprocessors: [vector_map]
-    encoders: [vector_map]
+    preprocessors: []
+    encoders: []
   interaction:
     preprocessors: [occupancy_grid, directional_grid, pairwise_neighbors]
     encoders: [occupancy_grid, directional_grid, nearest_neighbor_pooling]
@@ -47,7 +55,5 @@ metadata:
       trajectory_encoder: trajectory_encoder
       preprocessor: preprocessor
       postprocessor: postprocessor
-      map_preprocessor: map_preprocessor
-      map_encoder: map_encoder
       interaction_preprocessor: interaction_preprocessor
       interaction_encoder: interaction_encoder

@@ -247,13 +247,7 @@ class CVAE(BaseModel):
         for obj in batch.get("objects", []):
             if "use_as_past" in obj and not bool(obj["use_as_past"]):
                 continue
-            processed = self.preprocessor.process(
-                past_traj=obj.get("past_traj", []),
-                current_state=obj.get("current_state"),
-                future_traj=obj.get("future_traj"),
-                obs_len=self.obs_len,
-                pred_len=self.pred_len,
-            )
+            processed = self._preprocess_object(obj)
             if processed is None:
                 continue
 

@@ -5,6 +5,11 @@ from abc import ABC, abstractmethod
 
 import torch.nn as nn
 
+from modules.preprocessors.trajectory.caching import (
+    copy_trajectory_features,
+    trajectory_cache_signature,
+)
+
 
 class BaseModel(nn.Module, ABC):
     """
@@ -63,6 +68,35 @@ class BaseModel(nn.Module, ABC):
         super().__init__()
         self.preprocessor = preprocessor
         self.postprocessor = postprocessor
+
+    def _preprocess_object(self, obj, *, obs_len=None, pred_len=None):
+        """Resolve cached per-object tensors or preprocess a raw object.
+
+        Cached records precede model-specific filtering and batch padding. A
+        cached ``None`` retains the preprocessor's unusable-history semantics;
+        copied tensors prevent consumers from mutating another visit's record.
+        Ordinary inference objects require neither a cache nor filesystem I/O.
+        """
+        obs_len = self.obs_len if obs_len is None else obs_len
+        pred_len = self.pred_len if pred_len is None else pred_len
+        if "_trajectory_cache" in obj:
+            cached = obj["_trajectory_cache"]
+            if not isinstance(cached, dict) or "features" not in cached:
+                raise ValueError("Invalid per-object trajectory cache record.")
+            expected = trajectory_cache_signature(self.preprocessor, obs_len, pred_len)
+            if cached.get("signature") != expected:
+                raise ValueError("Trajectory cache signature does not match preprocessing.")
+            features = cached["features"]
+            if features is not None and not isinstance(features, dict):
+                raise ValueError("Trajectory cache features must be a dictionary or None.")
+            return copy_trajectory_features(features)
+        return self.preprocessor.process(
+            past_traj=obj.get("past_traj", []),
+            current_state=obj.get("current_state"),
+            future_traj=obj.get("future_traj"),
+            obs_len=obs_len,
+            pred_len=pred_len,
+        )
 
     @abstractmethod
     def preprocess(self, batch):

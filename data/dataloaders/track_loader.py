@@ -98,7 +98,11 @@ class TrackLoader:
         if self.track_sampler is not None:
             self.track_sampler.start_iteration()
 
-        for sample in self._scene_loader:
+        scene_iterator = iter(self._scene_loader)
+        track_iterator = getattr(self.dataset, "track_iterator", None)
+        if callable(track_iterator):
+            track_iterator(scene_iterator)
+        for sample in scene_iterator:
             if not isinstance(sample, dict):
                 raise TypeError("Track datasets must return sample dictionaries.")
             if self.require_stable_ids:

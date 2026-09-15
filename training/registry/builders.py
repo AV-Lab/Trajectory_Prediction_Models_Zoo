@@ -13,7 +13,7 @@ from importlib import import_module
 from inspect import signature
 
 from .fetch import _load_registry, fetch_component
-from .validate import validate_params
+from .validate import validate_nested_compatible, validate_params
 
 
 NONE_NAMES = {None, "", "none", "null"}
@@ -325,6 +325,16 @@ def build_model(cfg, registry=None):
     registry = registry or _load_registry()
     model_cfg = cfg["model"]
     model_spec = fetch_component("model", model_cfg["name"], registry=registry)
+    # Check stored configs as well as CLI configs: a removed branch must not be
+    # silently ignored when its constructor binding no longer exists.
+    for component_type, compatibility_key in (
+        ("map_preprocessor", "preprocessors"), ("map_encoder", "encoders"),
+    ):
+        if not is_none_component(cfg.get(component_type)):
+            spec, _ = _resolve_component(component_type, cfg[component_type], registry)
+            validate_nested_compatible(
+                model_spec, "map", compatibility_key, spec.name, component_type,
+            )
     composition = model_spec.metadata.get("composition")
     if not isinstance(composition, dict):
         raise ValueError(

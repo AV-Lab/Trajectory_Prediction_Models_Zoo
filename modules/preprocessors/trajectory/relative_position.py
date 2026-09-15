@@ -17,6 +17,12 @@ class RelativePositionPreprocessor:
     target_field = "future_traj"
     sequence_length_offset = 0
 
+    def __init__(self, cache_features=True):
+        """Record the fit-time cache preference without activating caching."""
+        if not isinstance(cache_features, bool):
+            raise TypeError("cache_features must be a boolean.")
+        self.cache_features = cache_features
+
     def process(self, past_traj, current_state, future_traj, obs_len, pred_len):
         past = torch.as_tensor(past_traj, dtype=torch.float32)
         current = None

@@ -1,62 +1,63 @@
 #!/usr/bin/env python3
-"""Single-trajectory LSTM with hierarchical attention to route geometry."""
+"""Route-conditioned LSTM with point attention and uniform route pooling."""
 
 import math
 
 import torch
 import torch.nn as nn
 
+from models.base_model import BaseModel
+from models.components.scene import (
+    batch_scene_features,
+    move_to_device,
+    prepare_scene_batch,
+    preprocess_scene_batch,
+    unbatch_scene_prediction,
+)
 from models.components.trajectory import LSTMDecoder
 
-from .context_lstm import ContextLSTM
 
-
-class LightMapLSTM(ContextLSTM):
-    """Attend to routes before temporally decoding the fused future sequence.
+class LightMapLSTM(BaseModel):
+    """Condition temporal decoding on an equal-weight pool of valid routes.
 
     Observed motion plus learned timestep embeddings query route geometry.
     A normalized, scaled map-conditioned residual augments the motion queries
     before recurrent decoding and coordinate prediction. Agents without usable
-    routes use the same decoder with motion-only queries. Ground-truth routes
-    are never decoder inputs.
+    routes use the same decoder with motion-only queries. Ground-truth futures
+    are training targets only; there is no auxiliary route-following loss.
     """
 
     def __init__(
         self, prediction_head, trajectory_encoder, map_encoder, obs_len,
         pred_len, input_dim, hidden_dim, dropout, num_modes, decoder_hidden_dim,
         decoder_num_layers, attention_num_heads, preprocessor, map_preprocessor,
-        postprocessor, route_fusion_scale_init=0.1, use_map_context=True,
+        postprocessor, route_fusion_scale_init=0.1,
     ):
-        super().__init__(
-            prediction_head=prediction_head,
-            trajectory_encoder=trajectory_encoder,
-            map_encoder=map_encoder,
-            obs_len=obs_len, pred_len=pred_len, input_dim=input_dim,
-            hidden_dim=hidden_dim, dropout=dropout, num_modes=num_modes,
-            decoder_hidden_dim=decoder_hidden_dim,
-            decoder_num_layers=decoder_num_layers,
-            preprocessor=preprocessor, map_preprocessor=map_preprocessor,
-            interaction_preprocessor=None, interaction_encoder=None,
-            postprocessor=postprocessor,
-        )
-        if type(self.map_preprocessor).__name__ != "LightMapPreprocessor":
-            raise ValueError("LightMapLSTM requires LightMapPreprocessor.")
-        if type(self.map_encoder).__name__ != "LightMapEncoder":
-            raise ValueError("LightMapLSTM requires LightMapEncoder.")
-        if self.num_modes != 1:
-            raise ValueError("LightMap route supervision requires num_modes=1.")
+        super().__init__(preprocessor=preprocessor, postprocessor=postprocessor)
+        self.prediction_head = prediction_head
+        self.trajectory_encoder = trajectory_encoder
+        self.map_preprocessor = map_preprocessor
+        self.map_encoder = map_encoder
+        self.obs_len = int(obs_len)
+        self.pred_len = int(pred_len)
+        self.input_dim = int(input_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.dropout = float(dropout)
+        self.num_modes = int(num_modes)
         self.attention_num_heads = int(attention_num_heads)
-        if self.attention_num_heads < 1:
-            raise ValueError("attention_num_heads must be positive.")
+        self._validate_parameters()
+
+        encoder_dim = int(self.trajectory_encoder.embedding_dim)
+        self.motion_projection = (
+            nn.Identity() if encoder_dim == self.hidden_dim
+            else nn.Linear(encoder_dim, self.hidden_dim)
+        )
+        self.map_dim = int(self.map_encoder.embedding_dim)
         if self.map_dim % self.attention_num_heads != 0:
             raise ValueError(
                 "map encoder embedding_dim must be divisible by attention_num_heads."
             )
 
-        # Replace inherited MLP decoding and global-context residuals; there is
-        # only one execution path, with temporal decoding after map fusion.
-        self.map_context_projection = None
-        self.map_context_gate = None
         self.future_time_embedding = nn.Embedding(self.pred_len, self.hidden_dim)
         nn.init.normal_(self.future_time_embedding.weight, std=0.02)
         recurrent_dim = self.hidden_dim if decoder_hidden_dim is None else int(decoder_hidden_dim)
@@ -69,8 +70,6 @@ class LightMapLSTM(ContextLSTM):
             nn.Identity() if recurrent_dim == self.hidden_dim
             else nn.Linear(recurrent_dim, self.hidden_dim)
         )
-        self.map_query = nn.Linear(self.hidden_dim, self.map_dim)
-        self.map_key = nn.Linear(self.map_dim, self.map_dim)
         self.point_query = nn.Linear(self.hidden_dim, self.map_dim)
         self.point_key = nn.Linear(self.map_dim, self.map_dim)
         self.point_value = nn.Linear(self.map_dim, self.map_dim)
@@ -80,8 +79,7 @@ class LightMapLSTM(ContextLSTM):
             nn.GELU(), nn.Dropout(self.dropout),
             nn.Linear(self.hidden_dim, self.hidden_dim),
         )
-        # Control the map update at the decoder boundary while keeping a direct
-        # motion path. A non-affine norm cannot learn to undo this scale control.
+        # Preserve a direct motion path and control the scale of the map update.
         self.route_fusion_norm = nn.LayerNorm(
             self.hidden_dim, elementwise_affine=False,
         )
@@ -91,15 +89,51 @@ class LightMapLSTM(ContextLSTM):
         self.route_fusion_scale_logit = nn.Parameter(
             torch.tensor(math.log(scale / (1.0 - scale))),
         )
-        self.use_map_context = bool(use_map_context)
+
+    def _validate_parameters(self):
+        if self.preprocessor is None or self.postprocessor is None:
+            raise ValueError("LightMapLSTM requires trajectory pre- and postprocessors.")
+        if self.prediction_head is None or self.trajectory_encoder is None:
+            raise ValueError("LightMapLSTM requires a prediction head and trajectory encoder.")
+        if self.obs_len < 2 or self.pred_len < 1:
+            raise ValueError("obs_len must be at least 2 and pred_len must be positive.")
+        if self.input_dim != 2 or self.hidden_dim < 1:
+            raise ValueError("LightMapLSTM requires input_dim=2 and positive hidden_dim.")
+        if self.num_modes != 1:
+            raise ValueError("LightMapLSTM requires num_modes=1.")
+        if not 0.0 <= self.dropout < 1.0:
+            raise ValueError("dropout must be in [0, 1).")
+        observation_dim = self.input_dim + int(
+            getattr(self.preprocessor, "observation_dim_offset", 0)
+        )
+        if int(self.trajectory_encoder.input_dim) != observation_dim:
+            raise ValueError("trajectory_encoder.input_dim must match preprocessing.")
+        encoder_obs_len = getattr(self.trajectory_encoder, "obs_len", None)
+        observation_len = self.obs_len + int(self.preprocessor.sequence_length_offset)
+        if encoder_obs_len is not None and int(encoder_obs_len) != observation_len:
+            raise ValueError("trajectory_encoder.obs_len does not match preprocessing.")
+        if type(self.map_preprocessor).__name__ != "LightMapPreprocessor":
+            raise ValueError("LightMapLSTM requires LightMapPreprocessor.")
+        if type(self.map_encoder).__name__ != "LightMapEncoder":
+            raise ValueError("LightMapLSTM requires LightMapEncoder.")
+        if self.attention_num_heads < 1:
+            raise ValueError("attention_num_heads must be positive.")
+
+    def prepare_batch(self, samples):
+        return prepare_scene_batch(samples)
 
     def preprocess(self, batch):
-        """Add relative GT positions to loss targets, never to model inputs."""
-        model_batch = super().preprocess(batch)
-        target = model_batch["output"]["target"]
-        if target.size(-1) < 2:
-            raise ValueError("LightMap route supervision requires XY targets.")
-        model_batch["output"]["target_positions"] = self._relative_mean_positions(target)
+        """Pack aligned agent trajectories and attach cached route geometry."""
+        model_batch, scenes = preprocess_scene_batch(
+            batch, preprocess_object=self._preprocess_object,
+            preprocessor=self.preprocessor, obs_len=self.obs_len,
+            pred_len=self.pred_len, input_dim=self.input_dim,
+            observation_dim=int(self.trajectory_encoder.input_dim),
+        )
+        max_agents = model_batch["input"]["agent_mask"].shape[1]
+        model_batch["input"]["map_features"] = self._prepare_map_features(
+            scenes, batch, max_agents,
+        )
         return model_batch
 
     def _prepare_map_features(self, scenes, batch, max_agents):
@@ -128,7 +162,14 @@ class LightMapLSTM(ContextLSTM):
             per_scene.append({
                 key: value for key, value in features.items() if torch.is_tensor(value)
             })
-        return self._batch_features(per_scene, max_agents, "LightMap")
+        return batch_scene_features(per_scene, max_agents, "LightMap")
+
+    def _encode_motion(self, inputs):
+        observation = inputs["observation"]
+        observation_mask = inputs["observation_mask"].to(dtype=torch.bool)
+        return self.motion_projection(
+            self.trajectory_encoder(observation, observation_mask)
+        )
 
     @staticmethod
     def _masked_softmax(logits, mask):
@@ -136,20 +177,6 @@ class LightMapLSTM(ContextLSTM):
         masked = logits.masked_fill(~mask, -torch.inf)
         masked = torch.where(mask.any(dim=-1, keepdim=True), masked, 0.0)
         return torch.softmax(masked, dim=-1).masked_fill(~mask, 0.0)
-
-    def _route_attention(self, motion_hidden, tokens, route_mask):
-        """One soft route distribution per agent, shared across the horizon."""
-        batch_size, num_agents, num_routes, _ = tokens.shape
-        heads = self.attention_num_heads
-        head_dim = self.map_dim // heads
-        query = self.map_query(motion_hidden).reshape(
-            batch_size, num_agents, heads, head_dim,
-        )
-        keys = self.map_key(tokens).reshape(
-            batch_size, num_agents, num_routes, heads, head_dim,
-        )
-        logits = torch.einsum("bnhd,bnrhd->bnhr", query, keys) / math.sqrt(head_dim)
-        return self._masked_softmax(logits, route_mask.unsqueeze(-2)).mean(dim=-2)
 
     def _point_context(self, future_features, points, point_mask, return_attention):
         """Attend within each route separately for each future timestep."""
@@ -186,7 +213,7 @@ class LightMapLSTM(ContextLSTM):
         features = self.decoder_projection(features)
         return features.reshape(batch_size, num_agents, steps, self.hidden_dim)
 
-    def _decode_features(self, motion_hidden, inputs, return_point_attention=False):
+    def _decode_features(self, motion_hidden, inputs, return_diagnostics=False):
         """Query routes, fuse eligible map context, then decode through time."""
         future_queries = self._future_queries(motion_hidden)
         map_features = inputs["map_features"]
@@ -203,64 +230,63 @@ class LightMapLSTM(ContextLSTM):
         eligible = agent_mask & follow_mask & route_mask.any(dim=-1)
         route_mask = route_mask & eligible.unsqueeze(-1)
         point_mask = encoded["point_mask"] & route_mask.unsqueeze(-1)
-        route_attention = self._route_attention(
-            motion_hidden, encoded["route_tokens"], route_mask,
-        )
+        pool_weights = route_mask.to(encoded["point_features"])
+        pool_weights = pool_weights / pool_weights.sum(dim=-1, keepdim=True).clamp_min(1)
         route_context, point_attention = self._point_context(
             future_queries, encoded["point_features"], point_mask,
-            return_point_attention,
+            return_diagnostics,
         )
-        context = torch.einsum("bnr,bnrtd->bntd", route_attention, route_context)
+        context = torch.einsum("bnr,bnrtd->bntd", pool_weights, route_context)
         context = self.point_output(context)
-        if not self.use_map_context:
-            # Temporary debugging control: keep execution/RNG, residual fusion,
-            # eligibility and corridor supervision; remove only decoder context.
-            context = torch.zeros_like(context)
         fused = self.route_fusion(torch.cat((future_queries, context), dim=-1))
         update = self.route_fusion_norm(fused)
         fused = future_queries + self.route_fusion_scale_logit.sigmoid() * update
         decoder_inputs = torch.where(eligible[:, :, None, None], fused, future_queries)
         features = self._temporal_decode(decoder_inputs)
-        return features, route_attention, point_attention
+        return features, pool_weights, point_attention
 
-    def _relative_mean_positions(self, trajectory):
-        """Convert head/target mean channels to current-relative XY for loss."""
-        means = trajectory[..., :2]
-        if self.preprocessor.target_field == "future_disp":
-            return torch.cumsum(means, dim=-2)
-        if self.preprocessor.target_field == "future_traj":
-            return means
-        raise ValueError("LightMapLSTM supports future_disp or future_traj targets.")
-
-    def forward(self, inputs, return_point_attention=False):
-        """Predict one trajectory; optional point weights are for diagnostics."""
+    def forward(self, inputs, return_diagnostics=False):
+        """Return raw head values, with opt-in route/point diagnostics."""
         motion_hidden = self._encode_motion(inputs)
-        features, attention, point_attention = self._decode_features(
-            motion_hidden, inputs, return_point_attention=return_point_attention,
+        features, pool_weights, point_attention = self._decode_features(
+            motion_hidden, inputs, return_diagnostics=return_diagnostics,
         )
         trajectory = self.prediction_head(features.unsqueeze(-3)).squeeze(-3)
-        map_features = inputs["map_features"]
-        output = {
+        if not return_diagnostics:
+            return trajectory
+        return {
             "trajectory": trajectory,
-            "route_following": {
-                "positions": self._relative_mean_positions(trajectory),
-                "route_points": map_features["route_points"],
-                "route_point_mask": map_features["route_point_mask"],
-                "route_mask": map_features["route_mask"],
-                "route_follow_mask": map_features["route_follow_mask"] & inputs["agent_mask"],
-            },
-            "map_attention": attention,
+            "route_pool_weights": pool_weights,
+            "point_attention": point_attention,
         }
-        if return_point_attention:
-            output["point_attention"] = point_attention
-        return output
 
     def postprocess(self, raw_output, model_input):
-        """Preserve standard trajectory/uncertainty outputs and route weights."""
-        if not isinstance(raw_output, dict) or "trajectory" not in raw_output:
-            raise TypeError("LightMapLSTM expects its structured model output.")
-        output = super().postprocess(raw_output["trajectory"], model_input)
-        output["map_attention"] = raw_output["map_attention"]
-        if "point_attention" in raw_output:
+        """Use the configured head and postprocessor to reconstruct positions."""
+        raw = raw_output["trajectory"] if isinstance(raw_output, dict) else raw_output
+        covariance = self.prediction_head.covariance(raw)
+        prediction = {
+            "trajectories": self.prediction_head.position(raw).unsqueeze(-3),
+            "probabilities": None,
+            "covariances": None if covariance is None else covariance.unsqueeze(-4),
+        }
+        output = self.postprocessor.process(prediction, model_input["last_position"])
+        if isinstance(raw_output, dict):
+            output["route_pool_weights"] = raw_output["route_pool_weights"]
             output["point_attention"] = raw_output["point_attention"]
         return output
+
+    @torch.no_grad()
+    def predict(self, samples, return_diagnostics=False):
+        """Predict a scene with aligned IDs and optional map diagnostics."""
+        model_batch = self.preprocess(self.prepare_batch(samples))
+        device = next(self.parameters()).device
+        inputs = move_to_device(model_batch["input"], device)
+        output = self.postprocess(
+            self.forward(inputs, return_diagnostics=return_diagnostics), inputs,
+        )
+        valid_agents = inputs["agent_mask"]
+        prediction = unbatch_scene_prediction(output, valid_agents, model_batch["metadata"])
+        if return_diagnostics:
+            for key in ("route_pool_weights", "point_attention"):
+                prediction[key] = output[key][valid_agents]
+        return move_to_device(prediction, torch.device("cpu"))

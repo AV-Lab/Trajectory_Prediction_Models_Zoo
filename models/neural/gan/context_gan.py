@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""GAN with optional map and interaction context."""
+"""GAN with optional category and interaction context."""
 
-import math
 import torch
 import torch.nn as nn
 
 from models.base_model import BaseModel
+from models.components.context import (
+    build_context_residual, category_ids_for_scenes, context_update,
+)
 from models.components.trajectory import LSTMDecoder, MLPDecoder
+from utils.categories import CANONICAL_CLASSES, UNKNOWN
 from .base import TrajectoryDiscriminator
 
 
@@ -18,7 +21,6 @@ class ContextGenerator(nn.Module):
         self,
         prediction_head,
         trajectory_encoder,
-        map_encoder,
         interaction_encoder,
         pred_len,
         decoder_hidden_dim,
@@ -31,7 +33,6 @@ class ContextGenerator(nn.Module):
         super().__init__()
         self.prediction_head = prediction_head
         self.trajectory_encoder = trajectory_encoder
-        self.map_encoder = map_encoder
         self.interaction_encoder = interaction_encoder
         self.pred_len = int(pred_len)
         self.decoder_hidden_dim = int(decoder_hidden_dim)
@@ -40,20 +41,17 @@ class ContextGenerator(nn.Module):
         self.noise_mix_type = str(noise_mix_type)
         self.decoder_type = str(decoder_type)
         self.motion_dim = int(self.trajectory_encoder.embedding_dim)
-        self.map_dim = 0 if map_encoder is None else int(map_encoder.embedding_dim)
         self.interaction_dim = (
             0
             if interaction_encoder is None
             else int(interaction_encoder.embedding_dim)
         )
         self._validate_parameters()
-        self.map_query = (
-            None if map_encoder is None else nn.Linear(self.motion_dim, self.map_dim)
-        )
-        self.map_key = (
-            None if map_encoder is None else nn.Linear(self.map_dim + 2, self.map_dim)
-        )
-        context_dim = self.motion_dim + self.map_dim + self.interaction_dim
+        self.use_category = False
+        self.category_embedding = None
+        self.category_context_projection = None
+        self.category_context_gate = None
+        context_dim = self.motion_dim + self.interaction_dim
         self.context_projection = nn.Sequential(
             nn.Linear(context_dim, self.decoder_hidden_dim - self.noise_dim),
             nn.ReLU(),
@@ -79,6 +77,19 @@ class ContextGenerator(nn.Module):
                 embed_input=True,
             )
             self.decoder_activation = None
+
+    def configure_category(self, use_category, category_embedding_dim):
+        """Initialize generator-owned category modules after shared GAN weights."""
+        self.use_category = bool(use_category)
+        self.category_embedding = (
+            nn.Embedding(len(CANONICAL_CLASSES), category_embedding_dim)
+            if self.use_category else None
+        )
+        self.category_context_projection, self.category_context_gate = (
+            build_context_residual(
+                self.motion_dim, category_embedding_dim if self.use_category else 0,
+            )
+        )
 
     def _validate_parameters(self):
         """Validate generator and component contracts."""
@@ -127,20 +138,6 @@ class ContextGenerator(nn.Module):
             noise = noise.expand(batch_size, num_agents, self.noise_dim)
         return noise
 
-    def _encode_map(self, motion, inputs):
-        """Pool optional map tokens with motion-conditioned attention."""
-        if self.map_encoder is None:
-            return None
-        tokens, map_mask, positions = self.map_encoder(**inputs["map_features"])
-        map_mask = map_mask.to(dtype=torch.bool) & inputs["agent_mask"].unsqueeze(-1)
-        query = self.map_query(motion).unsqueeze(-2)
-        keys = self.map_key(torch.cat([tokens, positions.to(tokens.dtype)], dim=-1))
-        scores = (query * keys).sum(-1) / math.sqrt(self.map_dim)
-        scores = scores.masked_fill(~map_mask, torch.finfo(scores.dtype).min)
-        weights = torch.softmax(scores, dim=-1) * map_mask.to(scores.dtype)
-        weights = weights / weights.sum(-1, keepdim=True).clamp_min(1.0)
-        return torch.nan_to_num((weights.unsqueeze(-1) * tokens).sum(-2))
-
     def _encode_interaction(self, inputs):
         """Encode optional per-agent interaction features."""
         if self.interaction_encoder is None:
@@ -152,11 +149,17 @@ class ContextGenerator(nn.Module):
         observation = inputs["observation"]
         observation_mask = inputs["observation_mask"].to(dtype=torch.bool)
         motion = self.trajectory_encoder(observation, observation_mask)
+        if self.use_category:
+            category_ids = inputs["category_ids"]
+            if category_ids.shape != inputs["agent_mask"].shape:
+                raise ValueError("category_ids must have shape [B,N].")
+            categories = self.category_embedding(category_ids)
+            motion = motion + context_update(
+                motion, categories, self.category_context_projection,
+                self.category_context_gate,
+            )
         features = [motion]
-        map_context = self._encode_map(motion, inputs)
         interaction = self._encode_interaction(inputs)
-        if map_context is not None:
-            features.append(map_context)
         if interaction is not None:
             features.append(interaction)
         agent_mask = inputs["agent_mask"]
@@ -169,7 +172,7 @@ class ContextGenerator(nn.Module):
             raw = self.prediction_head(decoded)
         else:
             raw = self.decoder(
-                conditioning_input=observation[..., -1, :],
+                conditioning_input=observation[..., -1, :2],
                 initial_hidden=state.reshape(1, -1, self.decoder_hidden_dim),
                 initial_cell=None,
                 pred_len=self.pred_len,
@@ -184,7 +187,7 @@ class ContextGenerator(nn.Module):
 class ContextGAN(BaseModel):
     """Scene GAN with selectable decoding and optional context.
 
-    The generator owns all learned motion, map, and interaction encoders so
+    The generator owns all learned motion, category, and interaction encoders so
     adversarial generator optimization updates every conditioning branch. The
     discriminator sees only observed-plus-future motion, avoiding privileged
     context and retaining the existing adversarial trainer contract.
@@ -211,10 +214,10 @@ class ContextGAN(BaseModel):
         num_samples,
         preprocessor,
         postprocessor,
-        map_preprocessor=None,
-        map_encoder=None,
         interaction_preprocessor=None,
         interaction_encoder=None,
+        use_category=False,
+        category_embedding_dim=8,
     ):
         """Initialize the contextual generator and trajectory discriminator.
 
@@ -236,16 +239,15 @@ class ContextGAN(BaseModel):
             num_samples: Number of futures returned by prediction.
             preprocessor: Selected trajectory-representation preprocessor.
             postprocessor: Matching world-trajectory postprocessor.
-            map_preprocessor: Optional map preprocessor.
-            map_encoder: Optional map encoder.
             interaction_preprocessor: Optional interaction preprocessor.
             interaction_encoder: Optional interaction encoder.
+            use_category: Condition motion on the canonical agent category.
+            category_embedding_dim: Width of the learned category embedding.
 
         Returns:
             None.
         """
         super().__init__(preprocessor=preprocessor, postprocessor=postprocessor)
-        self.map_preprocessor = map_preprocessor
         self.interaction_preprocessor = interaction_preprocessor
         self.obs_len = int(obs_len)
         self.pred_len = int(pred_len)
@@ -260,13 +262,17 @@ class ContextGAN(BaseModel):
         self.batch_norm = bool(batch_norm)
         self.dropout = float(dropout)
         self.num_samples = int(num_samples)
+        self.use_category = bool(use_category)
+        self.category_embedding_dim = int(category_embedding_dim)
+        self.observation_dim = self.input_dim + int(
+            getattr(self.preprocessor, "observation_dim_offset", 0)
+        )
         self._validate_parameters(
-            prediction_head, trajectory_encoder, map_encoder, interaction_encoder
+            prediction_head, trajectory_encoder, interaction_encoder
         )
         self.generator = ContextGenerator(
             prediction_head=prediction_head,
             trajectory_encoder=trajectory_encoder,
-            map_encoder=map_encoder,
             interaction_encoder=interaction_encoder,
             pred_len=self.pred_len,
             decoder_hidden_dim=self.decoder_hidden_dim,
@@ -281,16 +287,18 @@ class ContextGAN(BaseModel):
             self.batch_norm,
             self.dropout,
         )
+        # Category toggles must preserve seeded initialization of both shared
+        # generator parameters and the entire discriminator.
+        self.generator.configure_category(self.use_category, self.category_embedding_dim)
 
     def _validate_parameters(
-        self, prediction_head, trajectory_encoder, map_encoder, interaction_encoder
+        self, prediction_head, trajectory_encoder, interaction_encoder
     ):
         """Validate model dimensions and optional component pairs.
 
         Args:
             prediction_head: Configured output head.
             trajectory_encoder: Configured history encoder.
-            map_encoder: Optional map encoder.
             interaction_encoder: Optional interaction encoder.
 
         Returns:
@@ -311,8 +319,10 @@ class ContextGAN(BaseModel):
             raise TypeError("ContextGAN prediction_head must expose covariance().")
         if trajectory_encoder is None:
             raise ValueError("ContextGAN requires a trajectory_encoder.")
-        if int(trajectory_encoder.input_dim) != self.input_dim:
-            raise ValueError("trajectory_encoder.input_dim must match input_dim.")
+        if int(trajectory_encoder.input_dim) != self.observation_dim:
+            raise ValueError(
+                "trajectory_encoder.input_dim must match the preprocessor observation dimension."
+            )
         encoder_obs_len = getattr(trajectory_encoder, "obs_len", None)
         expected_obs_len = (
             self.obs_len + int(self.preprocessor.sequence_length_offset)
@@ -324,16 +334,14 @@ class ContextGAN(BaseModel):
             raise ValueError(
                 "trajectory_encoder.obs_len does not match preprocessing."
             )
-        if (self.map_preprocessor is None) != (map_encoder is None):
-            raise ValueError(
-                "Map preprocessor and encoder must be configured together."
-            )
         if (self.interaction_preprocessor is None) != (interaction_encoder is None):
             raise ValueError("Interaction components must be configured together.")
         if self.obs_len < 2 or self.pred_len <= 0 or self.input_dim != 2:
             raise ValueError("ContextGAN requires obs_len>=2, pred_len>0, input_dim=2.")
         if self.num_samples <= 0:
             raise ValueError("num_samples must be positive.")
+        if self.category_embedding_dim <= 0:
+            raise ValueError("category_embedding_dim must be positive.")
         if self.decoder_type not in {"mlp", "lstm"}:
             raise ValueError("decoder_type must be mlp or lstm.")
         if not 0.0 <= self.dropout < 1.0:
@@ -409,13 +417,7 @@ class ContextGAN(BaseModel):
             for object_index, obj in enumerate(objects):
                 if not bool(obj["use_as_past"]):
                     continue
-                processed = self.preprocessor.process(
-                    past_traj=obj["past_traj"],
-                    current_state=obj["current_state"],
-                    future_traj=obj["future_traj"],
-                    obs_len=self.obs_len,
-                    pred_len=self.pred_len,
-                )
+                processed = self._preprocess_object(obj)
                 if processed is None:
                     continue
                 scene.append(obj)
@@ -452,7 +454,7 @@ class ContextGAN(BaseModel):
         )
         tensors = {
             "observation": torch.zeros(
-                batch_size, max_agents, observation_length, 2
+                batch_size, max_agents, observation_length, self.observation_dim
             ),
             "observation_mask": torch.zeros(
                 batch_size, max_agents, observation_length, dtype=torch.bool
@@ -486,7 +488,7 @@ class ContextGAN(BaseModel):
                 if "obs_disp" in processed:
                     last_displacement = processed["obs_disp"][-1]
                 else:
-                    valid_observation = observation[observation_mask]
+                    valid_observation = observation[observation_mask, :self.input_dim]
                     last_displacement = (
                         valid_observation[-1] - valid_observation[-2]
                     )
@@ -541,52 +543,6 @@ class ContextGAN(BaseModel):
             result[key] = output
         return result
 
-    def _prepare_map_features(self, scenes, batch, max_agents):
-        """Build optional per-agent map features.
-
-        Args:
-            scenes: Selected object lists.
-            batch: Scene batch containing raw samples and stable identities.
-            max_agents: Padded agent dimension.
-
-        Returns:
-            Batched map features or ``None``.
-        """
-        if self.map_preprocessor is None:
-            return None
-        samples = batch.get("samples", [])
-        namespace = batch.get("cache_namespace")
-        per_scene = []
-        for scene_index, objects in enumerate(scenes):
-            sample = samples[scene_index] if scene_index < len(samples) else {}
-            stable_sample_id = (
-                sample.get("sample_id") if isinstance(sample, dict) else None
-            )
-            track_ids = [obj.get("track_id") for obj in objects]
-            cache_identity = None
-            if (
-                namespace is not None
-                and stable_sample_id is not None
-                and all(track_id is not None for track_id in track_ids)
-            ):
-                cache_identity = {
-                    "namespace": namespace,
-                    "sample_id": stable_sample_id,
-                    "scene_id": sample.get("scene_id"),
-                    "track_ids": track_ids,
-                }
-            features = self.map_preprocessor.process_sample(
-                sample if isinstance(sample, dict) else {},
-                objects=objects,
-                cache_identity=cache_identity,
-            )
-            tensors = {
-                key: value for key, value in features.items() if torch.is_tensor(value)
-            }
-            tensors.pop("target_headings", None)
-            per_scene.append(tensors)
-        return self._batch_features(per_scene, max_agents, "Map")
-
     def _prepare_interaction_features(self, tensors, num_agents):
         """Build optional interaction features for every scene.
 
@@ -635,7 +591,7 @@ class ContextGAN(BaseModel):
             "scene_ids": batch["scene_ids"],
             "track_ids": [[obj["track_id"] for obj in scene] for scene in scenes],
             "class_names": [
-                [obj["agent_class"] for obj in scene]
+                [obj.get("agent_class") or UNKNOWN for obj in scene]
                 for scene in scenes
             ],
             "selected_indices": selected_indices,
@@ -674,12 +630,9 @@ class ContextGAN(BaseModel):
             "last_position": tensors["last_position"],
             "agent_mask": tensors["agent_mask"],
         }
-        map_features = self._prepare_map_features(
-            scenes, batch, max_agents
-        )
         interaction = self._prepare_interaction_features(tensors, num_agents)
-        if map_features is not None:
-            model_input["map_features"] = map_features
+        if self.use_category:
+            model_input["category_ids"] = category_ids_for_scenes(scenes, max_agents)
         if interaction is not None:
             model_input["interaction_features"] = interaction
         training_mask = (
@@ -741,7 +694,7 @@ class ContextGAN(BaseModel):
             Per-agent logits ``[B,N]``.
         """
         complete = torch.cat(
-            [inputs["observation"], future_trajectory], dim=2
+            [inputs["observation"][..., :self.input_dim], future_trajectory], dim=2
         )
         complete_mask = torch.cat(
             [inputs["observation_mask"].to(dtype=torch.bool), future_mask],
