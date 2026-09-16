@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Route-conditioned LSTM with point attention and uniform route pooling."""
+"""Route-conditioned model with point attention and configurable decoding."""
 
 import math
 
@@ -14,7 +14,7 @@ from models.components.scene import (
     preprocess_scene_batch,
     unbatch_scene_prediction,
 )
-from models.components.trajectory import LSTMDecoder
+from models.components.trajectory import LSTMDecoder, MLPDecoder
 
 
 class LightMapLSTM(BaseModel):
@@ -22,16 +22,17 @@ class LightMapLSTM(BaseModel):
 
     Observed motion plus learned timestep embeddings query route geometry.
     A normalized, scaled map-conditioned residual augments the motion queries
-    before recurrent decoding and coordinate prediction. Agents without usable
-    routes use the same decoder with motion-only queries. Ground-truth futures
-    are training targets only; there is no auxiliary route-following loss.
+    before temporal decoding and coordinate prediction. Agents without usable
+    routes use a motion-only decoder condition. Ground-truth futures are
+    training targets only; there is no auxiliary route-following loss.
     """
 
     def __init__(
         self, prediction_head, trajectory_encoder, map_encoder, obs_len,
-        pred_len, input_dim, hidden_dim, dropout, num_modes, decoder_hidden_dim,
-        decoder_num_layers, attention_num_heads, preprocessor, map_preprocessor,
-        postprocessor, route_fusion_scale_init=0.1,
+        pred_len, input_dim, hidden_dim, dropout, num_modes, decoder_type,
+        decoder_hidden_dim, decoder_num_layers, attention_num_heads,
+        preprocessor, map_preprocessor, postprocessor,
+        route_fusion_scale_init=0.1,
     ):
         super().__init__(preprocessor=preprocessor, postprocessor=postprocessor)
         self.prediction_head = prediction_head
@@ -44,6 +45,7 @@ class LightMapLSTM(BaseModel):
         self.hidden_dim = int(hidden_dim)
         self.dropout = float(dropout)
         self.num_modes = int(num_modes)
+        self.decoder_type = str(decoder_type).lower()
         self.attention_num_heads = int(attention_num_heads)
         self._validate_parameters()
 
@@ -60,16 +62,25 @@ class LightMapLSTM(BaseModel):
 
         self.future_time_embedding = nn.Embedding(self.pred_len, self.hidden_dim)
         nn.init.normal_(self.future_time_embedding.weight, std=0.02)
-        recurrent_dim = self.hidden_dim if decoder_hidden_dim is None else int(decoder_hidden_dim)
-        self.decoder = LSTMDecoder(
-            input_dim=self.hidden_dim, input_embedding_dim=self.hidden_dim,
-            hidden_dim=recurrent_dim, num_layers=decoder_num_layers,
-            dropout=self.dropout, embed_input=False,
-        )
-        self.decoder_projection = (
-            nn.Identity() if recurrent_dim == self.hidden_dim
-            else nn.Linear(recurrent_dim, self.hidden_dim)
-        )
+        decoder_dim = self.hidden_dim if decoder_hidden_dim is None else int(decoder_hidden_dim)
+        if self.decoder_type == "lstm":
+            self.decoder = LSTMDecoder(
+                input_dim=self.hidden_dim, input_embedding_dim=self.hidden_dim,
+                hidden_dim=decoder_dim, num_layers=decoder_num_layers,
+                dropout=self.dropout, embed_input=False,
+            )
+            self.decoder_projection = (
+                nn.Identity() if decoder_dim == self.hidden_dim
+                else nn.Linear(decoder_dim, self.hidden_dim)
+            )
+        else:
+            self.decoder = MLPDecoder(
+                input_dim=self.hidden_dim, feature_dim=self.hidden_dim,
+                pred_len=self.pred_len, num_modes=self.num_modes,
+                hidden_dim=decoder_dim, num_layers=decoder_num_layers,
+                dropout=self.dropout,
+            )
+            self.decoder_projection = nn.Identity()
         self.point_query = nn.Linear(self.hidden_dim, self.map_dim)
         self.point_key = nn.Linear(self.map_dim, self.map_dim)
         self.point_value = nn.Linear(self.map_dim, self.map_dim)
@@ -101,6 +112,8 @@ class LightMapLSTM(BaseModel):
             raise ValueError("LightMapLSTM requires input_dim=2 and positive hidden_dim.")
         if self.num_modes != 1:
             raise ValueError("LightMapLSTM requires num_modes=1.")
+        if self.decoder_type not in {"lstm", "mlp"}:
+            raise ValueError("decoder_type must be lstm or mlp.")
         if not 0.0 <= self.dropout < 1.0:
             raise ValueError("dropout must be in [0, 1).")
         observation_dim = self.input_dim + int(
@@ -206,12 +219,23 @@ class LightMapLSTM(BaseModel):
 
     def _temporal_decode(self, decoder_inputs):
         """Use the shared decoder's recurrent layer on varying timestep inputs."""
+        if self.decoder_type != "lstm":
+            raise RuntimeError("_temporal_decode is only available for the LSTM decoder.")
         batch_size, num_agents, steps, _ = decoder_inputs.shape
         features, _ = self.decoder.recurrent(
             decoder_inputs.reshape(batch_size * num_agents, steps, self.hidden_dim),
         )
         features = self.decoder_projection(features)
         return features.reshape(batch_size, num_agents, steps, self.hidden_dim)
+
+    def _direct_decode(self, motion_hidden, map_update, eligible):
+        """Decode the full horizon from motion plus pooled map residuals."""
+        masked_update = torch.where(
+            eligible[:, :, None, None], map_update,
+            torch.zeros_like(map_update),
+        )
+        condition = motion_hidden + masked_update.mean(dim=-2)
+        return self.decoder(condition).squeeze(-3)
 
     def _decode_features(self, motion_hidden, inputs, return_diagnostics=False):
         """Query routes, fuse eligible map context, then decode through time."""
@@ -240,9 +264,13 @@ class LightMapLSTM(BaseModel):
         context = self.point_output(context)
         fused = self.route_fusion(torch.cat((future_queries, context), dim=-1))
         update = self.route_fusion_norm(fused)
-        fused = future_queries + self.route_fusion_scale_logit.sigmoid() * update
+        map_update = self.route_fusion_scale_logit.sigmoid() * update
+        fused = future_queries + map_update
         decoder_inputs = torch.where(eligible[:, :, None, None], fused, future_queries)
-        features = self._temporal_decode(decoder_inputs)
+        if self.decoder_type == "lstm":
+            features = self._temporal_decode(decoder_inputs)
+        else:
+            features = self._direct_decode(motion_hidden, map_update, eligible)
         return features, pool_weights, point_attention
 
     def forward(self, inputs, return_diagnostics=False):

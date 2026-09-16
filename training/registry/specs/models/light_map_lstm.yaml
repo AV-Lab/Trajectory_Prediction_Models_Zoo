@@ -2,7 +2,7 @@ component_type: model
 name: light_map_lstm
 aliases: []
 class_path: models.neural.lstm.light_map_lstm.LightMapLSTM
-description: Motion and route-point encoders with timestep point attention, uniform valid-route pooling and normalized residual fusion before a temporal LSTM decoder.
+description: Motion and route-point encoders with timestep point attention, uniform valid-route pooling and normalized residual fusion before a configurable LSTM or direct MLP decoder.
 
 params:
   obs_len: {type: int, required: true}
@@ -11,14 +11,19 @@ params:
   hidden_dim: {type: int, default: 256}
   dropout: {type: float, default: 0.0}
   num_modes: {type: int, default: 1}
+  decoder_type:
+    type: str
+    default: lstm
+    choices: [lstm, mlp]
+    description: Temporal LSTM or direct complete-horizon MLP decoder.
   decoder_hidden_dim:
     type: any
     default: null
-    description: Post-fusion LSTM hidden width; null uses hidden_dim.
+    description: Decoder hidden width; null uses hidden_dim.
   decoder_num_layers:
     type: int
     default: 2
-    description: Number of recurrent layers in the post-fusion temporal LSTM.
+    description: Number of recurrent LSTM layers or linear MLP layers.
   attention_num_heads:
     type: int
     default: 4

@@ -16,13 +16,19 @@ using `BaseModel._preprocess_object` to consume either raw or cached objects.
    Longer routes do not receive more weight; padded routes receive zero weight.
 5. Fuse each map context with its motion query through an MLP, non-affine
    LayerNorm and learned sigmoid-scaled residual.
-6. Decode the varying timestep inputs through the temporal LSTM, then apply the
-   prediction head and configured position/translation postprocessor.
+6. Decode with the configured `decoder_type`, then apply the prediction head
+   and configured position/translation postprocessor. The default `lstm`
+   decoder processes the varying timestep inputs recurrently. The `mlp`
+   decoder averages only the map-conditioned residuals over the horizon, adds
+   that summary to the motion embedding, and predicts the complete future in
+   one pass. Consequently, agents without usable routes retain an exact
+   motion-only MLP condition.
 
 The existing agent, route, point and `route_follow_mask` eligibility masks stay
-in effect. An agent without usable routes receives the unmodified motion queries
-at the decoder input. Seed selection, traversal, route resampling and both cache
-lifecycles are unchanged. No category embedding or interaction branch is added.
+in effect. An agent without usable routes receives the unmodified motion path:
+future queries for the LSTM decoder or the motion embedding for the MLP decoder.
+Seed selection, traversal, route resampling and both cache lifecycles are
+unchanged. No category embedding or interaction branch is added.
 
 ## Training and diagnostics
 
