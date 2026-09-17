@@ -185,6 +185,21 @@ def _build_dataloader(dataset, name, params, batch_size, num_workers):
     )
 
 
+def _configure_runtime_num_modes(predictor, num_modes):
+    """Apply a model's explicit runtime mode-count hook when available.
+
+    Fixed-output models must retain the mode count used to construct their
+    trained decoder.  Their predictions are reduced by ``Predictor`` after the
+    full output has been produced.  Models that can safely change how many
+    samples they generate may opt in by implementing ``set_num_modes``.
+    """
+    if num_modes is None:
+        return
+    setter = getattr(predictor.model, "set_num_modes", None)
+    if callable(setter):
+        setter(num_modes)
+
+
 def _save_results(results, uncertainty_metrics, output_dir):
     """Save metrics and the optional calibration plot."""
     output_dir = Path(output_dir)
@@ -369,14 +384,7 @@ def main(argv=None):
             args.min_pred_len, sample_fps, "min_pred_len"
         )
 
-    if args.num_modes is not None:
-        if not hasattr(predictor.model, "num_modes"):
-            raise ValueError(f"{predictor.model.__class__.__name__} does not support --num_modes.")
-        setter = getattr(predictor.model, "set_num_modes", None)
-        if callable(setter):
-            setter(args.num_modes)
-        else:
-            predictor.model.num_modes = args.num_modes
+    _configure_runtime_num_modes(predictor, args.num_modes)
 
     dataset, dataset_config = _build_dataset(
         args, predictor, obs_len, pred_len, min_obs_len, min_pred_len

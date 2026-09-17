@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Route-conditioned model with point attention and configurable decoding."""
+"""Route-conditioned model with point attention and direct MLP decoding."""
 
 import math
 
@@ -14,17 +14,19 @@ from models.components.scene import (
     preprocess_scene_batch,
     unbatch_scene_prediction,
 )
-from models.components.trajectory import LSTMDecoder, MLPDecoder
+from models.components.trajectory import MLPDecoder
+from utils.neural import build_mlp
 
 
 class LightMapLSTM(BaseModel):
-    """Condition temporal decoding on an equal-weight pool of valid routes.
+    """Condition complete-horizon decoding on pooled valid routes.
 
     Observed motion plus learned timestep embeddings query route geometry.
-    A normalized, scaled map-conditioned residual augments the motion queries
-    before temporal decoding and coordinate prediction. Agents without usable
-    routes use a motion-only decoder condition. Ground-truth futures are
-    training targets only; there is no auxiliary route-following loss.
+    A normalized, scaled map-conditioned residual augments the motion state
+    before direct complete-horizon decoding and coordinate prediction. Agents
+    without usable routes use a motion-only decoder condition. Ground-truth
+    futures are training targets only; there is no auxiliary route-following
+    loss.
     """
 
     def __init__(
@@ -45,6 +47,8 @@ class LightMapLSTM(BaseModel):
         self.hidden_dim = int(hidden_dim)
         self.dropout = float(dropout)
         self.num_modes = int(num_modes)
+        # Kept as a configuration/checkpoint compatibility marker. LightMap no
+        # longer has a recurrent decoder implementation.
         self.decoder_type = str(decoder_type).lower()
         self.attention_num_heads = int(attention_num_heads)
         self._validate_parameters()
@@ -62,25 +66,27 @@ class LightMapLSTM(BaseModel):
 
         self.future_time_embedding = nn.Embedding(self.pred_len, self.hidden_dim)
         nn.init.normal_(self.future_time_embedding.weight, std=0.02)
-        decoder_dim = self.hidden_dim if decoder_hidden_dim is None else int(decoder_hidden_dim)
-        if self.decoder_type == "lstm":
-            self.decoder = LSTMDecoder(
-                input_dim=self.hidden_dim, input_embedding_dim=self.hidden_dim,
-                hidden_dim=decoder_dim, num_layers=decoder_num_layers,
-                dropout=self.dropout, embed_input=False,
-            )
-            self.decoder_projection = (
-                nn.Identity() if decoder_dim == self.hidden_dim
-                else nn.Linear(decoder_dim, self.hidden_dim)
-            )
-        else:
-            self.decoder = MLPDecoder(
-                input_dim=self.hidden_dim, feature_dim=self.hidden_dim,
-                pred_len=self.pred_len, num_modes=self.num_modes,
-                hidden_dim=decoder_dim, num_layers=decoder_num_layers,
+        decoder_dim = (
+            self.hidden_dim
+            if decoder_hidden_dim is None
+            else int(decoder_hidden_dim)
+        )
+        self.decoder = MLPDecoder(
+            input_dim=self.hidden_dim, feature_dim=self.hidden_dim,
+            pred_len=self.pred_len, num_modes=self.num_modes,
+            hidden_dim=decoder_dim, num_layers=decoder_num_layers,
+            dropout=self.dropout,
+        )
+        self.confidence_head = (
+            build_mlp(
+                input_dim=self.hidden_dim,
+                output_dim=self.num_modes,
+                hidden_dim=decoder_dim,
+                num_layers=decoder_num_layers,
                 dropout=self.dropout,
             )
-            self.decoder_projection = nn.Identity()
+            if self.num_modes > 1 else None
+        )
         self.point_query = nn.Linear(self.hidden_dim, self.map_dim)
         self.point_key = nn.Linear(self.map_dim, self.map_dim)
         self.point_value = nn.Linear(self.map_dim, self.map_dim)
@@ -110,10 +116,17 @@ class LightMapLSTM(BaseModel):
             raise ValueError("obs_len must be at least 2 and pred_len must be positive.")
         if self.input_dim != 2 or self.hidden_dim < 1:
             raise ValueError("LightMapLSTM requires input_dim=2 and positive hidden_dim.")
-        if self.num_modes != 1:
-            raise ValueError("LightMapLSTM requires num_modes=1.")
-        if self.decoder_type not in {"lstm", "mlp"}:
-            raise ValueError("decoder_type must be lstm or mlp.")
+        if self.decoder_type != "mlp":
+            raise ValueError("LightMapLSTM supports only decoder_type='mlp'.")
+        if self.num_modes < 1:
+            raise ValueError("num_modes must be at least 1.")
+        if (
+            self.num_modes != 1
+            and bool(getattr(self.prediction_head, "requires_single_mode", False))
+        ):
+            raise ValueError(
+                f"{type(self.prediction_head).__name__} requires num_modes=1."
+            )
         if not 0.0 <= self.dropout < 1.0:
             raise ValueError("dropout must be in [0, 1).")
         observation_dim = self.input_dim + int(
@@ -217,28 +230,20 @@ class LightMapLSTM(BaseModel):
         """Build horizon queries without decoding a preliminary trajectory."""
         return motion_hidden.unsqueeze(-2) + self.future_time_embedding.weight
 
-    def _temporal_decode(self, decoder_inputs):
-        """Use the shared decoder's recurrent layer on varying timestep inputs."""
-        if self.decoder_type != "lstm":
-            raise RuntimeError("_temporal_decode is only available for the LSTM decoder.")
-        batch_size, num_agents, steps, _ = decoder_inputs.shape
-        features, _ = self.decoder.recurrent(
-            decoder_inputs.reshape(batch_size * num_agents, steps, self.hidden_dim),
-        )
-        features = self.decoder_projection(features)
-        return features.reshape(batch_size, num_agents, steps, self.hidden_dim)
-
-    def _direct_decode(self, motion_hidden, map_update, eligible):
+    def _decode(self, motion_hidden, map_update, eligible):
         """Decode the full horizon from motion plus pooled map residuals."""
         masked_update = torch.where(
             eligible[:, :, None, None], map_update,
             torch.zeros_like(map_update),
         )
         condition = motion_hidden + masked_update.mean(dim=-2)
-        return self.decoder(condition).squeeze(-3)
+        features = self.decoder(condition)
+        if self.num_modes == 1:
+            features = features.squeeze(-3)
+        return features, condition
 
     def _decode_features(self, motion_hidden, inputs, return_diagnostics=False):
-        """Query routes, fuse eligible map context, then decode through time."""
+        """Query routes, pool their map update, then decode the full horizon."""
         future_queries = self._future_queries(motion_hidden)
         map_features = inputs["map_features"]
         if not isinstance(map_features, dict):
@@ -265,42 +270,76 @@ class LightMapLSTM(BaseModel):
         fused = self.route_fusion(torch.cat((future_queries, context), dim=-1))
         update = self.route_fusion_norm(fused)
         map_update = self.route_fusion_scale_logit.sigmoid() * update
-        fused = future_queries + map_update
-        decoder_inputs = torch.where(eligible[:, :, None, None], fused, future_queries)
-        if self.decoder_type == "lstm":
-            features = self._temporal_decode(decoder_inputs)
-        else:
-            features = self._direct_decode(motion_hidden, map_update, eligible)
-        return features, pool_weights, point_attention
+        features, condition = self._decode(motion_hidden, map_update, eligible)
+        return features, condition, pool_weights, point_attention
 
     def forward(self, inputs, return_diagnostics=False):
         """Return raw head values, with opt-in route/point diagnostics."""
         motion_hidden = self._encode_motion(inputs)
-        features, pool_weights, point_attention = self._decode_features(
+        features, condition, pool_weights, point_attention = self._decode_features(
             motion_hidden, inputs, return_diagnostics=return_diagnostics,
         )
-        trajectory = self.prediction_head(features.unsqueeze(-3)).squeeze(-3)
-        if not return_diagnostics:
-            return trajectory
-        return {
-            "trajectory": trajectory,
-            "route_pool_weights": pool_weights,
-            "point_attention": point_attention,
+        if self.num_modes == 1:
+            trajectory = self.prediction_head(features.unsqueeze(-3)).squeeze(-3)
+            if not return_diagnostics:
+                return trajectory
+            return {
+                "trajectory": trajectory,
+                "route_pool_weights": pool_weights,
+                "point_attention": point_attention,
+            }
+
+        pred_trajs = self.prediction_head(features)
+        conf_logits = self.confidence_head(condition)
+        confidences = torch.softmax(conf_logits, dim=-1)
+        agent_mask = inputs["agent_mask"]
+        trajectory_mask = (
+            agent_mask.to(pred_trajs)
+            .unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
+        )
+        confidence_mask = agent_mask.to(conf_logits).unsqueeze(-1)
+        output = {
+            "pred_trajs": pred_trajs * trajectory_mask,
+            "conf_logits": conf_logits * confidence_mask,
+            "confidences": confidences * confidence_mask,
         }
+        if return_diagnostics:
+            output.update({
+                "route_pool_weights": pool_weights,
+                "point_attention": point_attention,
+            })
+        return output
 
     def postprocess(self, raw_output, model_input):
         """Use the configured head and postprocessor to reconstruct positions."""
-        raw = raw_output["trajectory"] if isinstance(raw_output, dict) else raw_output
-        covariance = self.prediction_head.covariance(raw)
-        prediction = {
-            "trajectories": self.prediction_head.position(raw).unsqueeze(-3),
-            "probabilities": None,
-            "covariances": None if covariance is None else covariance.unsqueeze(-4),
-        }
-        output = self.postprocessor.process(prediction, model_input["last_position"])
+        if isinstance(raw_output, dict) and "pred_trajs" in raw_output:
+            prediction = {
+                "trajectories": self.prediction_head.position(
+                    raw_output["pred_trajs"]
+                ),
+                "probabilities": raw_output["confidences"],
+                "covariances": None,
+            }
+        else:
+            raw = (
+                raw_output["trajectory"]
+                if isinstance(raw_output, dict) else raw_output
+            )
+            covariance = self.prediction_head.covariance(raw)
+            prediction = {
+                "trajectories": self.prediction_head.position(raw).unsqueeze(-3),
+                "probabilities": None,
+                "covariances": (
+                    None if covariance is None else covariance.unsqueeze(-4)
+                ),
+            }
+        output = self.postprocessor.process(
+            prediction, model_input["last_position"]
+        )
         if isinstance(raw_output, dict):
-            output["route_pool_weights"] = raw_output["route_pool_weights"]
-            output["point_attention"] = raw_output["point_attention"]
+            for key in ("route_pool_weights", "point_attention"):
+                if key in raw_output:
+                    output[key] = raw_output[key]
         return output
 
     @torch.no_grad()
@@ -313,7 +352,9 @@ class LightMapLSTM(BaseModel):
             self.forward(inputs, return_diagnostics=return_diagnostics), inputs,
         )
         valid_agents = inputs["agent_mask"]
-        prediction = unbatch_scene_prediction(output, valid_agents, model_batch["metadata"])
+        prediction = unbatch_scene_prediction(
+            output, valid_agents, model_batch["metadata"]
+        )
         if return_diagnostics:
             for key in ("route_pool_weights", "point_attention"):
                 prediction[key] = output[key][valid_agents]

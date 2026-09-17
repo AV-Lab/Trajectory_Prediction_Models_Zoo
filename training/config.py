@@ -578,6 +578,48 @@ def validate_compatibility(cfg):
 
     _validate_map_compatibility(model_spec, dataloader_spec, names)
     _validate_interaction_compatibility(model_spec, names)
+    _validate_mode_loss_contract(cfg, model_spec, names)
+
+
+def _validate_mode_loss_contract(cfg, model_spec, names):
+    """Validate an optional model-declared objective split by mode count."""
+    contract = model_spec.metadata.get("mode_loss_contract")
+    if contract is None:
+        return
+    if not isinstance(contract, dict):
+        raise ValueError(
+            f"model/{model_spec.name} metadata.mode_loss_contract must be a mapping."
+        )
+
+    parameter = str(contract.get("parameter", "num_modes"))
+    model_params = cfg["model"].get("params") or {}
+    if parameter not in model_params:
+        raise ValueError(
+            f"model/{model_spec.name} mode/loss contract references missing "
+            f"parameter {parameter!r}."
+        )
+    num_modes = model_params[parameter]
+    if type(num_modes) is not int or num_modes < 1:
+        raise ValueError(f"model.{parameter} must be a positive integer.")
+
+    branch = "single_mode" if num_modes == 1 else "multimodal"
+    rule = contract.get(branch)
+    if not isinstance(rule, dict):
+        raise ValueError(
+            f"model/{model_spec.name} mode/loss contract is missing {branch!r}."
+        )
+    allowed_heads = rule.get("heads")
+    allowed_losses = rule.get("losses")
+    if allowed_heads is not None and names["head"] not in allowed_heads:
+        raise ValueError(
+            f"model/{model_spec.name} with {parameter}={num_modes} requires "
+            f"head in {list(allowed_heads)!r}, got {names['head']!r}."
+        )
+    if allowed_losses is not None and names["loss"] not in allowed_losses:
+        raise ValueError(
+            f"model/{model_spec.name} with {parameter}={num_modes} requires "
+            f"loss in {list(allowed_losses)!r}, got {names['loss']!r}."
+        )
 
 
 def _validate_composite_loss(loss_cfg, model_spec, head_name, model_name):

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import math
+
+import numpy as np
 import torch
 
 HORIZONS = ("overall", "at_1s", "at_final")
@@ -261,10 +263,18 @@ class UncertaintyMetricsAccumulator:
                 if name.endswith("standard_deviation")
                 else MAHALANOBIS_QUANTILES
             )
-            levels = torch.tensor(quantiles, dtype=values.dtype)
             result[name] = {
                 "quantiles": list(quantiles),
-                "values": torch.quantile(values, levels).tolist(),
+                # torch.quantile rejects flattened inputs larger than 2**24
+                # elements in supported PyTorch versions. These tensors are
+                # already detached CPU float64 data, so NumPy preserves exact
+                # linear quantiles while supporting full-dataset diagnostics.
+                "values": np.quantile(
+                    values.numpy(),
+                    quantiles,
+                    method="linear",
+                    overwrite_input=True,
+                ).tolist(),
             }
         return result
 

@@ -5,7 +5,6 @@ import math
 from pathlib import Path
 
 import torch
-from torch.nn import functional as F
 
 from models.neural.lstm.light_map_lstm import LightMapLSTM
 
@@ -29,8 +28,7 @@ class LightMapDiagnostics:
 
     Activation and tensor-gradient measurements select agents with usable
     routes. Parameter norms include the whole batch and are measured just
-    before the optimizer step (after any trainer gradient clipping). Gate
-    measurements cover only layer 0 at t=0, whose initial state is zero.
+    before the optimizer step (after any trainer gradient clipping).
     """
 
     def __init__(self, model, optimizer, save_dir, every):
@@ -39,10 +37,6 @@ class LightMapDiagnostics:
         if type(optimizer) not in (torch.optim.Adam, torch.optim.AdamW,
                                    torch.optim.SGD, torch.optim.RMSprop):
             raise ValueError("LightMap diagnostics require Adam, AdamW, SGD, or RMSprop.")
-        recurrent = model.decoder.recurrent
-        if (not isinstance(recurrent, torch.nn.LSTM) or not recurrent.batch_first
-                or recurrent.bidirectional or recurrent.proj_size):
-            raise ValueError("LightMap diagnostics require the standard temporal LSTM.")
         if every <= 0:
             raise ValueError("LightMap diagnostics cadence must be positive.")
         self.model, self.optimizer = model, optimizer
@@ -63,8 +57,7 @@ class LightMapDiagnostics:
                 "activation_scope": "valid map-eligible agents with usable routes",
                 "tensor_gradient_scope": "active agents, ordinary batch loss backward",
                 "parameter_gradient_scope": "whole batch, pre-step, after trainer clipping",
-                "gate_scope": "layer 0, t=0 only, zero initial hidden/cell state",
-                "saturation_thresholds": {"sigmoid": [0.01, 0.99], "tanh_abs": 0.99},
+                "decoder": "direct complete-horizon MLP",
             })
             self.handles.append(self.model.register_forward_pre_hook(
                 self._begin, with_kwargs=True,
@@ -72,7 +65,7 @@ class LightMapDiagnostics:
             self.handles.append(self.model.route_fusion.register_forward_hook(self._fusion))
             self.handles.append(self.model.route_fusion_norm.register_forward_hook(self._normalized))
             self.handles.append(self.model.point_query.register_forward_pre_hook(self._queries))
-            self.handles.append(self.model.decoder.recurrent.register_forward_pre_hook(self._decoder))
+            self.handles.append(self.model.decoder.register_forward_pre_hook(self._decoder))
             self.handles.append(self.optimizer.register_step_pre_hook(self._before_step))
             print(f"[train] fusion diagnostics={self.path}", flush=True)
         except BaseException:
@@ -114,7 +107,6 @@ class LightMapDiagnostics:
             "alpha": model.route_fusion_scale_logit.detach().sigmoid().item(),
             "active_rms": {},
             "active_tensor_gradient_rms": {"decoder_input": None, "future_queries": None},
-            "layer0_t0_gate_saturation": None,
         }
 
     def _fusion(self, _module, args, output):
@@ -148,44 +140,42 @@ class LightMapDiagnostics:
             self._gradient(args[0], "future_queries", self.active)
 
     @torch.no_grad()
-    def _decoder(self, recurrent, args):
+    def _decoder(self, _decoder, args):
         if self.record is None:
             return
         decoder_input = args[0]
-        active = self.active.reshape(-1)
-        self.record["active_rms"]["decoder_input"] = _rms(decoder_input.detach()[active])
-        self._gradient(decoder_input, "decoder_input", active)
-        if not self.record["mapped_agent_count"]:
-            return
-        # At t=0, h0=0, so the recurrent weight contribution is exactly zero.
-        gates = F.linear(decoder_input.detach()[active, 0], recurrent.weight_ih_l0)
-        if recurrent.bias:
-            gates = gates + recurrent.bias_ih_l0 + recurrent.bias_hh_l0
-        saturation = {}
-        for name, gate in zip(("input", "forget", "candidate", "output"), gates.chunk(4, dim=-1)):
-            value = gate.tanh() if name == "candidate" else gate.sigmoid()
-            saturated = value.abs() > 0.99 if name == "candidate" else ((value < 0.01) | (value > 0.99))
-            saturation[name] = saturated.float().mean().item()
-        self.record["layer0_t0_gate_saturation"] = saturation
+        self.record["active_rms"]["decoder_input"] = _rms(
+            decoder_input.detach()[self.active]
+        )
+        self._gradient(decoder_input, "decoder_input", self.active)
 
     def _before_step(self, _optimizer, _args, _kwargs):
         self.step += 1
         if self.record is not None:
             groups = {
                 "map_encoder": list(self.model.map_encoder.parameters()),
-                "motion_encoder": list(self.model.trajectory_encoder.parameters())
-                                  + list(self.model.motion_projection.parameters()),
-                "point_attention": [p for name in ("point_query", "point_key", "point_value", "point_output")
-                              for p in getattr(self.model, name).parameters()],
-                "fusion": list(self.model.route_fusion.parameters())
-                          + [self.model.route_fusion_scale_logit],
+                "motion_encoder": (
+                    list(self.model.trajectory_encoder.parameters())
+                    + list(self.model.motion_projection.parameters())
+                ),
+                "point_attention": [
+                    parameter
+                    for name in (
+                        "point_query", "point_key", "point_value", "point_output",
+                    )
+                    for parameter in getattr(self.model, name).parameters()
+                ],
+                "fusion": (
+                    list(self.model.route_fusion.parameters())
+                    + [self.model.route_fusion_scale_logit]
+                ),
+                "decoder": list(self.model.decoder.parameters()),
                 "head": list(self.model.prediction_head.parameters()),
             }
-            for layer in range(min(2, self.model.decoder.recurrent.num_layers)):
-                groups[f"decoder_layer{layer}"] = [
-                    p for name, p in self.model.decoder.recurrent.named_parameters()
-                    if name.endswith(f"_l{layer}")
-                ]
+            if self.model.confidence_head is not None:
+                groups["confidence_head"] = list(
+                    self.model.confidence_head.parameters()
+                )
             self.record["whole_batch_parameter_gradient_l2"] = {
                 name: _grad_norm(parameters) for name, parameters in groups.items()
             }
