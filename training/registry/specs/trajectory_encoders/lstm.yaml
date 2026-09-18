@@ -21,6 +21,7 @@ compatibility:
     - lstm
     - context_lstm
     - light_map_lstm
+    - light_map_temporal_lstm
     - cvae
     - context_cvae
     - gan

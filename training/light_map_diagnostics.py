@@ -57,7 +57,9 @@ class LightMapDiagnostics:
                 "activation_scope": "valid map-eligible agents with usable routes",
                 "tensor_gradient_scope": "active agents, ordinary batch loss backward",
                 "parameter_gradient_scope": "whole batch, pre-step, after trainer clipping",
-                "decoder": "direct complete-horizon MLP",
+                "decoder": getattr(
+                    self.model, "decoder_description", "direct complete-horizon MLP",
+                ),
             })
             self.handles.append(self.model.register_forward_pre_hook(
                 self._begin, with_kwargs=True,
