@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from data.sensors.image_io import read_image_file
+from core.data.sensors.image_io import read_image_file
 
 
 PAST_COLOR = (1.0, 0.22, 0.18, 0.72)

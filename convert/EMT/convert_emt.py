@@ -32,7 +32,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from utils.categories import to_canonical
+from core.utils.categories import to_canonical
 
 
 NATIVE_FPS = 10.0
@@ -332,6 +332,8 @@ def convert_split(dataset_root, output_dir, split):
         "dataset": DATASET_NAME,
         "split": split,
         "fps": NATIVE_FPS,
+        "coordinate_frame": "image",
+        "coordinate_units": "pixels",
         "scenarios": scenarios,
     }
     with open(output_path, "wb") as f:

@@ -19,9 +19,9 @@ The complete stored format is defined in the
 
 | File | Purpose |
 |---|---|
-| `data/sensors/sensor_io.py` | Materializes the complete sensor payload. |
-| `data/sensors/image_io.py` | Reads supported image files. |
-| `data/sensors/lidar_io.py` | Reads BIN, PCD, NPY, NPZ, and PLY point clouds as finite XYZ points. |
+| `core/data/sensors/sensor_io.py` | Materializes the complete sensor payload. |
+| `core/data/sensors/image_io.py` | Reads supported image files. |
+| `core/data/sensors/lidar_io.py` | Reads BIN, PCD, NPY, NPZ, and PLY point clouds as finite XYZ points. |
 
 ## Loading
 

@@ -45,7 +45,7 @@ is excluded without changing its native role. The observation-only `test` and
 
 | Item | Description |
 | --- | --- |
-| Class | `data.datasets.argoverse1_dataset.Argoverse1Dataset` |
+| Class | `core.data.datasets.argoverse1_dataset.Argoverse1Dataset` |
 | Registry name | `argoverse1` |
 | Aliases | `argoverse_1`, `av1` |
 | Storage | Native CSV files, one scenario per file |
@@ -59,7 +59,7 @@ is excluded without changing its native role. The observation-only `test` and
 
 Argoverse 1 uses `OBJECT_TYPE` to describe an object's forecasting role rather
 than a complete semantic taxonomy. The mapping is defined in
-`data/datasets/mappings/argoverse1.xml`:
+`core/data/datasets/mappings/argoverse1.xml`:
 
 | Native `OBJECT_TYPE` | Canonical category | Reason |
 | --- | --- | --- |
@@ -80,12 +80,12 @@ root/
 ### Parameters
 
 Defaults come from
-<a href="https://github.com/AV-Lab/Trajectory_Prediction_Models_Zoo/blob/main/training/registry/specs/datasets/argoverse1.yaml" style="color: #2eaf5d;"><code>argoverse1.yaml</code></a>.
+<a href="https://github.com/AV-Lab/Trajectory_Prediction_Models_Zoo/blob/main/core/training/registry/specs/datasets/argoverse1.yaml" style="color: #2eaf5d;"><code>argoverse1.yaml</code></a>.
 
 | Parameter | Default | Description |
 | --- | ---: | --- |
 | `root` | Required | Root directory containing the forecasting splits and HD maps. |
-| `category_mapping` | `argoverse1` | XML category mapping under `data/datasets/mappings/`. |
+| `category_mapping` | `argoverse1` | XML category mapping under `core/data/datasets/mappings/`. |
 | `split` | Required | One of `train`, `val`, `test`, or `test_obs`. |
 | `obs_len` | `20` | Maximum observation length, including the current scene. |
 | `pred_len` | `30` | Maximum future trajectory length. |
@@ -203,7 +203,7 @@ minimum.
 
 | Item | Description |
 | --- | --- |
-| Class | `data.datasets.argoverse2_dataset.Argoverse2Dataset` |
+| Class | `core.data.datasets.argoverse2_dataset.Argoverse2Dataset` |
 | Registry name | `argoverse2` |
 | Aliases | `argoverse_2`, `av2` |
 | Storage | Native parquet and map JSON files, one directory per scenario |
@@ -216,7 +216,7 @@ minimum.
 ### Category mapping
 
 The parquet `object_type` is converted through
-`data/datasets/mappings/argoverse2.xml`:
+`core/data/datasets/mappings/argoverse2.xml`:
 
 | Native object type | Canonical category |
 | --- | --- |
@@ -249,12 +249,12 @@ root/
 ### Parameters
 
 Defaults come from
-<a href="https://github.com/AV-Lab/Trajectory_Prediction_Models_Zoo/blob/main/training/registry/specs/datasets/argoverse2.yaml" style="color: #2eaf5d;"><code>argoverse2.yaml</code></a>.
+<a href="https://github.com/AV-Lab/Trajectory_Prediction_Models_Zoo/blob/main/core/training/registry/specs/datasets/argoverse2.yaml" style="color: #2eaf5d;"><code>argoverse2.yaml</code></a>.
 
 | Parameter | Default | Description |
 | --- | ---: | --- |
 | `root` | Required | Root directory containing the native split directories. |
-| `category_mapping` | `argoverse2` | XML category mapping under `data/datasets/mappings/`. |
+| `category_mapping` | `argoverse2` | XML category mapping under `core/data/datasets/mappings/`. |
 | `split` | Required | One of `train`, `val`, `valid`, `validation`, or `test`. |
 | `obs_len` | `10` | Maximum observation length, including the current scene. |
 | `pred_len` | `20` | Maximum future trajectory length. |
@@ -418,7 +418,7 @@ lengths are excluded from that sample.
 
 | Item | Description |
 | --- | --- |
-| Class | `data.datasets.eth_ucy_dataset.ETHUCYDataset` |
+| Class | `core.data.datasets.eth_ucy_dataset.ETHUCYDataset` |
 | Registry name | `eth_ucy` |
 | Alias | `ethucy` |
 | Storage | Native text files; samples are materialized when the dataset is initialized |
@@ -448,12 +448,12 @@ frame_id pedestrian_id x y
 ### Parameters
 
 Defaults come from
-<a href="https://github.com/AV-Lab/Trajectory_Prediction_Models_Zoo/blob/main/training/registry/specs/datasets/eth_ucy.yaml" style="color: #2eaf5d;"><code>eth_ucy.yaml</code></a>.
+<a href="https://github.com/AV-Lab/Trajectory_Prediction_Models_Zoo/blob/main/core/training/registry/specs/datasets/eth_ucy.yaml" style="color: #2eaf5d;"><code>eth_ucy.yaml</code></a>.
 
 | Parameter | Default | Description |
 | --- | ---: | --- |
 | `root` | Required | Root directory containing the five prepared fold directories. |
-| `category_mapping` | `eth_ucy` | XML category mapping under `data/datasets/mappings/`. |
+| `category_mapping` | `eth_ucy` | XML category mapping under `core/data/datasets/mappings/`. |
 | `fold` | Required | One of `eth`, `hotel`, `univ`, `zara1`, or `zara2`. |
 | `split` | Required | One of `train`, `val`, or `test` inside the selected fold. |
 | `obs_len` | `8` | Maximum observation length, including the current point. Duration syntax such as `3.2s` is also accepted. |
@@ -472,7 +472,7 @@ to the common dataset contract.
 ### Category mapping
 
 ETH/UCY contains only pedestrians. The native label is converted through
-`data/datasets/mappings/eth_ucy.xml`:
+`core/data/datasets/mappings/eth_ucy.xml`:
 
 | Native category | Canonical category |
 | --- | --- |
@@ -516,7 +516,7 @@ and FDE computed directly from these samples are also measured in pixels.
 
 | Item | Description |
 | --- | --- |
-| Class | `data.datasets.sdd_dataset.SDDDataset` |
+| Class | `core.data.datasets.sdd_dataset.SDDDataset` |
 | Registry name | `sdd` |
 | Aliases | `ssd`, `stanford_drone` |
 | Storage | Native annotation text files, one scenario per video |
@@ -594,12 +594,12 @@ the complete `obs_len` and `pred_len` window.
 ### Parameters
 
 Defaults come from
-<a href="https://github.com/AV-Lab/Trajectory_Prediction_Models_Zoo/blob/main/training/registry/specs/datasets/sdd.yaml" style="color: #2eaf5d;"><code>sdd.yaml</code></a>.
+<a href="https://github.com/AV-Lab/Trajectory_Prediction_Models_Zoo/blob/main/core/training/registry/specs/datasets/sdd.yaml" style="color: #2eaf5d;"><code>sdd.yaml</code></a>.
 
 | Parameter | Default | Description |
 | --- | ---: | --- |
 | `root` | Required | Directory containing the eight physical SDD scene folders. |
-| `category_mapping` | `sdd` | XML category mapping under `data/datasets/mappings/`. |
+| `category_mapping` | `sdd` | XML category mapping under `core/data/datasets/mappings/`. |
 | `fold` | Required | Physical scene held out for testing. |
 | `split` | Required | One of `train`, `val`, or `test`. |
 | `obs_len` | `8` | Maximum observation length, including the current point. Duration syntax is accepted. |
@@ -617,7 +617,7 @@ Defaults come from
 
 ### Category mapping
 
-Native labels are converted through `data/datasets/mappings/sdd.xml`:
+Native labels are converted through `core/data/datasets/mappings/sdd.xml`:
 
 | Native label | Canonical category |
 | --- | --- |
@@ -661,7 +661,7 @@ selected SDD video in memory.
 | Building | `_build_object()` | Constructs one canonical supervised object. |
 | Building | `__getitem__()` | Materializes the sample referenced by `samples[index]`. |
 
-Strict numeric parsing comes from `utils.conversion`; temporal resampling and
+Strict numeric parsing comes from `core.utils.conversion`; temporal resampling and
 window-index functions are inherited from
 [`BaseTrajectoryDataset`](data_contract.md#basetrajectorydataset).
 
@@ -682,7 +682,7 @@ its 2 Hz keyframes form the TrajZoo scene timeline.
 
 | Item | Description |
 | --- | --- |
-| Class | `data.datasets.nuscenes_dataset.NuScenesDataset` |
+| Class | `core.data.datasets.nuscenes_dataset.NuScenesDataset` |
 | Registry name | `nuscenes` |
 | Aliases | `nusc`, `nu_scenes` |
 | Storage | Native nuScenes tables and sensor files |
@@ -754,12 +754,12 @@ targets so models can produce predictions without future ground truth.
 ### Parameters
 
 Defaults come from
-<a href="https://github.com/AV-Lab/Trajectory_Prediction_Models_Zoo/blob/main/training/registry/specs/datasets/nuscenes.yaml" style="color: #2eaf5d;"><code>nuscenes.yaml</code></a>.
+<a href="https://github.com/AV-Lab/Trajectory_Prediction_Models_Zoo/blob/main/core/training/registry/specs/datasets/nuscenes.yaml" style="color: #2eaf5d;"><code>nuscenes.yaml</code></a>.
 
 | Parameter | Default | Description |
 | --- | ---: | --- |
 | `root` | Required | Native nuScenes data root. |
-| `category_mapping` | `nuscenes` | XML category mapping under `data/datasets/mappings/`. |
+| `category_mapping` | `nuscenes` | XML category mapping under `core/data/datasets/mappings/`. |
 | `split` | Required | `train`, `val`, `test`, `mini_train`, or `mini_val`. |
 | `obs_len` | `10` | Maximum observation length, including current. Duration syntax is accepted. |
 | `pred_len` | `20` | Maximum future length. Duration syntax is accepted. |
@@ -779,7 +779,7 @@ Defaults come from
 ### Category mapping
 
 Dynamic native categories are converted through
-`data/datasets/mappings/nuscenes.xml`:
+`core/data/datasets/mappings/nuscenes.xml`:
 
 | Native category | Canonical category |
 | --- | --- |
@@ -868,8 +868,8 @@ materialize them.
 | Maps | `_has_vector_content()` / `_map_center()` | Validates map output and selects its query center. |
 | Building | `__getitem__()` | Materializes one indexed canonical sample. |
 
-Quaternion and frame transformations come from `utils.transformation`; common
-XY map conversion comes from `utils.map_geometry`; temporal sampling and
+Quaternion and frame transformations come from `core.utils.transformation`; common
+XY map conversion comes from `core.utils.map_geometry`; temporal sampling and
 window indexing are inherited from
 [`BaseTrajectoryDataset`](data_contract.md#basetrajectorydataset).
 
@@ -946,12 +946,12 @@ annotation-free test split requires only the observation minimum.
 ### Parameters
 
 Defaults come from
-<a href="https://github.com/AV-Lab/Trajectory_Prediction_Models_Zoo/blob/main/training/registry/specs/datasets/waymo.yaml" style="color: #2eaf5d;"><code>waymo.yaml</code></a>.
+<a href="https://github.com/AV-Lab/Trajectory_Prediction_Models_Zoo/blob/main/core/training/registry/specs/datasets/waymo.yaml" style="color: #2eaf5d;"><code>waymo.yaml</code></a>.
 
 | Parameter | Default | Description |
 | --- | ---: | --- |
 | `root` | Required | Root containing the native Waymo TFRecord directories. |
-| `category_mapping` | `waymo` | XML category mapping under `data/datasets/mappings/`. |
+| `category_mapping` | `waymo` | XML category mapping under `core/data/datasets/mappings/`. |
 | `split` | Required | `train_9s`, `train_20s`, `val`, or `test`. |
 | `obs_len` | `10` | Maximum observation length, including current. Duration syntax is accepted. |
 | `pred_len` | `20` | Maximum future length. Duration syntax is accepted. |
@@ -967,7 +967,7 @@ Defaults come from
 
 ### Category mapping
 
-Native object types are converted through `data/datasets/mappings/waymo.xml`:
+Native object types are converted through `core/data/datasets/mappings/waymo.xml`:
 
 | Native type | Canonical category |
 | --- | --- |
@@ -1038,7 +1038,7 @@ official anchor supplies global XY position, heading, and velocity in
 ## LevelX datasets (`LevelXDataset`, `HighDDataset`, `HetroDDataset`)
 
 These three native readers share one recording-based implementation in
-`data/datasets/levelx_dataset.py`:
+`core/data/datasets/levelx_dataset.py`:
 
 | Class | Native datasets | Trajectories | Vector map |
 | --- | --- | --- | --- |
@@ -1099,14 +1099,14 @@ rules from `BaseTrajectoryDataset`.
 ### Parameters
 
 Defaults are defined in
-<a href="https://github.com/AV-Lab/Trajectory_Prediction_Models_Zoo/blob/main/training/registry/specs/datasets/levelx.yaml" style="color: #2eaf5d;"><code>levelx.yaml</code></a>,
-<a href="https://github.com/AV-Lab/Trajectory_Prediction_Models_Zoo/blob/main/training/registry/specs/datasets/highd.yaml" style="color: #2eaf5d;"><code>highd.yaml</code></a>, and
-<a href="https://github.com/AV-Lab/Trajectory_Prediction_Models_Zoo/blob/main/training/registry/specs/datasets/hetrod.yaml" style="color: #2eaf5d;"><code>hetrod.yaml</code></a>.
+<a href="https://github.com/AV-Lab/Trajectory_Prediction_Models_Zoo/blob/main/core/training/registry/specs/datasets/levelx.yaml" style="color: #2eaf5d;"><code>levelx.yaml</code></a>,
+<a href="https://github.com/AV-Lab/Trajectory_Prediction_Models_Zoo/blob/main/core/training/registry/specs/datasets/highd.yaml" style="color: #2eaf5d;"><code>highd.yaml</code></a>, and
+<a href="https://github.com/AV-Lab/Trajectory_Prediction_Models_Zoo/blob/main/core/training/registry/specs/datasets/hetrod.yaml" style="color: #2eaf5d;"><code>hetrod.yaml</code></a>.
 
 | Parameter | Default | Applies to | Description |
 | --- | ---: | --- | --- |
 | `root` | Required | All | Native dataset or release root. |
-| `category_mapping` | Dataset name | All | XML category mapping under `data/datasets/mappings/`. |
+| `category_mapping` | Dataset name | All | XML category mapping under `core/data/datasets/mappings/`. |
 | `split` | Required | All | Recording-level `train`, `val`, or `test` partition. |
 | `obs_len` | `8` | All | Maximum observation length, including the current state. Duration syntax is accepted. |
 | `pred_len` | `12` | All | Maximum future length. Duration syntax is accepted. |

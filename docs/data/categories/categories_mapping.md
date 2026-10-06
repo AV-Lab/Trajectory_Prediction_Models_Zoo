@@ -20,7 +20,7 @@ category is stored in `agent_class`.
 Each dataset has one XML file:
 
 ```text
-data/datasets/mappings/<dataset_name>.xml
+core/data/datasets/mappings/<dataset_name>.xml
 ```
 
 Example:
@@ -35,8 +35,8 @@ Example:
 ## How it works
 
 Category mapping is implemented by `to_canonical()` in
-`utils/categories.py`. The function receives a raw category and a mapping name,
-then reads `data/datasets/mappings/<mapping_name>.xml`.
+`core/utils/categories.py`. The function receives a raw category and a mapping name,
+then reads `core/data/datasets/mappings/<mapping_name>.xml`.
 
 Every native dataset receives `category_mapping` from its dataset YAML and uses
 that value when it builds an object. For example, `argoverse1.yaml` defines:
@@ -48,7 +48,7 @@ category_mapping: {type: str, default: argoverse1}
 `Argoverse1Dataset` then uses the configured mapping:
 
 ```python
-from utils.categories import to_canonical
+from core.utils.categories import to_canonical
 
 raw_class = track["object_type"]
 

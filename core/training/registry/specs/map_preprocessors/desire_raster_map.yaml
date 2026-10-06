@@ -1,0 +1,16 @@
+component_type: map_preprocessor
+name: desire_raster_map
+aliases: []
+class_path: core.modules.preprocessors.map.raster.DESIRERasterMapPreprocessor
+description: Global world-aligned semantic raster and lookup frame for DESIRE.
+
+params:
+  layer_names:
+    type: list
+    default: [driveable_areas, road_lines, lanes]
+  raster_size: {type: int, default: 160}
+  meters_per_pixel: {type: float, default: 0.5}
+  line_width: {type: int, default: 2}
+
+metadata:
+  allow_extra_params: false

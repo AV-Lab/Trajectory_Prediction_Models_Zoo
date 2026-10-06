@@ -20,3 +20,40 @@
 </p>
 
 <p align="center"><em>Designed with support from OpenAI Codex and Anthropic Claude.</em></p>
+
+## Repository structure
+
+```text
+trajzoo-code/
+├── core/
+│   ├── __init__.py
+│   ├── data/             # Readers, loaders, coordinates, sensors, taggers
+│   ├── models/           # Models and their components
+│   ├── modules/          # Preprocessors, postprocessors, losses
+│   ├── training/         # Configuration, registry, trainers, caches
+│   ├── evaluation/       # Prediction metrics and evaluator
+│   ├── tuning/           # Hyperparameter tuning
+│   └── utils/            # Shared numerical and data helpers
+├── gui/
+├── visualization/
+├── convert/              # Standalone raw-dataset conversion tools
+├── clustering/           # Private extension
+├── sampling/             # Private extension: preparation and fixed dataset views
+├── calibration/          # Empty; planned private extension
+├── percepeval/           # Empty; planned private extension
+├── predictor.py          # Public prediction API
+├── train.py
+├── evaluate.py
+├── tune.py
+├── explore.py
+├── inference.py
+├── docs/
+├── tests/
+├── assets/
+└── README.md
+```
+
+Run the root entry points from the repository directory. The public prediction
+API is `from predictor import Predictor`; shared components use the `core`
+package. GUI, visualization, conversion tools, and private extensions remain
+outside `core`.

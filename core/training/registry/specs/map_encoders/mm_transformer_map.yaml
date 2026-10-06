@@ -1,0 +1,22 @@
+component_type: map_encoder
+name: mm_transformer_map
+aliases: []
+class_path: core.models.components.map.graph.mm_transformer_map_encoder.MMTransformerMapEncoder
+description: LaneNet-style local lane aggregation followed by lane self-attention.
+
+params:
+  point_dim: {type: int, default: 5}
+  embedding_dim: {type: int, default: 128}
+  local_hidden_dim: {type: int, default: 32}
+  num_local_layers: {type: int, default: 2}
+  num_attention_heads: {type: int, default: 2}
+  feedforward_dim: {type: int, default: 256}
+  num_attention_layers: {type: int, default: 2}
+  dropout: {type: float, default: 0.0}
+
+compatibility:
+  map:
+    preprocessors: [mm_transformer_map]
+
+contracts:
+  output: "lane tokens [B,L,128] and valid-lane mask"

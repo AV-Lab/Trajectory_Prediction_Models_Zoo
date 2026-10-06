@@ -8,8 +8,8 @@ from each observed position.
 | Item | Value |
 | --- | --- |
 | Registry name | `imm` |
-| Implementation | `models/physical/filtering/imm.py` |
-| Shared UKF mathematics | `models/physical/filtering/ukf/core.py` |
+| Implementation | `core/models/physical/filtering/imm.py` |
+| Shared UKF mathematics | `core/models/physical/filtering/ukf/core.py` |
 | Internal regimes | CV, CA, CTRV |
 | Required observations | At least `3` positions |
 | Public prediction modes | One moment-matched Gaussian |
@@ -122,7 +122,7 @@ with the straight-motion limit when $|\omega|$ is small.
 The sigma-point generation, nonlinear mean/covariance reconstruction, circular
 heading operations, position measurement update, Cholesky solves, jitter
 retries, and covariance symmetrization live in
-`models/physical/filtering/ukf/core.py`.
+`core/models/physical/filtering/ukf/core.py`.
 
 The IMM reuses one stateless `UKFCore` instance for all three components. Model
 semantics remain in `imm.py`: it owns mode interaction, the three transition

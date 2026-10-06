@@ -8,10 +8,10 @@ The package currently contains four deterministic models:
 
 | Model | Alias | Implementation | Registry specification |
 | --- | --- | --- | --- |
-| Constant Velocity | `cv` | `models/physical/kinematic/cv.py` | `training/registry/specs/models/cv.yaml` |
-| Constant Acceleration | `ca` | `models/physical/kinematic/ca.py` | `training/registry/specs/models/ca.yaml` |
-| Constant Turn Rate and Velocity | `ctrv` | `models/physical/kinematic/ctrv.py` | `training/registry/specs/models/ctrv.yaml` |
-| Constant Turn Rate and Acceleration | `ctra` | `models/physical/kinematic/ctra.py` | `training/registry/specs/models/ctra.yaml` |
+| Constant Velocity | `cv` | `core/models/physical/kinematic/cv.py` | `core/training/registry/specs/models/cv.yaml` |
+| Constant Acceleration | `ca` | `core/models/physical/kinematic/ca.py` | `core/training/registry/specs/models/ca.yaml` |
+| Constant Turn Rate and Velocity | `ctrv` | `core/models/physical/kinematic/ctrv.py` | `core/training/registry/specs/models/ctrv.yaml` |
+| Constant Turn Rate and Acceleration | `ctra` | `core/models/physical/kinematic/ctra.py` | `core/training/registry/specs/models/ctra.yaml` |
 
 All four expose the same public stages: `prepare_batch()`, `preprocess()`,
 `forward()`, `postprocess()`, and `predict()`.
@@ -40,7 +40,7 @@ returns exactly ten future points.
 ### Parameters
 
 Defaults and validation metadata are defined in
-`training/registry/specs/models/cv.yaml`.
+`core/training/registry/specs/models/cv.yaml`.
 
 | Parameter | Default | Description |
 | --- | ---: | --- |

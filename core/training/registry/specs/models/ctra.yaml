@@ -1,0 +1,50 @@
+component_type: model
+name: constant_turn_rate_acceleration
+aliases: [ctra, physics_ctra]
+class_path: core.models.physical.kinematic.ctra.ConstantTurnRateAccelerationModel
+description: Deterministic 2D constant-turn-rate and longitudinal-acceleration baseline.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  input_dim: {type: int, default: 2}
+  turn_rate_epsilon:
+    type: float
+    default: 0.0001
+    description: Turn rates below this threshold use straight motion.
+    tuning:
+      distribution: log_float
+      low: 0.000001
+      high: 0.01
+  speed_epsilon:
+    type: float
+    default: 0.000001
+    description: Speeds below this threshold are treated as stationary.
+    tuning:
+      distribution: log_float
+      low: 0.00000001
+      high: 0.01
+  clamp_speed_nonnegative: {type: bool, default: true}
+
+contracts:
+  training_input: "not trainable; preprocess accepts a track-layout loader batch"
+  inference_input: "one observed trajectory [T,2] or a collection [N,T,2]/list[[T_i,2]]"
+  output: "absolute deterministic trajectory [N,pred_len,2]"
+
+compatibility:
+  dataloaders: [track]
+  preprocessors: []
+  heads: [point]
+  losses: []
+  map:
+    preprocessors: []
+    encoders: []
+  interaction:
+    preprocessors: []
+    encoders: []
+
+metadata:
+  allow_extra_params: false
+  output_representation: point
+  trainable: false
+  composition: {}

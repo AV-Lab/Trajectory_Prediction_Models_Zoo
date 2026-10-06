@@ -1,0 +1,20 @@
+component_type: map_preprocessor
+name: mm_transformer_map
+aliases: []
+class_path: core.modules.preprocessors.map.graph.mm_transformer_map.MMTransformerMapPreprocessor
+description: Target-local fixed-point lane tensors for the mmTransformer LaneNet branch.
+
+params:
+  max_lanes: {type: int, default: 64}
+  points_per_lane: {type: int, default: 10}
+  vector_spacing_m: {type: float, default: 2.0}
+  front_radius_m: {type: float, default: 65.0}
+  side_back_radius_m: {type: float, default: 65.0}
+  rotate_to_target_heading: {type: bool, default: true}
+
+contracts:
+  input: {map_data: vector_layers}
+  output: "lanes [N,L,10,5], point masks, lane masks, and target headings"
+
+metadata:
+  allow_extra_params: false

@@ -44,10 +44,22 @@ cache learned encoder outputs, device tensors, batch padding, or predictions.
 Canonical map/interaction inputs remain available to their existing paths;
 their feature computation and map-cache lifecycle are unchanged.
 
-Sampling, shuffling and batching happen after cache lookup. Both fixed and
-epoch-wise sampling are supported without changing cache membership. Sampling
-assignment before `fit()` still uses the original data path. Only the source
-population configured for that run is visited/cached.
+With `dataset.common_coordinates=true`, dataset coordinates are normalized
+before caching. The scene namespace includes the source coordinate profile and
+transform version, separating these entries from default-coordinate entries.
+Default namespaces remain unchanged. Checkpoints also save the resolved
+coordinate and temporal input contract independently of the private cache.
+
+Prepared dataset views select source groups before cache wrappers are
+constructed. Scene namespaces include the dataset view ID, so different
+memberships or extraction settings do not share map-feature namespaces. See
+[sampling preparation](../../sampling/README.md) for creation and
+manifest-reuse options.
+
+Shuffling and batching happen after cache lookup. Cluster-balanced training
+undersampling is no longer supported. Only the source population configured
+for that run is visited/cached; ordinary dataset fractions and temporal
+sampling settings are unchanged.
 
 ## Expected benefit and limits
 

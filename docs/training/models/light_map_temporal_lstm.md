@@ -1,12 +1,10 @@
 # Temporal LightMap LSTM
 
-`light_map_temporal_lstm` is a separate model. The original `light_map_lstm`
-remains available with its original decoder and configuration.
-
-Both models use the existing trajectory preprocessing, motion encoder, LightMap
-preprocessor and encoder, future-time point attention, uniform route pooling,
-and normalized map fusion. This model changes how the resulting information
-reaches the decoder.
+`light_map_temporal_lstm` is the supported LightMap trajectory model. It uses
+trajectory preprocessing, a motion encoder, the LightMap preprocessor and
+encoder, future-time point attention, uniform route pooling, and normalized
+map fusion. The decoder preserves the map-conditioned features at every future
+timestep.
 
 ## Coordinate prediction
 

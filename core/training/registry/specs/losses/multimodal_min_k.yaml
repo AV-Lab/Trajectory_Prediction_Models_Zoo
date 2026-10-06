@@ -1,0 +1,14 @@
+component_type: loss
+name: multimodal_min_k
+aliases: [min_k, multimodal]
+class_path: core.modules.losses.multimodal_min_k_loss.MultimodalMinKLoss
+description: Min-over-K trajectory loss with optional confidence cross entropy.
+
+params:
+  lambda_conf: {type: float, default: 1.0}
+  selection_metric: {type: str, default: ade, choices: [ade, mse, fde]}
+  regression_metric: {type: str, default: ade, choices: [ade, mse, fde]}
+  reduction: {type: str, default: mean, choices: [mean, sum, none]}
+
+compatibility:
+  heads: [point]

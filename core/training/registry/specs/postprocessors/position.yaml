@@ -1,0 +1,20 @@
+component_type: postprocessor
+name: position
+aliases: []
+class_path: core.modules.postprocessors.position.PositionPostprocessor
+description: Converts displacement means and optional covariances into absolute position distributions.
+
+params: {}
+
+contracts:
+  input:
+    prediction: "unified displacement prediction dictionary with trajectories, probabilities, and optional covariances"
+    last_position: tensor
+  output:
+    prediction: "absolute trajectory with optional cumulative position covariance"
+
+compatibility:
+  heads: [point, gaussian, bivariate_gaussian, gmm]
+
+metadata:
+  allow_extra_params: false

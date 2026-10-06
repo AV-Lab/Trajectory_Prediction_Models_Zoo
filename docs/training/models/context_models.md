@@ -2,7 +2,7 @@
 
 `context_lstm`, `context_transformer`, `context_cvae`, and `context_gan` accept
 independently optional agent-category and interaction context. Their generic
-map branches have been removed; `light_map_lstm` remains the specialized
+map branches have been removed; `light_map_temporal_lstm` is the specialized
 route-conditioned model.
 
 ```bash

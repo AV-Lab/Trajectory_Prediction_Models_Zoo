@@ -1,0 +1,18 @@
+component_type: map_encoder
+name: trajectron_raster_map
+aliases: []
+class_path: core.models.components.map.trajectron_raster_map_encoder.TrajectronRasterMapEncoder
+description: Official-style Trajectron++ semantic raster CNN.
+
+params:
+  map_channels: {type: int, default: 3}
+  hidden_channels: {type: list, default: [10, 20, 10, 1]}
+  output_size: {type: int, default: 32}
+  kernels: {type: list, default: [5, 5, 5, 3]}
+  strides: {type: list, default: [2, 2, 1, 1]}
+  patch_size: {type: list, default: [50, 10, 50, 90]}
+  dropout: {type: float, default: 0.5}
+
+compatibility:
+  map:
+    preprocessors: [trajectron_raster_map]

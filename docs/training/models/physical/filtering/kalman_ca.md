@@ -7,8 +7,8 @@ linear constant-acceleration motion model.
 | --- | --- |
 | Registry name | `kalman_ca` |
 | Alias | `kf_ca` |
-| Implementation | `models/physical/filtering/kalman_ca.py` |
-| Registry specification | `training/registry/specs/models/kalman_ca.yaml` |
+| Implementation | `core/models/physical/filtering/kalman_ca.py` |
+| Registry specification | `core/training/registry/specs/models/kalman_ca.yaml` |
 | Required observations | At least `3` positions |
 | Prediction modes | One Gaussian mode |
 | Learned parameters | None |

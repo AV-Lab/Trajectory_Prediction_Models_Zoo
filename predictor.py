@@ -3,9 +3,9 @@
 
 import torch
 
-from training.registry import build_model, fetch_component, resolve_component_config
-from tuning.tuning_parameters import apply_tuned_params
-from utils.sequence_lengths import resolve_sequence_length
+from core.training.registry import build_model, fetch_component, resolve_component_config
+from core.tuning.tuning_parameters import apply_tuned_params
+from core.utils.sequence_lengths import resolve_sequence_length
 
 
 def _disable_runtime_map_cache(model):

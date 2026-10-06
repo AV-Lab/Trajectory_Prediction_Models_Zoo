@@ -1,0 +1,55 @@
+component_type: model
+name: gan
+aliases: []
+class_path: core.models.neural.gan.gan.GAN
+description: Independent-track GAN with selectable direct MLP or non-autoregressive LSTM decoding.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  input_dim: {type: int, default: 2}
+  decoder_hidden_dim: {type: int, default: 32}
+  discriminator_hidden_dim: {type: int, default: 64}
+  mlp_dim: {type: int, default: 64}
+  noise_dim: {type: int, default: 8}
+  noise_type: {type: str, default: gaussian, choices: [gaussian, uniform]}
+  noise_mix_type: {type: str, default: global, choices: [global, ped]}
+  decoder_type: {type: str, default: lstm, choices: [mlp, lstm]}
+  batch_norm: {type: bool, default: false}
+  dropout: {type: float, default: 0.0}
+  num_samples: {type: int, default: 1}
+
+contracts:
+  training_input: "track-layout observations and future targets in the selected trajectory representation"
+  inference_input: "one observed trajectory or a collection of observed trajectories"
+  output: "K unranked world-trajectory means [num_tracks,K,pred_len,2] without probabilities and with optional covariance"
+
+compatibility:
+  trainers: [adversarial]
+  dataloaders: [track]
+  preprocessors: [displacement, relative_position]
+  trajectory_encoders: [lstm, mlp]
+  postprocessors: [position, translation]
+  heads: [point, gaussian, bivariate_gaussian]
+  losses: [adversarial_variety, adversarial_gaussian_variety, adversarial_bivariate_variety]
+  map:
+    preprocessors: []
+    encoders: []
+  interaction:
+    preprocessors: []
+    encoders: []
+
+metadata:
+  allow_extra_params: false
+  trainable: true
+  default_trajectory_encoder: lstm
+  default_trainer: adversarial
+  output_representation: point
+  composition:
+    head:
+      constructor_arg: prediction_head
+      input_dim_from: decoder_hidden_dim
+    components:
+      trajectory_encoder: trajectory_encoder
+      preprocessor: preprocessor
+      postprocessor: postprocessor

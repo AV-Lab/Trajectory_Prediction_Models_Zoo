@@ -44,7 +44,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from utils.categories import to_canonical
+from core.utils.categories import to_canonical
 
 
 CAMERA_SENSORS = ("camera0", "camera1", "camera2", "camera3")
@@ -418,6 +418,8 @@ def convert_split(dataset_root, split, fps=DEFAULT_FPS, camera_sensors=CAMERA_SE
         "dataset": DATASET_NAME,
         "split": split,
         "fps": fps,
+        "coordinate_frame": "world",
+        "coordinate_units": "meters",
         "scenarios": scenarios,
     }
     with open(output_path, "wb") as f:

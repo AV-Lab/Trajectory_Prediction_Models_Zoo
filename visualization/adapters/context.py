@@ -58,7 +58,14 @@ def build_visualization_context(sample, mode="trajectory", load_lidar=True):
     if mode not in VIZ_MODES:
         raise ValueError(f"Unknown visualization mode: {mode}")
 
-    ego_state = ego_state_for_visualization(sample["ego_state"])
+    ego_z = None
+    if (sample.get("metadata") or {}).get("dataset") == "v2v4real":
+        # This converter uses the LiDAR world pose as the ego pose. Older PKLs
+        # omitted ego height but retain that exact pose in sensor calibration.
+        transform = (sensors_data.get("calibration") or {}).get("lidar_to_world")
+        if transform is not None:
+            ego_z = float(transform[2][3])
+    ego_state = ego_state_for_visualization(sample["ego_state"], fallback_z=ego_z)
     uses_lidar = mode in {"lidar", "lidar_hd_map"}
     uses_map = mode in {"hd_map", "lidar_hd_map"}
 

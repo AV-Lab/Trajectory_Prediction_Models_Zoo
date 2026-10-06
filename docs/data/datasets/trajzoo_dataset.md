@@ -59,7 +59,7 @@ The converter must write a positive `fps` and a finite, strictly increasing
 
 ## Parameters
 
-Defaults are defined in `training/registry/specs/datasets/trajzoo.yaml`.
+Defaults are defined in `core/training/registry/specs/datasets/trajzoo.yaml`.
 
 | Parameter | Default | Description |
 | --- | ---: | --- |
@@ -76,6 +76,7 @@ Defaults are defined in `training/registry/specs/datasets/trajzoo.yaml`.
 | `sample_seed` | `42` | Seed used for deterministic scenario selection. |
 | `max_scenarios` | `null` | Optional cap on retained scenarios that produce at least one valid window. |
 | `load_map` | `false` | Return the validated current-scene map in output samples. |
+| `common_coordinates` | `false` | Opt in to verified Waymo-style metric axes/headings; preserves stored values by default. |
 
 ## Functions
 
@@ -162,6 +163,9 @@ The split pickle must contain this `trajzoo_v1` structure:
     "format": "trajzoo_v1", # Required format identifier.
     "dataset": str,         # Dataset name recorded by the converter.
     "fps": float,           # Positive sampling frequency written by the converter.
+    "coordinate_frame": str, # Optional paired declaration of the raw XY frame.
+    "coordinate_units": str, # Optional paired declaration of raw XY units.
+    "coordinate_convention": str, # Optional: waymo_v1 for already-normalized metric world data.
     "scenarios": [          # Independent temporal sequences.
         {
             "scenario_id": str, # Unique scenario identifier.
@@ -201,6 +205,27 @@ The split pickle must contain this `trajzoo_v1` structure:
     ],
 }
 ```
+
+Both coordinate fields must be nonempty strings when either is supplied. They
+are exposed as dataset attributes and describe the stored XY without changing
+it. When absent, only the known repository converter contracts are used:
+`deepaccident`, `opv2v`, `v2v4real` → world/meters; `emt` → image/pixels.
+Other source names retain unknown attributes (`None`), which clustering and
+calibration export reject. Explicit declarations take precedence over these
+known defaults. No source file is rewritten.
+
+With `common_coordinates=True`, the reader transforms a copied scene view
+before creating overlapping windows. An explicit `waymo_v1` declaration avoids
+a second reflection. Unknown source conventions and nonmetric/local sensor
+frames are rejected. See the [coordinate contract](data_contract.md#common-coordinates-and-cross-dataset-evaluation).
+
+The common path does not validate timestamp spacing against FPS.
+For the repository's legacy OPV2V conversion, an exact recognized pattern
+(even 20 Hz frame IDs divided by 10 rather than 20) is corrected in this view.
+Already-correct timestamps are preserved. Corrected scenes retain the original
+time in `metadata.source_timestamp_seconds` and record
+`metadata.timestamp_correction="opv2v_20hz_counter_v1"`. Saved frame gaps
+are preserved. Default reading retains the stored timestamps.
 
 ### Produced output
 

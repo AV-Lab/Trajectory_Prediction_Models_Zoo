@@ -1,0 +1,20 @@
+component_type: loss
+name: adversarial_gaussian_variety
+aliases: []
+class_path: core.modules.losses.adversarial_variety_loss.AdversarialGaussianVarietyLoss
+description: Randomized adversarial BCE and best-of-K diagonal-Gaussian NLL.
+
+params:
+  nll_loss_weight: {type: float, default: 1.0}
+  positive_label_min: {type: float, default: 0.7}
+  positive_label_max: {type: float, default: 1.2}
+  background_weight: {type: float, default: 0.0}
+  background_std: {type: float, default: 3.0}
+  density_floor: {type: float, default: 0.0}
+
+compatibility:
+  heads: [gaussian]
+  models: [gan, context_gan]
+
+metadata:
+  allow_extra_params: false

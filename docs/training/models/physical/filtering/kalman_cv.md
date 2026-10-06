@@ -10,8 +10,8 @@ uncertainty and corrects its state whenever another observation is available.
 | --- | --- |
 | Registry name | `kalman_cv` |
 | Alias | `kf_cv` |
-| Implementation | `models/physical/filtering/kalman_cv.py` |
-| Registry specification | `training/registry/specs/models/kalman_cv.yaml` |
+| Implementation | `core/models/physical/filtering/kalman_cv.py` |
+| Registry specification | `core/training/registry/specs/models/kalman_cv.yaml` |
 | Required observations | At least `2` positions |
 | Prediction modes | One Gaussian mode |
 | Map or interaction input | None |
@@ -254,7 +254,7 @@ displacement covariance accumulated by a postprocessor.
 ## Parameters
 
 Defaults and tuning ranges are declared in
-`training/registry/specs/models/kalman_cv.yaml`.
+`core/training/registry/specs/models/kalman_cv.yaml`.
 
 | Parameter | Default | Meaning |
 | --- | ---: | --- |
@@ -380,7 +380,7 @@ passed to them.
 ## Minimal example
 
 ```python
-from models.physical.filtering.kalman_cv import KalmanCV
+from core.models.physical.filtering.kalman_cv import KalmanCV
 
 model = KalmanCV(
     obs_len=3,

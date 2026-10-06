@@ -1,0 +1,19 @@
+component_type: loss
+name: mll
+aliases: []
+class_path: core.modules.losses.mll_loss.MLL
+description: Negative marginal log likelihood for a multitask GP.
+
+params:
+  jitter:
+    type: float
+    default: 1.0e-6
+    description: Positive diagonal stabilization used by Cholesky factorization.
+
+contracts:
+  prediction: "dictionary containing latent_distribution and likelihood"
+  output: "relative multitask trajectory target [B,T,D]"
+
+compatibility:
+  models: [gp]
+  heads: []

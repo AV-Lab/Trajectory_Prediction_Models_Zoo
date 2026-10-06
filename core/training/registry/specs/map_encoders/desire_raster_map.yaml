@@ -1,0 +1,18 @@
+component_type: map_encoder
+name: desire_raster_map
+aliases: []
+class_path: core.models.components.map.DESIRERasterMapEncoder
+description: Same-resolution static semantic-scene CNN for DESIRE lookup.
+
+params:
+  map_channels: {type: int, default: 3}
+  hidden_channels: {type: list, default: [16, 32]}
+  kernels: {type: list, default: [3, 3]}
+  dropout: {type: float, default: 0.0}
+
+compatibility:
+  map:
+    preprocessors: [desire_raster_map]
+
+metadata:
+  allow_extra_params: false

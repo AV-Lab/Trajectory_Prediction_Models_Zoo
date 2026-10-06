@@ -74,7 +74,7 @@ load sensor files outside the main training process.
 
 ## Parameters
 
-Defaults are defined in `training/registry/specs/dataloaders/scene.yaml`.
+Defaults are defined in `core/training/registry/specs/dataloaders/scene.yaml`.
 
 | Parameter | Default | Description |
 | --- | ---: | --- |

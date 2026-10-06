@@ -1,0 +1,18 @@
+component_type: interaction_preprocessor
+name: typed_graph
+aliases: []
+class_path: core.modules.preprocessors.interaction.graph.typed_graph.TypedInteractionGraphPreprocessor
+description: Receiver-conditioned directed semantic interaction graph.
+
+params:
+  num_agent_types: {type: int, default: 2}
+  default_radius: {type: float, default: 20.0}
+  attention_radii:
+    type: list
+    default: [[10.0, 20.0], [20.0, 30.0]]
+  edge_addition_filter:
+    type: list
+    default: [0.25, 0.5, 0.75, 1.0]
+  edge_removal_filter:
+    type: list
+    default: [1.0, 0.0]

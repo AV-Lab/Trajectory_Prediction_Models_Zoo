@@ -1,0 +1,33 @@
+component_type: model
+name: constant_acceleration
+aliases: [ca, physics_ca]
+class_path: core.models.physical.kinematic.ca.ConstantAccelerationModel
+description: Extrapolate motion using the final observed acceleration.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  input_dim: {type: int, default: 2}
+
+contracts:
+  training_input: "not trainable; preprocess accepts a track-layout loader batch"
+  inference_input: "one observed trajectory [T,D] or a collection [N,T,D]/list[[T_i,D]]"
+  output: "absolute deterministic trajectory [N,pred_len,D]"
+
+compatibility:
+  dataloaders: [track]
+  preprocessors: []
+  heads: [point]
+  losses: []
+  map:
+    preprocessors: []
+    encoders: []
+  interaction:
+    preprocessors: []
+    encoders: []
+
+metadata:
+  allow_extra_params: false
+  output_representation: point
+  trainable: false
+  composition: {}

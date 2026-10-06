@@ -1,0 +1,30 @@
+component_type: interaction_encoder
+name: mtp_go
+aliases: [mtp_go_graph_gru]
+class_path: core.models.sota.mtp_go.MTPGOGraphEncoder
+description: MTP-GO temporal Graph-GRU encoder with learned Gaussian distance weighting.
+
+params:
+  input_dim: {type: int, default: 9}
+  hidden_dim: {type: int, default: 64}
+  num_mixtures: {type: int, default: 8}
+  num_graph_layers: {type: int, default: 1}
+  graph_layer:
+    type: str
+    default: gat_plus
+    choices: [graphconv, gcn, gat, gat_plus]
+  num_heads: {type: int, default: 1}
+  dropout: {type: float, default: 0.1}
+  use_edge_features: {type: bool, default: true}
+  negative_slope: {type: float, default: 0.2}
+
+contracts:
+  input: "node histories [B,N,T,9] and temporal complete graphs"
+  output: "Graph-GRU hidden history [B,N,T+1,H] and constant mixture logits [B,N,K]"
+
+compatibility:
+  interaction:
+    preprocessors: [mtp_go_graph]
+
+metadata:
+  allow_extra_params: false

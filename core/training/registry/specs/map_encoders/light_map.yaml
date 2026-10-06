@@ -1,0 +1,18 @@
+component_type: map_encoder
+name: light_map
+aliases: []
+class_path: core.models.components.map.graph.light_map_encoder.LightMapEncoder
+description: Encodes each uniformly sampled route with masked dilated residual Conv1D blocks.
+
+params:
+  embedding_dim: {type: int, default: 128}
+  hidden_dim: {type: int, default: 128}
+  dilations: {type: list, default: [1, 2, 4]}
+  dropout: {type: float, default: 0.0}
+
+compatibility:
+  map:
+    preprocessors: [light_map]
+
+contracts:
+  output: "dictionary containing point_features [B,N,R,P,D], route_mask [B,N,R], and point_mask [B,N,R,P]"

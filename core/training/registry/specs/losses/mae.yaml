@@ -1,0 +1,25 @@
+component_type: loss
+name: mae
+aliases: [l1]
+class_path: core.modules.losses.mae_loss.MAELoss
+description: Masked coordinate-wise mean absolute trajectory error.
+
+params:
+  reduction:
+    type: str
+    default: mean
+    choices: [mean, sum, none]
+
+contracts:
+  input:
+    prediction: trajectory_tensor
+    output: target_and_mask_dictionary
+  output:
+    loss: scalar_or_tensor
+
+compatibility:
+  heads: [point]
+  models: [grip_plus_plus]
+
+metadata:
+  allow_extra_params: false

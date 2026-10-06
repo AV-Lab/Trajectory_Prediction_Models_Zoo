@@ -11,13 +11,13 @@ import argparse
 
 from gui.dataset_explorer import DatasetExplorer
 from gui.app import run_gui
-from training.config import (
+from core.training.config import (
     coerce_component_params,
     parse_component_param_args,
     resolve_dataset_sample_fps,
 )
-from training.registry import fetch_component
-from utils.sequence_lengths import (
+from core.training.registry import fetch_component
+from core.utils.sequence_lengths import (
     resolve_minimum_sequence_length,
     resolve_sequence_length,
 )

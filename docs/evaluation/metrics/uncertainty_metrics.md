@@ -2,7 +2,7 @@
 
 TrajZoo evaluates the calibration of predicted 2D Gaussian position
 distributions. The implementation is in
-`evaluation/metrics/calibration_metrics.py`.
+`core/evaluation/metrics/calibration_metrics.py`.
 
 Calibration describes whether predicted probability regions contain the
 ground truth as often as claimed. It does not measure trajectory accuracy or

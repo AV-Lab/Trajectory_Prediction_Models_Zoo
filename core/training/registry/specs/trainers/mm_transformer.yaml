@@ -1,0 +1,17 @@
+component_type: trainer
+name: mm_transformer
+aliases: []
+class_path: core.training.trainers.model_specific.mm_transformer_trainer.MMTransformerTrainer
+description: Fits and checkpoints balanced endpoint regions before ordinary mmTransformer gradient training.
+
+params:
+  partition_strategy: {type: str, default: none, choices: [none, balanced_kmeans, manual]}
+  num_regions: {type: int, default: 6}
+  partition_iterations: {type: int, default: 20}
+  partition_seed: {type: int, default: 0}
+  max_partition_samples: {type: int, default: 0}
+  manual_regions: {type: list, default: []}
+  resume_checkpoint: {type: str, default: ""}
+
+metadata:
+  allow_extra_params: false

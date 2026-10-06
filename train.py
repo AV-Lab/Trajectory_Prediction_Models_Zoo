@@ -13,7 +13,7 @@ training/config.py
     Parses the training command, applies component defaults, validates params
     against registry specs, and returns structured config.
 
-training/registry/
+core/training/registry/
     Stores, fetches, validates, and builds components from specs.
 
 training/pipeline.py
@@ -30,9 +30,9 @@ import random
 import numpy as np
 import torch
 
-from training.config import build_config, parse_component_param_args
-from training.pipeline import TrainingPipeline
-from training.registry import list_component_names
+from core.training.config import build_config, parse_component_param_args
+from core.training.pipeline import TrainingPipeline
+from core.training.registry import list_component_names
 
 
 DEFAULT_COMPONENTS = {
@@ -86,10 +86,6 @@ def build_parser():
     parser.add_argument("--train_fraction", type=float, default=1.0)
     parser.add_argument("--val_fraction", type=float, default=1.0)
     parser.add_argument("--dataset_seed", type=int, default=42)
-    parser.add_argument("--sampling_path", help="Fitted clustering JSON for track undersampling; hierarchical artifacts use mean curvature caps and balanced speed allocation.")
-    parser.add_argument("--max_tracks_per_cluster", type=int, help="Positive per-cluster epoch cap, required only for flat version-1 artifacts; forbidden with hierarchical artifacts.")
-    parser.add_argument("--sampling_seed", type=int, default=42, help="Seed for without-replacement training subset selection (default: 42).")
-    parser.add_argument("--sampling_refresh", choices=["epoch", "fixed"], default="epoch", help="Redraw the training subset each epoch, or keep the first epoch's subset fixed (default: epoch).")
     parser.add_argument("--obs_len", type=str, default=None, help="Observation length as points (8) or duration (3.2s).")
     parser.add_argument("--pred_len", type=str, default=None, help="Prediction length as points (12) or duration (4.8s).")
     parser.add_argument("--min_obs_len", type=str, default=None)
@@ -164,7 +160,7 @@ def main(argv=None):
         torch.manual_seed(args.seed)
     pipeline = TrainingPipeline.from_config(cfg)
     if args.light_map_diagnostics_every:
-        from training.light_map_diagnostics import LightMapDiagnostics
+        from core.training.light_map_diagnostics import LightMapDiagnostics
 
         with LightMapDiagnostics(
             pipeline.model, getattr(pipeline.trainer, "optimizer", None),

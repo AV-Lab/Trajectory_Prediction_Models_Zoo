@@ -1,0 +1,16 @@
+component_type: interaction_encoder
+name: typed_graph
+aliases: []
+class_path: core.models.components.interaction.graph.typed_graph_encoder.TypedGraphEncoder
+description: Per-edge-type recurrent encoding with additive influence attention.
+
+params:
+  state_dim: {type: int, default: 6}
+  num_agent_types: {type: int, default: 2}
+  edge_hidden_dim: {type: int, default: 32}
+  history_hidden_dim: {type: int, default: 32}
+  dropout: {type: float, default: 0.0}
+
+compatibility:
+  interaction:
+    preprocessors: [typed_graph]

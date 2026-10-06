@@ -1,5 +1,5 @@
-"""Offline motion feature extraction and clustering utilities."""
+"""Motion clustering package.
 
-from .pipeline import cluster_motion_dataset, iter_sampling_units
-
-__all__ = ["cluster_motion_dataset", "iter_sampling_units"]
+Import the interface with ``from clustering.clustering import Clustering``.
+The package intentionally does not import its executable module eagerly.
+"""

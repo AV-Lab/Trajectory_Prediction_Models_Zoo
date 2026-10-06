@@ -1,0 +1,12 @@
+component_type: trainer
+name: mtp_go
+aliases: []
+class_path: core.training.trainers.model_specific.mtp_go_trainer.MTPGOTrainer
+description: Coordinates MTP-GO teacher-forcing decay and EWTA-to-NLL loss phases.
+
+params:
+  teacher_forcing_initial: {type: float, default: 0.2}
+  lr_annealing_fraction: {type: float, default: 0.6}
+
+metadata:
+  allow_extra_params: false

@@ -1,0 +1,61 @@
+component_type: model
+name: cvae
+aliases: []
+class_path: core.models.neural.cvae.cvae.CVAE
+description: Conditional VAE with a direct complete-trajectory decoder.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  input_dim: {type: int, default: 2}
+  future_embedding_dim: {type: int, default: 128}
+  hidden_dim: {type: int, default: 256}
+  future_num_layers: {type: int, default: 2}
+  dropout: {type: float, default: 0.0}
+  latent_dim: {type: int, default: 16}
+  num_modes: {type: int, default: 3}
+  min_latent_log_variance: {type: float, default: -10.0}
+  max_latent_log_variance: {type: float, default: 10.0}
+  decoder_hidden_dim: {type: any, default: null}
+  decoder_num_layers: {type: int, default: 2}
+
+contracts:
+  training_input: "track-layout observations and future targets in the selected trajectory representation"
+  inference_input: "canonical sample, one trajectory [T,D], or a trajectory collection"
+  output: "K latent-sampled point trajectories, or K learned GMM components with probabilities and covariance"
+
+compatibility:
+  trainers: [gradient]
+  dataloaders: [track]
+  preprocessors: [displacement, relative_position]
+  trajectory_encoders: [lstm, mlp]
+  postprocessors: [position, translation]
+  heads: [point, gmm]
+  losses: [weighted_sum]
+  map: {preprocessors: [], encoders: []}
+  interaction: {preprocessors: [], encoders: []}
+
+metadata:
+  allow_extra_params: false
+  trainable: true
+  default_trajectory_encoder: lstm
+  default_trainer: gradient
+  default_loss: weighted_sum
+  objectives:
+    point:
+      - {name: mse, key: reconstruction, weight: 1.0}
+      - {name: kl_divergence, key: latent, weight: 0.1}
+    gmm:
+      - {name: gmm_nll, key: reconstruction, weight: 1.0}
+      - {name: kl_divergence, key: latent, weight: 0.1}
+  composition:
+    head:
+      constructor_arg: prediction_head
+      input_dim_from: hidden_dim
+      params_from:
+        pred_len: pred_len
+        num_modes: num_modes
+    components:
+      trajectory_encoder: trajectory_encoder
+      preprocessor: preprocessor
+      postprocessor: postprocessor

@@ -1,0 +1,52 @@
+component_type: model
+name: vectornet_lstm
+aliases: []
+class_path: core.models.sota.vectornet_lstm.VectorNetLSTM
+description: LSTM motion encoder with VectorNet-style map encoding and global agent interaction.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  input_dim: {type: int, default: 2}
+  embedding_dim: {type: int, default: 128}
+  hidden_dim: {type: int, default: 256}
+  num_layers: {type: int, default: 2}
+  dropout: {type: float, default: 0.0}
+  num_modes: {type: int, default: 6}
+  num_interaction_layers: {type: int, default: 1}
+  decoder_hidden_dim: {type: any, default: null}
+  decoder_num_layers: {type: int, default: 2}
+  rotate_to_target_heading: {type: bool, default: true}
+
+contracts:
+  training_input: "scene-layout batch with agent histories and vectorized map data"
+  inference_input: "one raw scene sample containing objects and map_data"
+  output: "pred_trajs [B,N,K,pred_len,2], confidence logits [B,N,K], and map attention [B,N,P]"
+
+compatibility:
+  trainers: [gradient]
+  dataloaders: [scene]
+  preprocessors: [displacement]
+  heads: [point]
+  losses: [multimodal_min_k]
+  postprocessors: [position]
+  map:
+    preprocessors: [vector_map]
+    encoders: [vector_map]
+  interaction:
+    preprocessors: []
+    encoders: []
+
+metadata:
+  allow_extra_params: false
+  trainable: true
+  default_trainer: gradient
+  composition:
+    head:
+      constructor_arg: prediction_head
+      input_dim_from: hidden_dim
+    components:
+      preprocessor: preprocessor
+      postprocessor: postprocessor
+      map_preprocessor: map_preprocessor
+      map_encoder: map_encoder

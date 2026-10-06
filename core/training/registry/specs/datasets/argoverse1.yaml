@@ -1,0 +1,28 @@
+component_type: dataset
+name: argoverse1
+aliases: [argoverse_1, av1]
+class_path: core.data.datasets.argoverse1_dataset.Argoverse1Dataset
+description: Native Argoverse 1 forecasting dataset reader.
+
+params:
+  root: {type: str, required: true}
+  category_mapping: {type: str, default: argoverse1}
+  split: {type: str, required: true}
+  obs_len: {type: int, default: 20}
+  pred_len: {type: int, default: 30}
+  # Fixed native benchmark frequency; do not change.
+  native_fps: {type: float, default: 10.0, choices: [10.0]}
+  common_coordinates: {type: bool, default: false}
+  min_obs_len: {type: int, default: -1}
+  min_pred_len: {type: int, default: -1}
+  sliding_window: {type: int, default: 1}
+  sample_fraction: {type: float, default: 1.0}
+  sample_seed: {type: int, default: 42}
+  max_scenarios: {type: any, default: null}
+  map_radius: {type: float, default: 150.0}
+  max_map_polylines: {type: int, default: 900}
+  load_map: {type: bool, default: false}
+
+metadata:
+  allow_extra_params: false
+  storage: native

@@ -1,0 +1,22 @@
+component_type: map_preprocessor
+name: dense_goal_map
+aliases: []
+class_path: core.modules.preprocessors.map.graph.dense_goal_map.DenseGoalMapPreprocessor
+description: Vector-map preprocessing augmented with target-local sparse lane goals.
+
+params:
+  max_vectors: {type: int, default: 20}
+  max_polylines: {type: int, default: 64}
+  vector_spacing_m: {type: float, default: 1.0}
+  front_radius_m: {type: float, default: 50.0}
+  side_back_radius_m: {type: float, default: 50.0}
+  include_agent_polylines: {type: bool, default: true}
+  rotate_to_target_heading: {type: bool, default: true}
+  max_goal_candidates: {type: int, default: 512}
+
+contracts:
+  input: {map_data: vector_layers}
+  output: "VectorNet map/agent tensors plus sparse lane goal candidates and masks"
+
+metadata:
+  allow_extra_params: false

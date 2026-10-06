@@ -1,0 +1,19 @@
+component_type: loss
+name: adversarial_variety
+aliases: []
+class_path: core.modules.losses.adversarial_variety_loss.AdversarialVarietyLoss
+description: Randomized adversarial BCE and best-of-K displacement loss for trajectory GANs.
+
+params:
+  l2_loss_weight: {type: float, default: 1.0}
+  positive_label_min: {type: float, default: 0.7}
+  positive_label_max: {type: float, default: 1.2}
+
+compatibility:
+  heads: [point]
+  models:
+    - gan
+    - context_gan
+
+metadata:
+  allow_extra_params: false

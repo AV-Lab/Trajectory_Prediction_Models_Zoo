@@ -110,7 +110,7 @@ C_{stable} = C + \epsilon I.
 $$
 
 The default is configured in
-`training/registry/specs/losses/mll.yaml`:
+`core/training/registry/specs/losses/mll.yaml`:
 
 ```yaml
 params:

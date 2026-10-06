@@ -1,0 +1,15 @@
+component_type: interaction_preprocessor
+name: mtp_go_graph
+aliases: []
+class_path: core.modules.preprocessors.interaction.graph.MTPGOGraphPreprocessor
+description: Complete observed temporal agent graphs with a frozen final decoder graph.
+
+params:
+  include_self_edges: {type: bool, default: true}
+
+contracts:
+  input: "shared-frame positions [B,N,T,2], observation mask, and current agent mask"
+  output: "temporal adjacency/distances and leakage-free frozen decoder adjacency"
+
+metadata:
+  allow_extra_params: false

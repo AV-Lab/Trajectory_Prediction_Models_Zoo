@@ -1,0 +1,13 @@
+component_type: head
+name: gaussian
+aliases: []
+class_path: core.models.components.heads.trajectory_head.GaussianHead
+description: Output projection from decoder features to diagonal Gaussian parameters.
+
+params:
+  output_dim: {type: int, default: 4}
+  min_log_var: {type: float, default: -8.0}
+  max_log_var: {type: float, default: 2.0}
+
+compatibility:
+  losses: [adversarial_gaussian_variety, nll]

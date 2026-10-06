@@ -48,7 +48,7 @@ when a model requires any of that information.
 
 ## Parameters
 
-Defaults are defined in `training/registry/specs/dataloaders/track.yaml`.
+Defaults are defined in `core/training/registry/specs/dataloaders/track.yaml`.
 
 | Parameter | Default | Description |
 | --- | ---: | --- |

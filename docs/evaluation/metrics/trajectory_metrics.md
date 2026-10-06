@@ -2,7 +2,7 @@
 
 Trajectory metrics compare predicted 2D positions with the corresponding
 ground-truth positions. Their implementation is in
-`evaluation/metrics/trajectory_metrics.py`.
+`core/evaluation/metrics/trajectory_metrics.py`.
 
 ## Inputs and notation
 

@@ -1,0 +1,14 @@
+component_type: loss
+name: bivariate_nll
+aliases: []
+class_path: core.modules.losses.bivariate_nll_loss.BivariateNLLLoss
+description: Bivariate Gaussian negative log likelihood computed directly in log space.
+
+params:
+  reduction: {type: str, default: mean, choices: [mean, sum, none]}
+  background_weight: {type: float, default: 0.0}
+  background_std: {type: float, default: 3.0}
+  density_floor: {type: float, default: 0.0}
+
+compatibility:
+  heads: [bivariate_gaussian]

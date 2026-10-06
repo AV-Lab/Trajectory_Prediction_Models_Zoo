@@ -1,0 +1,11 @@
+component_type: head
+name: mm_transformer
+aliases: []
+class_path: core.models.components.heads.mm_transformer_head.MMTransformerHead
+description: Three-layer mmTransformer trajectory-proposal and confidence projection.
+
+params:
+  pred_len: {type: int, required: true}
+
+compatibility:
+  losses: [mm_transformer]

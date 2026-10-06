@@ -3,8 +3,8 @@
 
 import threading
 
-from data.taggers import TrajectoryTagger
-from training.registry import build_component, component_config
+from core.data.taggers import TrajectoryTagger
+from core.training.registry import build_component, component_config
 
 from .validate_viz_mode import validate_viz_mode_support
 from .scenario_provider import ScenarioProvider

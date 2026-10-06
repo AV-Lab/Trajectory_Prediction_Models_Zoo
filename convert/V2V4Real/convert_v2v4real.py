@@ -48,7 +48,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from utils.categories import to_canonical
+from core.utils.categories import to_canonical
 
 
 NATIVE_FPS = 10.0
@@ -183,7 +183,8 @@ def build_ego_state(ego_to_world):
             "heading": yaw,
             "velocity": None,
             "bbox": None,
-        }
+        },
+        "metadata": {"center_z": z},
     }
 
 
@@ -441,6 +442,8 @@ def convert_split(dataset_root, output_dir, split):
         "dataset": DATASET_NAME,
         "split": split,
         "fps": NATIVE_FPS,
+        "coordinate_frame": "world",
+        "coordinate_units": "meters",
         "scenarios": scenarios,
     }
     with open(output_path, "wb") as f:

@@ -1,0 +1,21 @@
+component_type: trainer
+name: matf_adversarial
+aliases: []
+class_path: core.training.trainers.model_specific.matf_adversarial_trainer.MATFAdversarialTrainer
+description: Unified deterministic MATF pretraining followed by contextual adversarial fine-tuning.
+
+params:
+  deterministic_epochs: {type: int, default: 30}
+  adversarial_epochs: {type: int, default: 20}
+  deterministic_lr: {type: float, default: 0.001}
+  generator_lr: {type: float, default: 0.0001}
+  discriminator_lr: {type: float, default: 0.0001}
+  d_steps: {type: int, default: 1}
+  g_steps: {type: int, default: 1}
+  clipping_threshold_d: {type: float, default: 0.0}
+  clipping_threshold_g: {type: float, default: 0.0}
+  validation_noise_seed: {type: int, default: 0}
+  resume_checkpoint: {type: str, default: ""}
+
+metadata:
+  allow_extra_params: false

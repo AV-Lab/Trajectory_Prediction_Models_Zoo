@@ -4,10 +4,87 @@ TrajZoo supports two standard dataset-integration paths: a custom dataset that
 produces the format consumed by the generic scene and track dataloaders, or a
 converter that produces the format consumed by `TrajZooDataset`.
 
+By default, readers preserve their existing physical coordinates. A shared
+schema alone does not align their axes. Supported metric readers accept
+`common_coordinates=True` (training CLI: `--dataset.common_coordinates true`)
+to return Waymo-style coordinates before model preprocessing: metres,
+right-handed XY with Z up, heading in radians counter-clockwise from +X,
+wrapped to `[-pi, pi)`. Scene/city origins remain local to each dataset. Missing
+headings remain `None`; two-dimensional sources do not acquire measured Z.
+
+### Common coordinates and cross-dataset evaluation
+
+| Reader/source | Opt-in operation |
+| --- | --- |
+| Waymo, Argoverse 1, Argoverse 2 | Preserve metric positions and wrap available headings. |
+| inD, rounD, uniD, exiD, hetroD | Preserve metric positions and wrap the radians already produced by the LevelX reader. |
+| highD | Reflect Y and heading, after the existing corner-to-centre conversion. |
+| OPV2V | Reflect CARLA world Y and heading; reconcile the known 20 Hz frame counter with 10 Hz saved frames. |
+| DeepAccident | Recover the existing converter's heading/velocity convention using each scene's calibration, then reflect world Y. |
+| V2V4Real | Preserve its verified right-handed metric world coordinates and wrap headings. |
+
+The LevelX products do not all share raw axes: the
+[highD format](https://levelxdata.com/wp-content/uploads/2023/10/highD-Format.pdf)
+uses image-oriented, Y-down positions at the bounding-box corner, whereas the
+[inD format](https://levelxdata.com/wp-content/uploads/2024/03/inD-Format_1_1.pdf)
+uses metric centroids in a local UTM frame. TrajZoo already centres highD boxes
+and converts LevelX headings from degrees to radians; common mode adds the
+remaining axis correction. The
+[vendor reader](https://github.com/ika-rwth-aachen/drone-dataset-tools/blob/master/src/tracks_import.py)
+constructs LevelX box directions from `cos(heading), sin(heading)`, confirming
+the positive-X, counter-clockwise convention.
+
+nuScenes, ETH/UCY and pixel datasets are outside this option. nuScenes remains
+at its native 2 Hz and cannot be used with a checkpoint requiring 10 Hz.
+Converted sources require a verified source profile, or an explicit top-level
+`coordinate_convention="waymo_v1"` declaration with world/global metric units.
+Unknown conventions fail when the option is enabled.
+DeepAccident requires its stored `lidar_to_world` calibration; missing or
+singular planar calibration cannot recover its converted kinematic features
+and raises an error in common mode. A file explicitly declared `waymo_v1`
+is treated as already normalized and skips source-specific repairs.
+
+An axis change applies coherently to trajectories, current and ego states,
+velocity/acceleration vectors, box centres, existing map geometry, and scene
+origins. Box dimensions, map topology, agent roles and IDs retain their meaning.
+Map and box schemas do not change. Sensor files stay in their native local
+frames: a world Y reflection changes `lidar_to_world` by `F @ T`, where
+`F=diag(1,-1,1,1)`. Camera-to-LiDAR transforms and intrinsics stay local.
+Converted scenes are transformed once before trajectory windows are built;
+source pickle contents are never rewritten.
+
+Coordinate conversion does not resample trajectories. Configure matching
+`sample_fps`, `obs_len`, and `pred_len` for training and evaluation. Waymo and
+Argoverse readers are fixed at 10 Hz; LevelX readers can resample to 10 Hz.
+Common-coordinate conversion does not validate timestamp spacing against FPS;
+temporal compatibility is separate from coordinate orientation.
+
+Training saves the resolved units, convention, transform version, FPS and
+sequence lengths in `config.data.input_contract`. Evaluation inherits the
+checkpoint's common-coordinate setting and FPS unless explicitly supplied,
+then checks actual target inputs before computing metrics. Legacy checkpoints
+can still evaluate their original source; cross-dataset use requires enough
+saved information to establish compatibility. Evaluation results include the
+resolved contract and underlying source dataset.
+
+```bash
+# Native LevelX defaults remain unchanged; opt in and select the desired rate.
+python train.py --dataset levelx --data_path /path/to/inD \
+  --dataset.common_coordinates true --dataset.sample_fps 10
+
+# Inherits the trained coordinate setting and requires the same FPS/horizons.
+python evaluate.py --checkpoint_path /path/to/checkpoint.pth \
+  --dataset argoverse2 --data_path /path/to/argoverse2 --split val
+```
+
+Trajectory-cache namespaces distinguish common and default outputs. Clustering
+and calibration artifacts record the common convention and transform version
+and reject a mixture with default-coordinate artifacts.
+
 ## Option 1: Custom dataset (e.g., Argoverse1Dataset, ETHUCYDataset, LevelXDataset)
 
-Custom datasets are implemented under `data/datasets/`, for example
-`data/datasets/argoverse1_dataset.py`.
+Custom datasets are implemented under `core/data/datasets/`, for example
+`core/data/datasets/argoverse1_dataset.py`.
 
 Every standard dataset returns one generic scene-window sample. A scenario is
 a sequence of scenes, where each scene is a snapshot at time `t`. For every
@@ -309,7 +386,7 @@ positive integer; for example, `"3s"` is invalid at 2.5 Hz because it produces
 whose native rate is resolved separately for each recording must configure a
 fixed `sample_fps` before duration syntax can be used.
 
-The shared functions in `utils/sequence_lengths.py` resolve all four length
+The shared functions in `core/utils/sequence_lengths.py` resolve all four length
 values. After that point, `obs_len`, `pred_len`, `min_obs_len`, and
 `min_pred_len` are integer point counts throughout datasets, dataloaders,
 models, checkpoints, and evaluation. The two minimum lengths additionally
@@ -397,6 +474,8 @@ Each `<split>.pkl` must follow this structure:
     "format": "trajzoo_v1", # Required format identifier.
     "dataset": str,         # Dataset name recorded by the converter.
     "fps": float,           # Positive trajectory frequency written by the converter.
+    "coordinate_frame": str, # Optional paired declaration of the returned XY frame.
+    "coordinate_units": str, # Optional paired declaration, e.g. "meters" or "pixels".
     "scenarios": [          # Independent temporal sequences.
         {
             "scenario_id": str, # Unique scenario identifier.
@@ -442,6 +521,14 @@ The converter maps each native category through the dataset XML, stores the
 canonical result in `agent_class`, and preserves the native value in
 `metadata.raw_class`. `TrajZooDataset` validates both fields but does not map
 categories.
+
+The coordinate fields, when present, must both be nonempty strings. They are
+authoritative declarations, not transformation requests. The four repository
+converters write them explicitly. For earlier files without these fields,
+`TrajZooDataset` knows the exact converter contracts for `deepaccident`, `opv2v`
+and `v2v4real` (world/meters), and `emt` (image/pixels). Other sources remain
+unknown and must declare their convention before clustering or export; regular
+dataset loading does not invent one.
 
 The converter writes the native trajectory frequency to `fps`. The
 `native_fps` YAML parameter may remain `null`, in which case `TrajZooDataset`

@@ -1,0 +1,10 @@
+component_type: trainer
+name: gradient
+aliases: []
+class_path: core.training.trainers.general.gradient_trainer.GradientTrainer
+description: Standard differentiable training with one loss and optimizer.
+
+params: {}
+
+metadata:
+  allow_extra_params: false

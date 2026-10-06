@@ -7,16 +7,16 @@ from train import (
     DEFAULT_COMPONENTS,
     build_parser as build_training_parser,
 )
-from training.config import (
+from core.training.config import (
     build_config,
     coerce_component_params,
     parse_component_param_args,
     resolve_dataset_sample_fps,
 )
 from predictor import Predictor
-from training.registry import fetch_component
-from tuning.objective import TuningObjective
-from tuning.tuning_parameters import (
+from core.training.registry import fetch_component
+from core.tuning.objective import TuningObjective
+from core.tuning.tuning_parameters import (
     collect_tuning_parameters,
     save_tuned_params,
 )

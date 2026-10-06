@@ -9,10 +9,10 @@ import torch
 from gui.app import run_gui
 from gui.dataset_explorer import DatasetExplorer
 from predictor import Predictor
-from training.config import coerce_component_params, resolve_dataset_sample_fps
-from training.registry import fetch_component, list_component_names
+from core.training.config import coerce_component_params, resolve_dataset_sample_fps
+from core.training.registry import fetch_component, list_component_names
 from visualization.adapters import VIZ_MODES
-from utils.sequence_lengths import (
+from core.utils.sequence_lengths import (
     resolve_minimum_sequence_length,
 )
 

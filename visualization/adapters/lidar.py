@@ -5,7 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
-from data.sensors.lidar_io import read_lidar_file
+from core.data.sensors.lidar_io import read_lidar_file
 
 
 MAX_LIDAR_POINTS = 60000

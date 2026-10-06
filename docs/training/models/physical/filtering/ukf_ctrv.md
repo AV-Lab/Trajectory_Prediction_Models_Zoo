@@ -7,8 +7,8 @@
 | --- | --- |
 | Registry name | `ukf_ctrv` |
 | Alias | `unscented_ctrv` |
-| Implementation | `models/physical/filtering/ukf_ctrv.py` |
-| Shared UKF mathematics | `models/physical/filtering/ukf/core.py` |
+| Implementation | `core/models/physical/filtering/ukf_ctrv.py` |
+| Shared UKF mathematics | `core/models/physical/filtering/ukf/core.py` |
 | Required observations | At least `3` positions |
 | Prediction modes | One Gaussian mode |
 | Learned parameters | None |
@@ -71,7 +71,7 @@ $\operatorname{wrap}(\psi_t+\omega_t)$.
 ## Shared UKF core
 
 The reusable UKF operations are implemented by `UKFCore` in
-`models/physical/filtering/ukf/core.py`. `UKFCTRV` supplies the state dimension,
+`core/models/physical/filtering/ukf/core.py`. `UKFCTRV` supplies the state dimension,
 heading index, noise matrices, and CTRV transition callback.
 
 For a state dimension $n$, scaled sigma points are generated from the mean and

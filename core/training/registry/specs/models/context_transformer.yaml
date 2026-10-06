@@ -1,0 +1,53 @@
+component_type: model
+name: context_transformer
+aliases: []
+class_path: core.models.neural.transformer.context_transformer.ContextTransformer
+description: Scene Transformer with optional canonical category and topological agent-graph context.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  input_dim: {type: int, default: 2}
+  model_dim: {type: int, default: 128}
+  num_heads: {type: int, default: 4}
+  num_encoder_layers: {type: int, default: 3}
+  num_decoder_layers: {type: int, default: 3}
+  feedforward_dim: {type: int, default: 512}
+  dropout: {type: float, default: 0.1}
+  activation: {type: str, default: gelu, choices: [relu, gelu]}
+  norm_first: {type: bool, default: true}
+  num_modes: {type: int, default: 1}
+  use_category: {type: bool, default: false}
+  category_embedding_dim: {type: int, default: 8}
+
+contracts:
+  training_input: "scene-layout observations with optional category and graph context"
+  inference_input: "one raw scene dictionary containing objects and canonical categories"
+  output: "single raw trajectory or K point trajectories with confidence logits"
+
+compatibility:
+  trainers: [gradient]
+  dataloaders: [scene]
+  preprocessors: [displacement, relative_position, heading_relative_position]
+  postprocessors: [position, translation]
+  heads: [point, gaussian, bivariate_gaussian]
+  losses: [mse, multimodal_min_k, nll, bivariate_nll]
+  map:
+    preprocessors: []
+    encoders: []
+  interaction:
+    preprocessors: [topological_graph]
+    encoders: [gcn, gat]
+
+metadata:
+  allow_extra_params: false
+  trainable: true
+  default_trainer: gradient
+  default_loss: mse
+  composition:
+    head: {constructor_arg: prediction_head, input_dim_from: model_dim}
+    components:
+      preprocessor: preprocessor
+      postprocessor: postprocessor
+      interaction_preprocessor: interaction_preprocessor
+      interaction_encoder: interaction_encoder

@@ -1,0 +1,58 @@
+component_type: model
+name: hmm
+aliases: []
+class_path: core.models.ml.hmm.GaussianHMMModel
+description: Gaussian HMM over agent-aligned two-dimensional displacements.
+
+params:
+  obs_len: {type: int, required: true}
+  pred_len: {type: int, required: true}
+  input_dim: {type: int, default: 2}
+  num_states: {type: int, default: 4}
+  covariance_type:
+    type: str
+    default: full
+    choices: [full]
+  num_initializations: {type: int, default: 5}
+  random_seed: {type: int, default: 42}
+  max_iterations: {type: int, default: 100}
+  tolerance: {type: float, default: 0.01}
+  min_covar: {type: float, default: 0.001}
+  verbose:
+    type: bool
+    default: true
+    description: Print every EM iteration and initialization summary.
+  normalize_displacements: {type: bool, default: true}
+  normalization_epsilon: {type: float, default: 1.0e-6}
+  heading_epsilon: {type: float, default: 1.0e-6}
+  probability_floor: {type: float, default: 1.0e-12}
+
+contracts:
+  training_input: "complete track-layout trajectories fitted offline with EM"
+  inference_input: "one observed trajectory [T,2] or a collection [N,T,2]/list[[T_i,2]]"
+  output: "trajectories [N,1,pred_len,2], covariances [N,1,pred_len,2,2], probabilities None, and track_ids"
+
+compatibility:
+  trainers: [offline]
+  dataloaders: [track]
+  preprocessors: [displacement]
+  postprocessors: [position]
+  heads: []
+  losses: []
+  map:
+    preprocessors: []
+    encoders: []
+  interaction:
+    preprocessors: []
+    encoders: []
+
+metadata:
+  allow_extra_params: false
+  output_representation: gaussian_covariance
+  trainable: true
+  training_strategy: offline
+  default_trainer: offline
+  composition:
+    components:
+      preprocessor: preprocessor
+      postprocessor: postprocessor
