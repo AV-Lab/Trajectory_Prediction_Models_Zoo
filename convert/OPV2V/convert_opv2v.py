@@ -98,7 +98,10 @@ def frame_id(frame_stem):
 
 def rotation_matrix(roll_deg, yaw_deg, pitch_deg):
     """
-    Build the OPV2V vehicle rotation matrix from Euler angles in degrees.
+    Build CARLA's local-to-world rotation from OPV2V angles in degrees.
+
+    CARLA's left-handed axes give pitch and roll the opposite signs from
+    a standard right-handed Euler matrix. This follows Transform::GetMatrix.
 
     Args:
         roll_deg (float): Roll angle in degrees.
@@ -115,19 +118,14 @@ def rotation_matrix(roll_deg, yaw_deg, pitch_deg):
     cr, sr = math.cos(roll), math.sin(roll)
     cy, sy = math.cos(yaw), math.sin(yaw)
     cp, sp = math.cos(pitch), math.sin(pitch)
-    rotation_x = np.asarray(
-        [[1, 0, 0], [0, cr, -sr], [0, sr, cr]],
+    return np.asarray(
+        [
+            [cy * cp, cy * sp * sr - sy * cr, -cy * sp * cr - sy * sr],
+            [sy * cp, sy * sp * sr + cy * cr, -sy * sp * cr + cy * sr],
+            [sp, -cp * sr, cp * cr],
+        ],
         dtype=float,
     )
-    rotation_y = np.asarray(
-        [[cp, 0, sp], [0, 1, 0], [-sp, 0, cp]],
-        dtype=float,
-    )
-    rotation_z = np.asarray(
-        [[cy, -sy, 0], [sy, cy, 0], [0, 0, 1]],
-        dtype=float,
-    )
-    return rotation_z @ rotation_y @ rotation_x
 
 
 def build_object(obj_id, vehicle):
