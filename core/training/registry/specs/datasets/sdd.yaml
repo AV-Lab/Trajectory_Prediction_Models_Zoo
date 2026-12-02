@@ -1,7 +1,7 @@
 component_type: dataset
 name: sdd
 aliases: [ssd, stanford_drone]
-class_path: core.data.datasets.sdd_dataset.SDDDataset
+class_path: core.data.datasets.single_vehicle.sdd_dataset.SDDDataset
 description: Native pixel-space reader for the Stanford Drone Dataset.
 
 params:
@@ -13,8 +13,6 @@ params:
   pred_len: {type: int, default: 12}
   native_fps: {type: float, default: 30.0, choices: [30.0]}
   sample_fps: {type: float, default: 2.5}
-  min_obs_len: {type: int, default: -1}
-  min_pred_len: {type: int, default: -1}
   sliding_window: {type: int, default: 1}
   sample_fraction: {type: float, default: 1.0}
   sample_seed: {type: int, default: 42}

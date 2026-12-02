@@ -15,8 +15,6 @@ def _build_exploration_dataset_config(
     split,
     obs_len,
     pred_len,
-    min_obs_len,
-    min_pred_len,
     sliding_window,
     max_scenarios,
     load_map,
@@ -31,10 +29,6 @@ def _build_exploration_dataset_config(
         "sliding_window": sliding_window,
         "load_map": load_map,
     })
-    if min_obs_len is not None:
-        params["min_obs_len"] = min_obs_len
-    if min_pred_len is not None:
-        params["min_pred_len"] = min_pred_len
     if max_scenarios is not None:
         params["max_scenarios"] = max_scenarios
     return params
@@ -56,8 +50,6 @@ class DatasetExplorer(ScenarioProvider):
         split,
         obs_len,
         pred_len,
-        min_obs_len,
-        min_pred_len,
         sliding_window,
         load_map,
         load_lidar,
@@ -72,8 +64,6 @@ class DatasetExplorer(ScenarioProvider):
         self.split = split
         self.obs_len = obs_len
         self.pred_len = pred_len
-        self.min_obs_len = min_obs_len
-        self.min_pred_len = min_pred_len
         self.sliding_window = sliding_window
         self.max_scenarios = max_scenarios
         self.load_map = load_map
@@ -168,8 +158,6 @@ class DatasetExplorer(ScenarioProvider):
                 split=self.split,
                 obs_len=self.obs_len,
                 pred_len=self.pred_len,
-                min_obs_len=self.min_obs_len,
-                min_pred_len=self.min_pred_len,
                 sliding_window=self.sliding_window,
                 max_scenarios=self.max_scenarios,
                 load_map=self.load_map,

@@ -4,8 +4,9 @@ All readers follow the shared [agent-role and temporal-eligibility
 policy](data_contract.md#agent-roles-and-temporal-eligibility). Dataset-native
 roles are preserved. Readers without native roles mark every temporally
 eligible object as a target, past input, and context agent. On annotated
-splits, every emitted object must satisfy both the observation and future
-minimums; only native annotation-free test splits omit the future check.
+splits, every emitted object must have the full observation history and
+satisfy the selected future requirement. Native annotation-free splits
+require only the observation history.
 
 | Dataset | Native agent roles | Annotated splits | Annotation-free split | Role used when none is provided |
 | --- | --- | --- | --- | --- |
@@ -16,11 +17,144 @@ minimums; only native annotation-free test splits omit the future check.
 | nuScenes | None | `train`, `val`, `mini_train`, `mini_val` | `test` | All retained dynamic agents are targets, past inputs, and context agents. |
 | Waymo Motion | `tracks_to_predict` on `train_9s`, `val`, and `test`; none on `train_20s` | `train_9s`, `train_20s`, `val` | `test` | All retained non-SDC `train_20s` agents are targets, past inputs, and context agents. |
 | LevelX, highD, hetroD | None | `train`, `val`, `test` | None | All retained tracks are targets, past inputs, and context agents. |
+| OPV2V | None | `train`, `valid`, `test` | None | All retained objects are targets, past inputs, and context agents; training deduplicates observations across CAVs per frame. |
+| DeepAccident | None | `train`, `valid` | Not supported by this annotated reader | All retained objects are targets, past inputs, and context agents; training deduplicates observations across observers per frame. |
+| EMT | None | `train`, `test` | None | All retained tracks are targets, past inputs, and context agents. |
+
+## OPV2V, DeepAccident and EMT
+
+These datasets use registered native readers and accept raw dataset roots
+directly. Each class inherits directly from `BaseDataset` and owns
+its raw parsing, source indexing, recording cache and sample construction.
+
+| Registry name | Class | Raw inputs under `root` | Coordinates |
+| --- | --- | --- | --- |
+| `opv2v` | `core.data.datasets.multi_vehicle.opv2v_dataset.OPV2VDataset` | `<split>/<scenario>/<cav>/*.yaml`, with the corresponding sensor files. | CARLA world coordinates in meters by default. |
+| `deepaccident` | `core.data.datasets.multi_vehicle.deepaccident_dataset.DeepAccidentDataset` | `<split>/.../<agent>/label/<recording>/*.txt` and matching `<agent>/calib/<recording>/*.pkl`. | Legacy world positions and kinematic features in meters by default. |
+| `emt` | `core.data.datasets.single_vehicle.emt_dataset.EMTDataset` | `metadata.txt`, `annotations/prediction/<video>.json` and `frames/<video>/`. | Image coordinates in pixels. |
+
+OPV2V accepts `train`, `valid` and `test`. DeepAccident's forecasting annotations
+are available in `train` and `valid`; its annotation-free test release does not
+produce trajectory windows through this reader. EMT uses the annotated
+`train` and `test` video lists in `metadata.txt`; pass the release's `data`
+directory as `root` when that is where the metadata file is stored.
+
+### Direct loading
+
+Run from the repository root, with `--data_path` pointing to raw data:
+
+```bash
+python explore.py --dataset opv2v --data_path /path/to/OPV2V --split valid --obs_len 10 --pred_len 20
+
+python explore.py --dataset deepaccident --data_path /path/to/DeepAccident --split valid --obs_len 10 --pred_len 20
+
+python explore.py --dataset emt --data_path /path/to/emt-dataset/data --split test --obs_len 10 --pred_len 20
+```
+
+Training and evaluation use the same dataset names and raw roots. Native
+readers own their parsing and do not rewrite raw data.
+
+### Recording selection, indexing and memory
+
+One physical recording is one source group: all CAV views of an OPV2V scenario,
+all observer views of a DeepAccident recording, or one EMT video. `BaseDataset`
+applies the recording ID selection before the native dataset builds windows.
+Splitting can discover those IDs without building windows.
+
+`sample_fraction` then selects physical recordings deterministically. During
+initialization, the reader parses selected annotations and constructs temporary
+windows to determine which anchors satisfy the observation and future
+requirements. It retains lightweight window references rather than every overlapping
+trajectory window. Startup therefore includes annotation parsing. The optional
+`max_scenarios` cap stops indexing after the requested number of nonempty
+observer scenarios, or videos for EMT.
+
+`__getitem__()` builds the requested sample from parsed scenes. A bounded LRU
+cache retains up to `recording_cache_size` physical recordings, defaulting to
+one; a cooperative recording includes all its observer views. Access to an
+evicted recording reparses its annotations. Images and LiDAR remain sensor
+paths until a dataloader requests their payloads. No vector map is supplied by
+these readers.
+
+### Timing, coordinates and cooperative observations
+
+All three readers currently accept only the native 10 Hz rate. `native_fps`
+must be `null` or `10.0`, and `sample_fps` must be `null` or `10.0`; other rates
+are rejected. They do not resample. Numeric frame spacing and historical scene
+timestamps are preserved by default.
+
+OPV2V converts speeds from kilometres per hour to metres per second, box
+half-extents to full dimensions, and local box-center offsets to geometric
+world centers. DeepAccident retains the transformed label Z and full box
+dimensions. EMT derives pixel centers from image boxes and preserves those
+boxes in `metadata.image_bbox`, without inferring metric geometry or velocity.
+
+OPV2V and DeepAccident support `--dataset.common_coordinates true`. OPV2V
+reflects CARLA world Y and repairs its recognized historical counter/timestamp
+pattern. DeepAccident applies its existing calibration-based heading/velocity
+repairs and world Y reflection. These operations happen in memory before
+windowing and preserve the existing common-coordinate behavior. EMT remains
+pixel-based and exposes no `common_coordinates` registry parameter.
+
+OPV2V's numeric frame IDs count simulator ticks at 20 Hz, while the
+[OpenCDA recorder](https://github.com/ucla-mobility/OpenCDA/blob/main/opencda/core/common/data_dumper.py)
+saves every second tick at 10 Hz. The default timeline retains the historical
+`(frame_id - first_frame_id) / 10` timestamps. When common mode recognizes this
+signature, it uses `/ 20` instead: normal adjacent saved frames become 0.1
+seconds apart, while gaps and irregular frame spacing remain represented.
+
+DeepAccident positions use `ego_to_world @ lidar_to_ego`, with the labelled ego
+pose as a fallback. Default reading retains the legacy label-yaw and Y-velocity
+sign changes before world projection, and the supplied world ego velocity.
+Common mode uses the full planar calibration inverse and the label yaw to
+recover object features before reflecting world Y. Repair requires each
+scene's finite `lidar_to_world` matrix, an invertible XY projection and a heading
+for every velocity-bearing object; missing required features raise an error.
+
+The DeepAccident convention was checked against actual training and validation
+recordings, including tilted sensors. FrontLeft camera mounts have negative
+LiDAR Y and FrontRight mounts positive LiDAR Y, confirming the required
+reflection under [CARLA's X-forward, Y-right, Z-up axes](https://carla.readthedocs.io/en/latest/coordinates/).
+The [release's data converter](https://github.com/tianqi-wang1996/DeepAccident/blob/main/tools/data_converter/carla_converter.py)
+also documents the selective yaw and velocity sign changes. Common-mode
+repairs preserve box dimensions and local camera calibration.
+
+Training keeps the existing ordered, per-frame cooperative deduplication:
+OPV2V processes CAV directories in lexicographic order; DeepAccident processes `ego_vehicle`,
+`ego_vehicle_behind`, `other_vehicle`, then `other_vehicle_behind`. Later
+observers retain only object IDs not covered by an earlier observer in that
+same frame. The covered set resets each frame. Validation and annotated test
+data retain every observer's objects. Each observer keeps its own scenario ID,
+ego state and sensor paths. Native categories remain in `metadata.raw_class`.
+
+### Parameters
+
+Defaults come from [opv2v.yaml](../../../core/training/registry/specs/datasets/opv2v.yaml),
+[deepaccident.yaml](../../../core/training/registry/specs/datasets/deepaccident.yaml)
+and [emt.yaml](../../../core/training/registry/specs/datasets/emt.yaml).
+
+| Parameter | Default | Description |
+| --- | ---: | --- |
+| `root` | Required | Raw root described above; CLI entry points supply it through `--data_path`. |
+| `split` | Required | OPV2V/DeepAccident: `train`, `valid`, `test`; DeepAccident test has no trajectory annotations. EMT: `train`, `test`. |
+| `obs_len` | `10` | Maximum observation point count, including the current state. |
+| `pred_len` | `20` | Maximum future point count. |
+| `native_fps` | `10.0` | Fixed native rate; `null` resolves to 10 Hz. |
+| `sample_fps` | `null` | Preserves 10 Hz; only `null` or `10.0` is accepted. |
+| `sliding_window` | `1` | Stride between eligible scene anchors. |
+| `sample_fraction` | `1.0` | Deterministic fraction of reserved physical recordings retained. |
+| `sample_seed` | `42` | Seed for fractional source selection. |
+| `max_scenarios` | `null` | Cap on observer scenarios or videos that produce eligible windows. |
+| `load_map` | `false` | Keep disabled; these readers supply no vector map. |
+| `recording_cache_size` | `1` | Maximum parsed physical recordings retained. |
+| `common_coordinates` | `false` | OPV2V and DeepAccident only: opt in to the existing metric common convention. |
+| `camera_sensors` | `[camera0, camera1, camera2, camera3]` | OPV2V only: camera sensor/path order. |
+| `agents` | `[ego_vehicle, ego_vehicle_behind, other_vehicle, other_vehicle_behind]` | DeepAccident only: observers included during discovery; canonical order is retained. |
 
 ## Argoverse 1
 
 `Argoverse1Dataset` reads the native Argoverse 1 Motion Forecasting CSV files
-without creating a converted copy. It inherits from `BaseTrajectoryDataset`
+without creating a converted copy. It inherits from `BaseDataset`
 and uses lazy indexing, so CSV content is loaded only when a sample is
 requested.
 
@@ -38,14 +172,13 @@ use_as_past = False
 use_as_context = True
 ```
 
-On `train` and `val`, both `AGENT` and `OTHERS` must satisfy the configured
-consecutive observation and future minimums. An object failing either minimum
-is excluded without changing its native role. The observation-only `test` and
-`test_obs` splits require only the observation minimum.
+On `train` and `val`, both `AGENT` and `OTHERS` must have the full observation
+history and satisfy the selected future requirement. The observation-only
+`test` and `test_obs` splits require only the full observation history.
 
 | Item | Description |
 | --- | --- |
-| Class | `core.data.datasets.argoverse1_dataset.Argoverse1Dataset` |
+| Class | `core.data.datasets.single_vehicle.argoverse1_dataset.Argoverse1Dataset` |
 | Registry name | `argoverse1` |
 | Aliases | `argoverse_1`, `av1` |
 | Storage | Native CSV files, one scenario per file |
@@ -90,8 +223,6 @@ Defaults come from
 | `obs_len` | `20` | Maximum observation length, including the current scene. |
 | `pred_len` | `30` | Maximum future trajectory length. |
 | `native_fps` | `10.0` | Fixed benchmark frequency; do not change. This dataset does not expose `sample_fps`. |
-| `min_obs_len` | `-1` | Minimum accepted observation length. `-1` requires all `obs_len` scenes. |
-| `min_pred_len` | `-1` | Minimum accepted future length. `-1` requires all `pred_len` scenes. |
 | `sliding_window` | `1` | Stride between consecutive valid current-scene anchors. |
 | `sample_fraction` | `1.0` | Deterministic fraction of scenario CSV files retained. |
 | `sample_seed` | `42` | Seed used for fractional scenario selection. |
@@ -172,7 +303,7 @@ Argoverse 1 Tracking release and are not inferred or joined by this dataset.
 
 `Argoverse2Dataset` reads native Argoverse 2 Motion Forecasting parquet files
 and scenario map JSON files without creating a converted copy. It inherits
-from `BaseTrajectoryDataset` and uses lazy indexing: initialization stores
+from `BaseDataset` and uses lazy indexing: initialization stores
 scenario paths and window anchors, while parquet and map content are loaded
 only when required.
 
@@ -196,14 +327,13 @@ use_as_context = True
 # Excluded from objects.
 ```
 
-On annotated splits, every track must satisfy both configured observation and
-future minimums. A track failing either minimum is excluded; its native role is
-never changed. Observation-only test tracks require only the observation
-minimum.
+On annotated splits, every track must have the full observation history and
+satisfy the selected future requirement. Observation-only test tracks require
+only the full observation history.
 
 | Item | Description |
 | --- | --- |
-| Class | `core.data.datasets.argoverse2_dataset.Argoverse2Dataset` |
+| Class | `core.data.datasets.single_vehicle.argoverse2_dataset.Argoverse2Dataset` |
 | Registry name | `argoverse2` |
 | Aliases | `argoverse_2`, `av2` |
 | Storage | Native parquet and map JSON files, one directory per scenario |
@@ -259,8 +389,6 @@ Defaults come from
 | `obs_len` | `10` | Maximum observation length, including the current scene. |
 | `pred_len` | `20` | Maximum future trajectory length. |
 | `native_fps` | `10.0` | Fixed benchmark frequency; do not change. This dataset does not expose `sample_fps`. |
-| `min_obs_len` | `-1` | Minimum accepted observation length. `-1` requires all `obs_len` scenes. |
-| `min_pred_len` | `-1` | Minimum accepted future length. `-1` requires all `pred_len` scenes. |
 | `sliding_window` | `1` | Stride between consecutive valid current-scene anchors. |
 | `sample_fraction` | `1.0` | Deterministic fraction of scenario directories retained. |
 | `sample_seed` | `42` | Seed used for fractional scenario selection. |
@@ -413,12 +541,12 @@ use_as_past = True
 use_as_context = True
 ```
 
-Pedestrians that do not satisfy the configured minimum observation and future
-lengths are excluded from that sample.
+Pedestrians must have the full observation history and satisfy the selected
+future requirement to appear in a sample.
 
 | Item | Description |
 | --- | --- |
-| Class | `core.data.datasets.eth_ucy_dataset.ETHUCYDataset` |
+| Class | `core.data.datasets.single_vehicle.eth_ucy_dataset.ETHUCYDataset` |
 | Registry name | `eth_ucy` |
 | Alias | `ethucy` |
 | Storage | Native text files; samples are materialized when the dataset is initialized |
@@ -459,8 +587,6 @@ Defaults come from
 | `obs_len` | `8` | Maximum observation length, including the current point. Duration syntax such as `3.2s` is also accepted. |
 | `pred_len` | `12` | Maximum future length. Duration syntax such as `4.8s` is also accepted. |
 | `native_fps` | `2.5` | Fixed benchmark frequency; do not change. This dataset does not expose `sample_fps`. |
-| `min_obs_len` | `-1` | Minimum observation length. `-1` requires all `obs_len` points. |
-| `min_pred_len` | `-1` | Minimum future length. `-1` requires all `pred_len` points. |
 | `sliding_window` | `1` | Stride between consecutive current-scene anchors. |
 | `sample_fraction` | `1.0` | Deterministic fraction of source scenarios retained. |
 | `sample_seed` | `42` | Seed used for fractional scenario selection. |
@@ -496,7 +622,7 @@ ETH/UCY contains only pedestrians. The native label is converted through
 
 The class inherits sequence-length resolution, sampling-rate validation,
 fractional selection, scene-window indexing, and dataset-length behavior from
-[`BaseTrajectoryDataset`](data_contract.md#basetrajectorydataset).
+[`BaseDataset`](data_contract.md#basedataset).
 
 ### Maps and sensors
 
@@ -516,7 +642,7 @@ and FDE computed directly from these samples are also measured in pixels.
 
 | Item | Description |
 | --- | --- |
-| Class | `core.data.datasets.sdd_dataset.SDDDataset` |
+| Class | `core.data.datasets.single_vehicle.sdd_dataset.SDDDataset` |
 | Registry name | `sdd` |
 | Aliases | `ssd`, `stanford_drone` |
 | Storage | Native annotation text files, one scenario per video |
@@ -588,8 +714,8 @@ use_as_past = True
 use_as_context = True
 ```
 
-With the default `min_obs_len=-1` and `min_pred_len=-1`, the track must contain
-the complete `obs_len` and `pred_len` window.
+Training requires a complete `obs_len` and `pred_len` window. Evaluation
+requires all `obs_len` observations and at least one future state.
 
 ### Parameters
 
@@ -606,8 +732,6 @@ Defaults come from
 | `pred_len` | `12` | Maximum future length. Duration syntax is accepted. |
 | `native_fps` | `30.0` | Fixed frequency of native SDD annotations. |
 | `sample_fps` | `2.5` | Frequency returned by the dataset. |
-| `min_obs_len` | `-1` | Minimum observation length; `-1` requires all `obs_len` points. |
-| `min_pred_len` | `-1` | Minimum future length; `-1` requires all `pred_len` points. |
 | `sliding_window` | `1` | Stride between anchors on the returned 2.5 Hz timeline. |
 | `sample_fraction` | `1.0` | Deterministic fraction of videos retained after split selection. |
 | `sample_seed` | `42` | Seed used by `sample_fraction`. |
@@ -663,7 +787,7 @@ selected SDD video in memory.
 
 Strict numeric parsing comes from `core.utils.conversion`; temporal resampling and
 window-index functions are inherited from
-[`BaseTrajectoryDataset`](data_contract.md#basetrajectorydataset).
+[`BaseDataset`](data_contract.md#basedataset).
 
 ### Maps, sensors, and ego state
 
@@ -682,7 +806,7 @@ its 2 Hz keyframes form the TrajZoo scene timeline.
 
 | Item | Description |
 | --- | --- |
-| Class | `core.data.datasets.nuscenes_dataset.NuScenesDataset` |
+| Class | `core.data.datasets.single_vehicle.nuscenes_dataset.NuScenesDataset` |
 | Registry name | `nuscenes` |
 | Aliases | `nusc`, `nu_scenes` |
 | Storage | Native nuScenes tables and sensor files |
@@ -740,16 +864,16 @@ temporal checks below.
 On `train`, `val`, and mini splits:
 
 ```python
-# Satisfies required_obs_len and required_pred_len
+# Satisfies the observation length and the selected future requirement
 target_agent = True
 use_as_past = True
 use_as_context = True
 ```
 
-An agent failing either minimum is excluded; nuScenes does not provide native
-context-only roles. Past and future histories stop at the first temporal gap.
-Observation-only test agents need only the required history and are marked as
-targets so models can produce predictions without future ground truth.
+Eligible agents have the full observation history and satisfy the selected
+future requirement. Past and future histories stop at the first temporal gap.
+Observation-only test agents need only the full observation history and are
+marked as targets so models can produce predictions without future ground truth.
 
 ### Parameters
 
@@ -764,8 +888,6 @@ Defaults come from
 | `obs_len` | `10` | Maximum observation length, including current. Duration syntax is accepted. |
 | `pred_len` | `20` | Maximum future length. Duration syntax is accepted. |
 | `native_fps` | `2.0` | Fixed benchmark frequency; do not change. This dataset does not expose `sample_fps`. |
-| `min_obs_len` | `-1` | Per-agent minimum observation length; `-1` requires all `obs_len` points. |
-| `min_pred_len` | `-1` | Per-agent minimum future length on annotated splits; `-1` requires all `pred_len` points. |
 | `sliding_window` | `1` | Stride between valid keyframe anchors. |
 | `sample_fraction` | `1.0` | Deterministic fraction of official split scenes retained. |
 | `sample_seed` | `42` | Seed used by `sample_fraction`. |
@@ -871,7 +993,7 @@ materialize them.
 Quaternion and frame transformations come from `core.utils.transformation`; common
 XY map conversion comes from `core.utils.map_geometry`; temporal sampling and
 window indexing are inherited from
-[`BaseTrajectoryDataset`](data_contract.md#basetrajectorydataset).
+[`BaseDataset`](data_contract.md#basedataset).
 
 ## Waymo Open Motion (`WaymoMotionDataset`)
 
@@ -936,12 +1058,12 @@ use_as_context = True
 ```
 
 The official splits use `tracks_to_predict` exactly. The `train_20s` release
-does not provide that list, so every non-SDC agent satisfying both required
-observation and future lengths becomes a target. An agent failing either
-minimum is excluded rather than assigned an invented context-only role.
-On the annotated official splits, target and context roles still come from
-Waymo, but every emitted track must satisfy both length minimums. The
-annotation-free test split requires only the observation minimum.
+has no target list, so each non-SDC agent with the full observation history and
+enough future states for the selected policy becomes a target. On the
+annotated official splits, target and context roles still come from Waymo.
+Every emitted track must have the full observation history and satisfy the
+selected future requirement. The annotation-free test split requires only the
+full observation history.
 
 ### Parameters
 
@@ -956,8 +1078,6 @@ Defaults come from
 | `obs_len` | `10` | Maximum observation length, including current. Duration syntax is accepted. |
 | `pred_len` | `20` | Maximum future length. Duration syntax is accepted. |
 | `native_fps` | `10.0` | Fixed benchmark frequency; do not change. This dataset does not expose `sample_fps`. |
-| `min_obs_len` | `-1` | Per-agent minimum observation length; `-1` requires all `obs_len` points. |
-| `min_pred_len` | `-1` | Per-agent minimum future length on annotated splits; `-1` requires all `pred_len` points. |
 | `sliding_window` | `1` | Stride between `train_20s` temporal windows; must be `1` for other splits. |
 | `sample_fraction` | `1.0` | Deterministic fraction of scenario records retained. |
 | `sample_seed` | `42` | Seed used by `sample_fraction`. |
@@ -1038,7 +1158,7 @@ official anchor supplies global XY position, heading, and velocity in
 ## LevelX datasets (`LevelXDataset`, `HighDDataset`, `HetroDDataset`)
 
 These three native readers share one recording-based implementation in
-`core/data/datasets/levelx_dataset.py`:
+`core/data/datasets/single_vehicle/levelx_dataset.py`:
 
 | Class | Native datasets | Trajectories | Vector map |
 | --- | --- | --- | --- |
@@ -1094,7 +1214,7 @@ recording.
 HighD is fixed at 25 Hz. LevelX and hetroD read the native frequency from each
 recording's metadata; this supports hetroD recordings at either 25 or 30 Hz.
 All three return 2.5 Hz trajectories by default and use the shared interpolation
-rules from `BaseTrajectoryDataset`.
+rules from `BaseDataset`.
 
 ### Parameters
 
@@ -1115,8 +1235,6 @@ Defaults are defined in
 | `split_seed` | `42` | All | Seed used to partition recordings. |
 | `split_ratios` | `[0.7, 0.15, 0.15]` | All | Train, validation, and test recording fractions. |
 | `recording_cache_size` | `2` | All | Maximum parsed recording CSVs retained in memory. |
-| `min_obs_len` | `-1` | All | Minimum observation length; `-1` requires all `obs_len` states. |
-| `min_pred_len` | `-1` | All | Minimum future length; `-1` requires all `pred_len` states. |
 | `sliding_window` | `1` | All | Stride between sample anchors on the resampled timeline. |
 | `sample_fraction` | `1.0` | All | Deterministic fraction of selected recordings retained. |
 | `sample_seed` | `42` | All | Seed used by `sample_fraction`. |
@@ -1132,10 +1250,10 @@ from the map cache: parsed maps are reused by map path and coordinate origin.
 ### Agent roles and categories
 
 The LevelX-family releases have no native target/context designation. Every
-emitted object must contain the required consecutive observation and future
-states. With `min_obs_len=-1` and `min_pred_len=-1`, this means the full
-`obs_len` and `pred_len`. When minimum lengths are configured, the object must
-satisfy those minimums. Every emitted object then uses `target_agent=true`,
+emitted object must contain the full consecutive `obs_len` observations and
+enough consecutive future states for the selected policy. Training requires
+`pred_len` future states, and evaluation accepts any nonempty future prefix
+up to `pred_len`. Every emitted object uses `target_agent=true`,
 `use_as_past=true`, and `use_as_context=true`.
 
 Categories are mapped through `levelx.xml`, `highd.xml`, or `hetrod.xml`.
@@ -1179,3 +1297,13 @@ initialization; geometry is parsed lazily and cached. HighD always returns
 These trajectory releases do not provide synchronized sensor payloads or a
 designated ego vehicle. All three readers return `sensors_data=None` and
 `ego_state=None`.
+
+## Excluded datasets
+
+V2V4Real is excluded from TrajZoo's supported datasets. Our audit found
+temporal annotation jitter and disagreement between corresponding vehicle
+annotations after applying the supplied poses. The contributions of pose,
+timing and object annotation errors remain unresolved, and the repair pilot
+did not establish reliable corrected ground truth for trajectory prediction
+and uncertainty calibration. Original data, checkpoints and diagnostic outputs
+are preserved outside supported training and evaluation workflows.

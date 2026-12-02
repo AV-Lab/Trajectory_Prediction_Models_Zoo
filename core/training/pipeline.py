@@ -4,11 +4,11 @@
 
 import torch
 
-from core.data.datasets.trajectory_cache_dataset import TrajectoryCacheDataset
+from core.cache.trajectory_cache_dataset import TrajectoryCacheDataset
 from core.training.map_cache import TrainingMapCache
 from core.training.trajectory_cache import TrainingTrajectoryCache
-from core.data.input_contract import resolve_dataset_input_contract, validate_input_contract
-from core.training.registry import build_component, build_model, build_trainer
+from core.data.dataset_compatibility import resolve_dataset_input_contract, validate_input_contract
+from core.training.registry import build_component, build_model, build_trainer, resolve_component_config
 
 
 class TrainingPipeline:
@@ -104,14 +104,21 @@ class TrainingPipeline:
             raise TypeError("TrainingPipeline config must be a dictionary.")
         if config.get("calibration") is not None:
             raise ValueError(
-                "Training no longer prepares dataset partitions. Migrate the saved "
-                "reservation with sampling and load prepared_dataset."
+                "Use --manifest with a native dataset to train on selected recordings."
             )
 
         trainer_name = config["trainer"]["name"]
 
         print("[train] building train dataset", flush=True)
-        train_dataset = build_component("dataset", config["datasets"]["train"])
+        train_config = config["datasets"]["train"]
+        manifest_path = config.get("data", {}).get("manifest")
+        train_dataset = build_component("dataset", train_config, manifest_path=manifest_path)
+        if manifest_path is not None:
+            if not len(train_dataset):
+                raise ValueError("The selected training recordings produced no trajectory windows.")
+            config["datasets"]["train"] = resolve_component_config("dataset", {
+                **train_config, "params": dict(train_config["params"], split=train_dataset.split),
+            })
         print(
             f"[train] train dataset samples={len(train_dataset)}",
             flush=True,
@@ -137,12 +144,6 @@ class TrainingPipeline:
                 context="Validation dataset",
             )
         config.setdefault("data", {})["input_contract"] = input_contract
-        if getattr(train_dataset, "view_id", None) is not None:
-            config["data"]["dataset_view"] = {
-                "selection_id": train_dataset.selection_id,
-                "view_id": train_dataset.view_id,
-                "view": train_dataset.view_name,
-            }
 
         preprocessor_config = config.get("preprocessor")
         cache_trajectories = (

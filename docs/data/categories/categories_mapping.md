@@ -38,8 +38,8 @@ Category mapping is implemented by `to_canonical()` in
 `core/utils/categories.py`. The function receives a raw category and a mapping name,
 then reads `core/data/datasets/mappings/<mapping_name>.xml`.
 
-Every native dataset receives `category_mapping` from its dataset YAML and uses
-that value when it builds an object. For example, `argoverse1.yaml` defines:
+Native datasets select their mapping through dataset configuration or their
+dataset identity. For example, `argoverse1.yaml` defines:
 
 ```yaml
 category_mapping: {type: str, default: argoverse1}
@@ -54,19 +54,6 @@ raw_class = track["object_type"]
 
 obj = {
     "agent_class": to_canonical(raw_class, self.category_mapping),
-    "metadata": {"raw_class": raw_class},
-}
-```
-
-For converted datasets, the converter is responsible for the category mapping.
-It stores the source dataset name in the top-level `dataset` field of the
-TrajZoo pickle so the matching XML mapping can be identified consistently.
-
-```python
-self.dataset_name = self.data["dataset"]
-
-obj = {
-    "agent_class": to_canonical(raw_class, self.dataset_name),
     "metadata": {"raw_class": raw_class},
 }
 ```

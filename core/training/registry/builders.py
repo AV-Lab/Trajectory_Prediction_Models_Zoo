@@ -182,6 +182,8 @@ def build_component(component_type, cfg, *args, registry=None, **kwargs):
             after (and overriding) the resolved params for any overlapping
             keys. Used for call-site-only arguments a spec doesn't declare,
             e.g. `dataset=`/`preprocessor=` for dataloaders.
+            A dataset can also receive `manifest_path=` to resolve its native
+            split and training recording IDs before validating its config.
 
     Returns:
         Any or None: None if `cfg` is a "none" component, otherwise the
@@ -191,6 +193,16 @@ def build_component(component_type, cfg, *args, registry=None, **kwargs):
         return None
 
     registry = registry or _load_registry()
+    if component_type == "dataset":
+        manifest_path = kwargs.pop("manifest_path", None)
+        if manifest_path is not None:
+            from core.data.datasets.base_dataset import BaseDataset
+
+            name = fetch_component(component_type, cfg["name"], registry=registry).name
+            split, recording_ids = BaseDataset.read_manifest(manifest_path, name)
+            params = dict(cfg.get("params") or {}, split=split)
+            cfg = {**cfg, "params": params}
+            kwargs["recording_ids"] = recording_ids
     spec, resolved_cfg = _resolve_component(component_type, cfg, registry)
     target = import_from_path(spec.class_path)
 

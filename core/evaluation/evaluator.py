@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+from time import perf_counter
+
 import torch
 
 from core.data.taggers import TrajectoryTagger
-from core.evaluation.metrics import (
+from core.evaluation.accumulators import (
     TrajectoryMetricsAccumulator,
-    UncertaintyMetricsAccumulator,
+    UncertaintyEstimationAccumulator,
 )
+from core.evaluation.metrics import UncertaintyMetricsAccumulator
 
 try:
     from tqdm.auto import tqdm
@@ -31,38 +34,20 @@ def _prediction_objects(batch):
     raise ValueError(f"Unsupported evaluation batch layout: {layout!r}.")
 
 
-def _ground_truth(batch, pred_len, prediction_track_ids):
-    """Build aligned future targets and masks from a loader batch.
-
-    Args:
-        batch (dict): Unified model-facing loader batch.
-        pred_len (int): Maximum evaluated prediction horizon.
-        prediction_track_ids (Sequence): Track IDs in prediction order.
-
-    Returns:
-        tuple: Future positions ``[N,T,2]``, Boolean mask ``[N,T]``, aligned
-            canonical categories, and optional native classes.
-    """
-    objects = _prediction_objects(batch)
-    object_track_ids = [obj.get("track_id") for obj in objects]
-    prediction_track_ids = list(prediction_track_ids)
-    if object_track_ids != prediction_track_ids:
-        raise ValueError(
-            "Prediction track IDs do not align with evaluator objects."
-        )
-
+def _ground_truth(objects, pred_len):
+    """Build target tensors and labels from GT objects in forecast order."""
     targets = torch.zeros(len(objects), pred_len, 2, dtype=torch.float32)
     masks = torch.zeros(len(objects), pred_len, dtype=torch.bool)
-    categories = [str(obj["agent_class"]) for obj in objects]
-    raw_classes = []
-    for obj in objects:
-        metadata = obj["metadata"]
-        raw_class = None
-        if metadata is not None and "raw_class" in metadata:
-            raw_class = metadata["raw_class"]
-        raw_classes.append(None if raw_class is None else str(raw_class))
+    categories = [None] * len(objects)
+    raw_classes = [None] * len(objects)
 
     for index, obj in enumerate(objects):
+        if obj is None:
+            continue
+        categories[index] = str(obj["agent_class"])
+        raw_class = (obj["metadata"] or {}).get("raw_class")
+        if raw_class is not None:
+            raw_classes[index] = str(raw_class)
         if not obj["target_agent"]:
             continue
         future = torch.as_tensor(obj["future_traj"], dtype=torch.float32)
@@ -74,12 +59,12 @@ def _ground_truth(batch, pred_len, prediction_track_ids):
     return targets, masks, categories, raw_classes
 
 
-def _motion_types(batch, target, mask, tagger, distance_unit):
+def _motion_types(objects, target, mask, tagger, distance_unit):
     """Tag current + evaluated GT future, never history, predictions or padding."""
     labels = []
-    for obj, future, valid in zip(_prediction_objects(batch), target, mask):
+    for obj, future, valid in zip(objects, target, mask):
         label = "unclassified"
-        center = (obj.get("current_state") or {}).get("center")
+        center = ((obj or {}).get("current_state") or {}).get("center")
         if distance_unit == "meters" and center is not None and valid.any():
             points = [center[:2], *future[valid].tolist()]
             if len(points) >= tagger.min_points:
@@ -102,6 +87,7 @@ def _progress(dataloader):
 @torch.no_grad()
 def evaluate_metrics(
     predictor, dataloader, pred_len, sample_fps=None, distance_unit="meters",
+    *, include_forecast_scores=False, target_resolver=None, allow_empty=False,
 ):
     """Evaluate trajectory accuracy and optional predictive uncertainty.
 
@@ -113,6 +99,10 @@ def evaluate_metrics(
             the one-second prediction. When omitted, one-second calibration is
             not computed.
         distance_unit (str): Only metre-space trajectories receive motion tags.
+        include_forecast_scores (bool): Include per-forecast scores for export.
+        target_resolver (callable or None): Resolve each model-facing object to
+            its matched GT object, or None to leave that forecast unscored.
+        allow_empty (bool): Return zero-track metrics when no targets are scored.
 
     Returns:
         tuple[dict, UncertaintyMetricsAccumulator]: Computed metrics and the
@@ -120,32 +110,45 @@ def evaluate_metrics(
     """
     trajectory_metrics = TrajectoryMetricsAccumulator()
     uncertainty_metrics = UncertaintyMetricsAccumulator(sample_fps=sample_fps)
+    uncertainty_estimation = UncertaintyEstimationAccumulator()
     tagger = TrajectoryTagger()
     num_batches = 0
+    predictor_runtime = 0.0
+    device = torch.device(getattr(predictor, "device", None) or "cpu")
 
     for batch in _progress(dataloader):
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        start = perf_counter()
         prediction = predictor.predict(batch)
-        target, mask, categories, raw_classes = _ground_truth(
-            batch,
-            pred_len,
-            prediction["track_ids"],
-        )
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        predictor_runtime += perf_counter() - start
+        objects = _prediction_objects(batch)
+        if [obj.get("track_id") for obj in objects] != list(prediction["track_ids"]):
+            raise ValueError("Prediction track IDs do not align with evaluator objects.")
+        if target_resolver is not None:
+            objects = [target_resolver(obj) for obj in objects]
+        target, mask, categories, raw_classes = _ground_truth(objects, pred_len)
         trajectory_metrics.update(
             prediction, target, mask, categories, raw_classes,
-            motion_types=_motion_types(batch, target, mask, tagger, distance_unit),
+            motion_types=_motion_types(objects, target, mask, tagger, distance_unit),
         )
         uncertainty_metrics.update(
             prediction, target, mask, categories, raw_classes
         )
+        uncertainty_estimation.update(prediction, target, mask)
         num_batches += 1
 
-    if num_batches == 0:
+    if num_batches == 0 and not allow_empty:
         raise ValueError("The evaluation dataloader produced no batches.")
 
     results = {
         "num_batches": num_batches,
+        "predictor_runtime_seconds": predictor_runtime,
         **trajectory_metrics.compute(),
         **uncertainty_metrics.compute(),
+        **uncertainty_estimation.compute(include_forecast_scores=include_forecast_scores),
         "by_motion_type": trajectory_metrics.compute_by_motion_type(),
         "motion_tagging": {
             "enabled": distance_unit == "meters",
@@ -178,6 +181,6 @@ def evaluate_metrics(
             set(trajectory_raw_classes) | set(uncertainty_raw_classes)
         )
     }
-    if results["num_tracks"] == 0:
+    if results["num_tracks"] == 0 and not allow_empty:
         raise ValueError("No valid future ground truth was found for evaluation.")
     return results, uncertainty_metrics

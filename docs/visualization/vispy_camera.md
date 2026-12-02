@@ -1,6 +1,6 @@
 # VisPy Camera
 
-`visualization/vispy_camera.py` contains `CameraController`. It provides one
+`gui/visualization/vispy_camera.py` contains `CameraController`. It provides one
 place for all camera movement used by the inspection window.
 
 ## Supported Operations

@@ -43,7 +43,7 @@ interim ADE/FDE of 0.689337 / 1.692335. The run is configured for 30 epochs;
 the exact checkpoint epoch associated with this newly reported evaluation was
 not provided.
 
-- Clusterer: `clustering/clustered/opv2v_motion_k20_obs1s_pred2s/motion_clusters.json`
+- Clusterer: `curation/clustering/clustered/opv2v_motion_k20_obs1s_pred2s/motion_clusters.json`
 - Sampling: cap of 2,000 windows per category-local cluster, seed 42, fresh
   without-replacement selection each epoch. Smaller groups remain complete.
 - Training population: 101,453 eligible windows; 39,046 retained per epoch.

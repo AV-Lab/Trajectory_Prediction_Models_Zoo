@@ -14,16 +14,11 @@ root, map-data flags), resolves each component against its registry spec,
 and returns one config dict `train.py` can build components from directly.
 """
 
-import math
+from pathlib import Path
 
 import yaml
 
-from core.data.input_contract import validate_input_contract
-from core.data.prepared import descriptor_path, load_descriptor
-from core.utils.sequence_lengths import (
-    resolve_minimum_sequence_length,
-    resolve_sequence_length,
-)
+from core.utils.sequence_lengths import resolve_sequence_length
 from core.training.registry import (
     fetch_component,
     resolve_component_config,
@@ -107,60 +102,10 @@ def build_config(args, raw_component_params, default_components):
     )
     dataset_spec = fetch_component("dataset", selected["dataset"])
     _inject_dataset_root(component_params["dataset"], args.data_path)
-    prepared = None
-    if dataset_spec.name == "prepared_dataset":
-        prepared = _prepared_training_descriptor(
-            args,
-            component_params["dataset"],
-            requires_map=not is_none_component(selected.get("map_preprocessor")),
-        )
-    sample_fps = (
-        prepared["input_contract"]["sample_fps"]
-        if prepared is not None
-        else resolve_dataset_sample_fps(dataset_spec, component_params["dataset"])
-    )
-    prepared_contract = prepared["input_contract"] if prepared is not None else {}
-    obs_len = resolve_sequence_length(
-        args.obs_len if args.obs_len is not None else prepared_contract.get("obs_len"),
-        sample_fps,
-        "obs_len",
-    )
-    pred_len = resolve_sequence_length(
-        args.pred_len if args.pred_len is not None else prepared_contract.get("pred_len"),
-        sample_fps,
-        "pred_len",
-    )
-    if prepared is not None:
-        for name, value in (("obs_len", obs_len), ("pred_len", pred_len)):
-            if value != prepared_contract[name]:
-                raise ValueError(
-                    f"--{name} must match the prepared dataset ({prepared_contract[name]})."
-                )
-    if args.min_obs_len is not None:
-        min_obs_len = resolve_minimum_sequence_length(
-            args.min_obs_len,
-            sample_fps,
-            "min_obs_len",
-        )
-        _set_shared_param(
-            component_params["dataset"],
-            "min_obs_len",
-            min_obs_len,
-            "dataset",
-        )
-    if args.min_pred_len is not None:
-        min_pred_len = resolve_minimum_sequence_length(
-            args.min_pred_len,
-            sample_fps,
-            "min_pred_len",
-        )
-        _set_shared_param(
-            component_params["dataset"],
-            "min_pred_len",
-            min_pred_len,
-            "dataset",
-        )
-
+    manifest_path = getattr(args, "manifest", None)
+    sample_fps = resolve_dataset_sample_fps(dataset_spec, component_params["dataset"])
+    obs_len = resolve_sequence_length(args.obs_len, sample_fps, "obs_len")
+    pred_len = resolve_sequence_length(args.pred_len, sample_fps, "pred_len")
     head_spec = (
         None
         if is_none_component(selected["head"])
@@ -188,7 +133,7 @@ def build_config(args, raw_component_params, default_components):
         trajectory_encoder_spec,
         preprocessor_spec,
     )
-    _inject_map_data_flags(selected, component_params, prepared=prepared)
+    _inject_map_data_flags(selected, component_params)
 
     model_cfg = resolve_component_config(
         "model",
@@ -232,7 +177,7 @@ def build_config(args, raw_component_params, default_components):
             "train": _build_dataset_config(
                 selected["dataset"],
                 component_params["dataset"],
-                split=component_params["dataset"].get("split", "train") if prepared is not None else "train",
+                split="train" if manifest_path is None else None,
                 sample_fraction=args.train_fraction,
                 sample_seed=args.dataset_seed,
             ),
@@ -325,72 +270,10 @@ def build_config(args, raw_component_params, default_components):
         },
     }
 
+    if manifest_path is not None:
+        cfg["data"]["manifest"] = str(Path(manifest_path).expanduser().resolve())
     validate_compatibility(cfg)
     return cfg
-
-
-def _prepared_training_descriptor(args, dataset_params, requires_map=False):
-    """Check a fixed view before resolving model settings or constructing data."""
-    view = dataset_params.get("split", "train")
-    descriptor = load_descriptor(descriptor_path(args.data_path, view))
-    if descriptor["view"] != view:
-        raise ValueError(f"Requested view {view!r} differs from descriptor view {descriptor['view']!r}.")
-    if (
-        args.train_fraction != 1.0
-        or args.val_fraction != 1.0
-        or dataset_params.get("sample_fraction", 1.0) != 1.0
-    ):
-        raise ValueError(
-            "Prepared datasets have fixed membership; prepare a subset in sampling "
-            "instead of setting a fraction."
-        )
-    if args.min_obs_len is not None or args.min_pred_len is not None:
-        raise ValueError("Prepared dataset minimum sequence lengths are fixed by its descriptor.")
-    _check_prepared_settings(dataset_params, descriptor)
-    descriptors = [descriptor]
-    if args.val_split is not None:
-        validation = load_descriptor(descriptor_path(args.data_path, args.val_split))
-        if validation["view"] != args.val_split:
-            raise ValueError("Validation split must match the prepared descriptor view.")
-        validate_input_contract(
-            descriptor["input_contract"],
-            validation["input_contract"],
-            context="Prepared validation dataset",
-        )
-        descriptors.append(validation)
-    if requires_map:
-        for view in descriptors:
-            if not view["capabilities"]["maps"]["available"]:
-                raise ValueError(
-                    "The selected map preprocessor requires maps in the prepared "
-                    "dataset; prepare a view with map loading enabled."
-                )
-    return descriptor
-
-
-def _check_prepared_settings(params, descriptor):
-    """Accept matching physical flags without passing overrides to the reader."""
-    contract = descriptor["input_contract"]
-    locked = {
-        "sample_fps": contract["sample_fps"],
-        "common_coordinates": contract["common_coordinates"],
-        "load_map": descriptor.get("extraction", {}).get(
-            "load_map", descriptor["capabilities"]["maps"]["available"]
-        ),
-    }
-    for name, expected in locked.items():
-        if name not in params:
-            continue
-        actual = params.pop(name)
-        if name == "sample_fps" and actual is not None and expected is not None:
-            matches = math.isclose(float(actual), float(expected))
-        else:
-            matches = actual == expected
-        if not matches:
-            raise ValueError(
-                f"dataset.{name} is fixed by the prepared descriptor ({expected!r}); "
-                "prepare another view to change it."
-            )
 
 
 def parse_component_param_args(tokens, component_types):
@@ -924,13 +807,6 @@ def resolve_dataset_sample_fps(dataset_spec, dataset_params):
         float or None: Configured `sample_fps`, falling back to `native_fps`
             when sampling preserves the native rate.
     """
-    if dataset_spec.name == "prepared_dataset":
-        descriptor = load_descriptor(
-            descriptor_path(dataset_params["root"], dataset_params.get("split", "train"))
-        )
-        sample_fps = descriptor["input_contract"]["sample_fps"]
-        return None if sample_fps is None else float(sample_fps)
-
     sample_fps = dataset_params.get("sample_fps")
     if "sample_fps" not in dataset_params:
         parameter = dataset_spec.params.get("sample_fps")
@@ -965,7 +841,7 @@ def _inject_dataset_root(dataset_params, data_path):
     dataset_params["root"] = data_path
 
 
-def _inject_map_data_flags(selected, component_params, prepared=None):
+def _inject_map_data_flags(selected, component_params):
     """
     Enable dataset map loading when a map_preprocessor is selected.
 
@@ -981,9 +857,6 @@ def _inject_map_data_flags(selected, component_params, prepared=None):
     if is_none_component(map_preprocessor_name):
         return
 
-    if prepared is not None:
-        return
-
     dataset_spec = fetch_component("dataset", selected["dataset"])
     if "load_map" in dataset_spec.params:
         component_params["dataset"]["load_map"] = True
@@ -991,30 +864,27 @@ def _inject_map_data_flags(selected, component_params, prepared=None):
 
 def _build_dataset_config(dataset_name, base_params, split, sample_fraction, sample_seed):
     """
-    Build a resolved dataset config for one split (train or val).
+    Build a dataset config, deferring resolution when the manifest supplies split.
 
     Args:
         dataset_name (str): Selected dataset component name.
         base_params (dict): Coerced dataset params shared across splits.
-        split (str): Split name, e.g. "train" or a validation split name.
+        split (str or None): Native split name, or None to use the manifest.
         sample_fraction (float): Fraction of the split to keep.
         sample_seed (int): Seed for deterministic subsampling.
 
     Returns:
-        dict: Resolved `{"name", "params"}` dataset config for this split.
+        dict: `{"name", "params"}` dataset config for this split.
     """
     params = dict(base_params)
-    params["split"] = split
     params["sample_fraction"] = sample_fraction
     params["sample_seed"] = sample_seed
-
-    return resolve_component_config(
-        "dataset",
-        {
-            "name": dataset_name,
-            "params": params,
-        },
-    )
+    config = {"name": dataset_name, "params": params}
+    if split is None:
+        params.pop("split", None)
+        return config
+    params["split"] = split
+    return resolve_component_config("dataset", config)
 
 
 def _set_shared_param(params, param_name, value, component_type):

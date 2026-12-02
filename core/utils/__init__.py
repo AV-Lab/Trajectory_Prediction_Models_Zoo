@@ -11,10 +11,7 @@ from .conversion import (
 )
 from .map_geometry import finite_xy, polygon_exterior_xy, resample_polyline
 from .neural import build_mlp
-from .sequence_lengths import (
-    resolve_minimum_sequence_length,
-    resolve_sequence_length,
-)
+from .sequence_lengths import resolve_sequence_length
 from .transformation import (
     homogeneous_transform,
     rotation_matrix_from_quaternion,
@@ -41,7 +38,6 @@ __all__ = [
     "parse_int",
     "polygon_exterior_xy",
     "resample_polyline",
-    "resolve_minimum_sequence_length",
     "resolve_sequence_length",
     "rotation_matrix_from_quaternion",
     "single_integrator_step",

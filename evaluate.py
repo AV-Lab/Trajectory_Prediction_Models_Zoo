@@ -7,13 +7,14 @@ import json
 import math
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from core.evaluation import evaluate_metrics
+from core.evaluation.metrics.uncertainty_estimation import FORECAST_SCORE_COLUMNS
 from predictor import Predictor
-from core.data.prepared import descriptor_path, load_descriptor
 from core.training.config import coerce_component_params, resolve_dataset_sample_fps
-from core.data.input_contract import (
+from core.data.dataset_compatibility import (
     checkpoint_input_contract,
     resolve_dataset_input_contract,
     validate_input_contract,
@@ -25,7 +26,6 @@ from core.training.registry import (
     resolve_component_config,
     validate_compatible,
 )
-from core.utils.sequence_lengths import resolve_minimum_sequence_length
 
 
 def _config_model_names():
@@ -49,8 +49,6 @@ def build_args(argv=None):
     parser.add_argument("--split", default="test")
     parser.add_argument("--obs_len", type=str)
     parser.add_argument("--pred_len", type=str)
-    parser.add_argument("--min_obs_len", type=str)
-    parser.add_argument("--min_pred_len", type=str)
     parser.add_argument("--sliding_window", type=int, default=None)
     parser.add_argument("--num_modes", type=int)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -71,14 +69,9 @@ def build_args(argv=None):
     args = parser.parse_args(argv)
     if args.checkpoint_path is not None:
         print("Observation and prediction lengths will be restored from the checkpoint.")
-        if args.min_obs_len is not None or args.min_pred_len is not None:
-            print(
-                "The provided minimum observation and prediction lengths "
-                "will be used when loading the dataset."
-            )
         if args.params is not None:
             print("The parameter file is ignored when loading a checkpoint.")
-    elif fetch_component("dataset", args.dataset).name != "prepared_dataset" and (args.obs_len is None or args.pred_len is None):
+    elif args.obs_len is None or args.pred_len is None:
         parser.error("--obs_len and --pred_len are required with --model.")
     if args.model is not None and args.num_modes is not None:
         parser.error("--num_modes is only valid with --checkpoint_path.")
@@ -120,8 +113,8 @@ def _checkpoint_load_map(predictor):
     """Read the map-loading contract stored in a checkpoint configuration.
 
     Native reader configurations must explicitly agree on ``load_map``.
-    Prepared checkpoints use the predictor's map requirements without reopening
-    descriptors, whose scenes may retain maps for other consumers.
+    For older checkpoints saved with ``prepared_dataset``, infer map loading
+    from the predictor's map preprocessor.
     """
     datasets = predictor.config.get("datasets")
     if not isinstance(datasets, dict) or not datasets:
@@ -134,9 +127,7 @@ def _checkpoint_load_map(predictor):
         if config is None:
             continue
         if isinstance(config, dict) and config.get("name") == "prepared_dataset":
-            # Prepared views may retain maps for other consumers. Native
-            # evaluation loads maps according to the predictor's requirements,
-            # without reopening the training descriptor or its source files.
+            # Older prepared views may retain maps for other consumers.
             split_flags[split] = (
                 getattr(predictor.model, "map_preprocessor", None) is not None
             )
@@ -167,23 +158,6 @@ def _dataset_runtime_params(args, predictor=None):
         if predictor is not None and args.checkpoint_path is not None else None
     )
     requested_common = getattr(args, "common_coordinates", None)
-    if spec.name == "prepared_dataset":
-        descriptor = load_descriptor(descriptor_path(args.data_path, args.split))
-        if descriptor["view"] != args.split:
-            raise ValueError("Evaluation split must match the prepared descriptor view.")
-        contract = descriptor["input_contract"]
-        if requested_common is not None and requested_common != contract["common_coordinates"]:
-            raise ValueError("Prepared dataset common_coordinates is fixed by its descriptor.")
-        requested_fps = getattr(args, "sample_fps", None)
-        if requested_fps is not None and (
-            contract["sample_fps"] is None
-            or not math.isclose(float(requested_fps), float(contract["sample_fps"]))
-        ):
-            raise ValueError("Prepared dataset sample_fps is fixed by its descriptor.")
-        if expected is not None:
-            validate_input_contract(expected, contract, context="Prepared evaluation dataset")
-        return {"root": str(args.data_path), "split": str(args.split)}
-
     common = requested_common if requested_common is not None else (
         expected.get("common_coordinates", False) if expected else False
     )
@@ -208,8 +182,8 @@ def _dataset_runtime_params(args, predictor=None):
     return params
 
 
-def _build_dataset(args, predictor, obs_len, pred_len, min_obs_len, min_pred_len):
-    """Build the evaluation dataset from runtime arguments."""
+def _build_dataset(args, predictor, obs_len, pred_len):
+    """Build the evaluation dataset with all available future GT points."""
     dataset_spec = fetch_component("dataset", args.dataset)
     params = _dataset_runtime_params(args, predictor)
     params.update({
@@ -218,26 +192,7 @@ def _build_dataset(args, predictor, obs_len, pred_len, min_obs_len, min_pred_len
         "obs_len": obs_len,
         "pred_len": pred_len,
     })
-    if dataset_spec.name == "prepared_dataset":
-        descriptor = load_descriptor(descriptor_path(args.data_path, args.split))
-        contract = descriptor["input_contract"]
-        if obs_len != contract["obs_len"] or pred_len != contract["pred_len"]:
-            raise ValueError("Evaluation horizons must match the prepared dataset descriptor.")
-        if args.sample_fraction != 1.0:
-            raise ValueError("Prepared datasets have fixed membership; prepare a subset in sampling instead.")
-        if min_obs_len is not None or min_pred_len is not None:
-            raise ValueError("Prepared dataset minimum sequence lengths are fixed by its descriptor.")
-        sliding_window = getattr(args, "sliding_window", None)
-        if sliding_window is not None and sliding_window != descriptor.get("extraction", {}).get("sliding_window", 1):
-            raise ValueError("Prepared dataset sliding_window is fixed by its descriptor.")
-        if getattr(predictor.model, "map_preprocessor", None) is not None and not descriptor["capabilities"]["maps"]["available"]:
-            raise ValueError("The predictor requires maps in the prepared dataset.")
-    else:
-        params["sliding_window"] = args.sliding_window if args.sliding_window is not None else 1
-    if min_obs_len is not None:
-        params["min_obs_len"] = min_obs_len
-    if min_pred_len is not None:
-        params["min_pred_len"] = min_pred_len
+    params["sliding_window"] = args.sliding_window if args.sliding_window is not None else 1
     if "load_map" in dataset_spec.params and args.checkpoint_path is not None:
         params["load_map"] = _checkpoint_load_map(predictor)
         model_uses_map = (
@@ -258,7 +213,7 @@ def _build_dataset(args, predictor, obs_len, pred_len, min_obs_len, min_pred_len
     config = resolve_component_config(
         "dataset", {"name": args.dataset, "params": params}
     )
-    dataset = build_component("dataset", config)
+    dataset = build_component("dataset", config, allow_partial_future=True)
     if getattr(dataset, "has_future", True) is False:
         raise ValueError(
             f"The {config['name']} split {args.split!r} has no future ground truth."
@@ -297,13 +252,63 @@ def _configure_runtime_num_modes(predictor, num_modes):
         setter(num_modes)
 
 
+def _save_sparsification_plot(results, output_path, *, error_name="mse"):
+    """Draw the curves on the same step grid used to integrate AUSE."""
+    suffix = "" if error_name == "mse" else f"_{error_name}"
+    curves = results.get(f"sparsification{suffix}")
+    if curves is None:
+        return None
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import PercentFormatter
+
+    fractions = [*curves["removed_fraction"], 1.0]
+    ranked = curves[f"uncertainty_{error_name}"]
+    oracle = curves[f"oracle_{error_name}"]
+    ranked = [*ranked, ranked[-1]]
+    oracle = [*oracle, oracle[-1]]
+    figure, axis = plt.subplots(figsize=(6, 4.5), constrained_layout=True)
+    axis.step(fractions, ranked, where="post", label="Uncertainty ranking")
+    axis.step(fractions, oracle, where="post", label="Oracle")
+    axis.fill_between(fractions, oracle, ranked, step="post", alpha=0.18)
+    axis.set(
+        xlim=(0, 1),
+        ylim=(0, None),
+        xlabel="Forecasts removed",
+        ylabel=f"Normalized {error_name.upper()}",
+        title=f"Sparsification (AUSE = {results[f'ause{suffix}']:.6f})",
+    )
+    axis.xaxis.set_major_formatter(PercentFormatter(1))
+    axis.grid(alpha=0.25)
+    axis.legend()
+    figure.savefig(output_path, dpi=200)
+    plt.close(figure)
+    return str(output_path)
+
+
 def _save_results(results, uncertainty_metrics, output_dir):
-    """Save metrics and the optional calibration plot."""
+    """Save evaluation metrics, forecast scores, and plots."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     results["calibration_plot"] = uncertainty_metrics.save_plot(
         output_dir / "calibration_curve.png"
     )
+    if "ause" in results:
+        for metric in FORECAST_SCORE_COLUMNS[:-1]:
+            suffix = "" if metric == "mse" else f"_{metric}"
+            results[f"sparsification{suffix}_plot"] = _save_sparsification_plot(
+                results, output_dir / f"sparsification{suffix}.png", error_name=metric
+            )
+    forecast_scores = results.pop("forecast_scores", None)
+    if forecast_scores is not None:
+        scores_path = output_dir / "forecast_scores.csv"
+        np.savetxt(
+            scores_path, forecast_scores, delimiter=",", fmt="%.17g",
+            header=",".join(FORECAST_SCORE_COLUMNS), comments="",
+        )
+        results["forecast_scores_path"] = str(scores_path)
     metrics_path = output_dir / "metrics.json"
     results["metrics_path"] = str(metrics_path)
     with metrics_path.open("w") as file:
@@ -331,6 +336,11 @@ def print_metrics_summary(results):
     if results["brier_min_ade"] is not None:
         print(f"  Brier-minADE: {formatted(results['brier_min_ade'])}")
         print(f"  Brier-minFDE: {formatted(results['brier_min_fde'])}")
+    if "ause" in results:
+        print(f"  AUSE ({results['num_ause_forecasts']} forecasts)")
+        for metric in FORECAST_SCORE_COLUMNS[:-1]:
+            suffix = "" if metric == "mse" else f"_{metric}"
+            print(f"    {metric.upper()}: {formatted(results[f'ause{suffix}'])}")
     calibration = results.get("calibration")
     if calibration is not None:
         print(f"  Predictive NLL: {formatted(calibration['predictive_nll'])}")
@@ -448,30 +458,19 @@ def main(argv=None):
             device=args.device,
             num_modes=args.num_modes,
         )
-        dataset_params = _dataset_runtime_params(args, predictor)
     else:
         dataset_params = _dataset_runtime_params(args)
         sample_fps = resolve_dataset_sample_fps(
             fetch_component("dataset", args.dataset), dataset_params
         )
-        if args.dataset == "prepared_dataset":
-            contract = load_descriptor(descriptor_path(args.data_path, args.split))["input_contract"]
-            obs_len = args.obs_len if args.obs_len is not None else contract["obs_len"]
-            pred_len = args.pred_len if args.pred_len is not None else contract["pred_len"]
-        else:
-            obs_len, pred_len = args.obs_len, args.pred_len
         predictor = Predictor.from_config(
             model_name=args.model,
-            obs_len=obs_len,
-            pred_len=pred_len,
+            obs_len=args.obs_len,
+            pred_len=args.pred_len,
             params=args.params,
             device=args.device,
             fps=sample_fps,
         )
-
-    sample_fps = resolve_dataset_sample_fps(
-        fetch_component("dataset", args.dataset), dataset_params
-    )
 
     dataloader_name, dataloader_params = _dataloader_from_predictor(predictor)
     model_spec = fetch_component("model", predictor.config["model"]["name"])
@@ -480,22 +479,9 @@ def main(argv=None):
     data_config = predictor.config.get("data", {})
     obs_len = data_config.get("obs_len", predictor.config.get("obs_len"))
     pred_len = data_config.get("pred_len", predictor.config.get("pred_len"))
-    min_obs_len = None
-    min_pred_len = None
-    if args.min_obs_len is not None:
-        min_obs_len = resolve_minimum_sequence_length(
-            args.min_obs_len, sample_fps, "min_obs_len"
-        )
-    if args.min_pred_len is not None:
-        min_pred_len = resolve_minimum_sequence_length(
-            args.min_pred_len, sample_fps, "min_pred_len"
-        )
-
     _configure_runtime_num_modes(predictor, args.num_modes)
 
-    dataset, dataset_config = _build_dataset(
-        args, predictor, obs_len, pred_len, min_obs_len, min_pred_len
-    )
+    dataset, dataset_config = _build_dataset(args, predictor, obs_len, pred_len)
     input_contract = resolve_dataset_input_contract(dataset, dataset_config)
     if args.checkpoint_path is not None:
         validate_input_contract(checkpoint_input_contract(predictor.config), input_contract)
@@ -520,6 +506,7 @@ def main(argv=None):
         pred_len,
         sample_fps=sample_fps,
         distance_unit=distance_unit,
+        include_forecast_scores=True,
     )
     results.update({
         "model": predictor.config["model"]["name"],
@@ -531,9 +518,7 @@ def main(argv=None):
         "data_path": str(args.data_path),
         "split": args.split,
         "obs_len": obs_len,
-        "min_obs_len": min_obs_len,
         "pred_len": pred_len,
-        "min_pred_len": min_pred_len,
         "sliding_window": getattr(dataset, "sliding_window", args.sliding_window or 1),
         "num_scene_samples": len(dataset),
     })

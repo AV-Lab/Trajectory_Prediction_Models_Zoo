@@ -1,0 +1,50 @@
+component_type: dataset
+name: emt
+aliases: []
+class_path: core.data.datasets.single_vehicle.emt_dataset.EMTDataset
+description: Native EMT scene reader; no conversion step required.
+params:
+  root:
+    type: str
+    required: true
+  split:
+    type: str
+    required: true
+    choices:
+    - train
+    - test
+  obs_len:
+    type: int
+    default: 10
+  pred_len:
+    type: int
+    default: 20
+  native_fps:
+    type: any
+    default: 10.0
+  sample_fps:
+    type: any
+    default: null
+  sliding_window:
+    type: int
+    default: 1
+  sample_fraction:
+    type: float
+    default: 1.0
+  sample_seed:
+    type: int
+    default: 42
+  max_scenarios:
+    type: any
+    default: null
+  load_map:
+    type: bool
+    default: false
+  recording_cache_size:
+    type: int
+    default: 1
+metadata:
+  allow_extra_params: false
+  storage: native
+  coordinate_unit: pixels
+  split_unit: physical_recording

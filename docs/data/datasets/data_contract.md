@@ -1,8 +1,10 @@
 # Data integration contract
 
-TrajZoo supports two standard dataset-integration paths: a custom dataset that
-produces the format consumed by the generic scene and track dataloaders, or a
-converter that produces the format consumed by `TrajZooDataset`.
+Standard dataset integration uses a native reader that returns the canonical
+scene-window format consumed by the generic scene and track dataloaders.
+OPV2V, DeepAccident and EMT are registered as `opv2v`, `deepaccident` and `emt`
+and read raw dataset roots directly. Each dataset class owns native parsing
+and canonical sample construction.
 
 By default, readers preserve their existing physical coordinates. A shared
 schema alone does not align their axes. Supported metric readers accept
@@ -20,8 +22,12 @@ headings remain `None`; two-dimensional sources do not acquire measured Z.
 | inD, rounD, uniD, exiD, hetroD | Preserve metric positions and wrap the radians already produced by the LevelX reader. |
 | highD | Reflect Y and heading, after the existing corner-to-centre conversion. |
 | OPV2V | Reflect CARLA world Y and heading; reconcile the known 20 Hz frame counter with 10 Hz saved frames. |
-| DeepAccident | Recover the existing converter's heading/velocity convention using each scene's calibration, then reflect world Y. |
-| V2V4Real | Preserve its verified right-handed metric world coordinates and wrap headings. |
+| DeepAccident | Recover the legacy heading/velocity convention using each scene's calibration, then reflect world Y. |
+
+V2V4Real is [excluded from supported datasets](sota_datasets.md#excluded-datasets)
+because of unresolved temporal annotation jitter and cross-vehicle reference
+disagreement. Its retained coordinate profile supports historical files and
+diagnostics; it does not establish reliable trajectory ground truth.
 
 The LevelX products do not all share raw axes: the
 [highD format](https://levelxdata.com/wp-content/uploads/2023/10/highD-Format.pdf)
@@ -36,13 +42,10 @@ the positive-X, counter-clockwise convention.
 
 nuScenes, ETH/UCY and pixel datasets are outside this option. nuScenes remains
 at its native 2 Hz and cannot be used with a checkpoint requiring 10 Hz.
-Converted sources require a verified source profile, or an explicit top-level
-`coordinate_convention="waymo_v1"` declaration with world/global metric units.
-Unknown conventions fail when the option is enabled.
-DeepAccident requires its stored `lidar_to_world` calibration; missing or
-singular planar calibration cannot recover its converted kinematic features
-and raises an error in common mode. A file explicitly declared `waymo_v1`
-is treated as already normalized and skips source-specific repairs.
+Common coordinates require a verified source profile; unknown conventions fail
+when the option is enabled. DeepAccident requires each scene's `lidar_to_world`
+calibration; missing or singular planar calibration cannot recover its legacy
+kinematic features and raises an error in common mode.
 
 An axis change applies coherently to trajectories, current and ego states,
 velocity/acceleration vectors, box centres, existing map geometry, and scene
@@ -50,8 +53,8 @@ origins. Box dimensions, map topology, agent roles and IDs retain their meaning.
 Map and box schemas do not change. Sensor files stay in their native local
 frames: a world Y reflection changes `lidar_to_world` by `F @ T`, where
 `F=diag(1,-1,1,1)`. Camera-to-LiDAR transforms and intrinsics stay local.
-Converted scenes are transformed once before trajectory windows are built;
-source pickle contents are never rewritten.
+Native scene readers transform scenes before trajectory windows are built;
+raw source files are never rewritten.
 
 Coordinate conversion does not resample trajectories. Configure matching
 `sample_fps`, `obs_len`, and `pred_len` for training and evaluation. Waymo and
@@ -81,10 +84,15 @@ Trajectory-cache namespaces distinguish common and default outputs. Clustering
 and calibration artifacts record the common convention and transform version
 and reject a mixture with default-coordinate artifacts.
 
-## Option 1: Custom dataset (e.g., Argoverse1Dataset, ETHUCYDataset, LevelXDataset)
+## Native dataset classes
 
 Custom datasets are implemented under `core/data/datasets/`, for example
-`core/data/datasets/argoverse1_dataset.py`.
+`core/data/datasets/single_vehicle/argoverse1_dataset.py`, and registered through a YAML spec
+under `core/training/registry/specs/datasets/`. A registered dataset class is
+the standard interface for new integrations, regardless of dataset size.
+Reader modules use `single_vehicle/` or `multi_vehicle/` subpackages; the
+shared base, prepared-view reader and category mappings remain in the dataset
+package root.
 
 Every standard dataset returns one generic scene-window sample. A scenario is
 a sequence of scenes, where each scene is a snapshot at time `t`. For every
@@ -174,7 +182,7 @@ valid time `t`, the dataset returns the following format.
 }
 ```
 
-<p style="color: #2eaf5d;"><strong>3D BOUNDING-BOX CONVENTION: Every world-coordinate 3D box uses <code>[center_x, center_y, center_z, length, width, height]</code>. The Z value is the geometric center of the box, never its ground or bottom coordinate. Length, width, and height are full dimensions, never half-extents. A converter whose source uses a ground-level Z or half-extents must convert those values before producing a TrajZoo sample.</strong></p>
+<p style="color: #2eaf5d;"><strong>3D BOUNDING-BOX CONVENTION: Every world-coordinate 3D box uses <code>[center_x, center_y, center_z, length, width, height]</code>. The Z value is the geometric center of the box, never its ground or bottom coordinate. Length, width, and height are full dimensions, never half-extents. A reader whose source uses a ground-level Z or half-extents must convert those values before producing a TrajZoo sample.</strong></p>
 
 The object's yaw is stored in `current_state.heading`. An image-space 2D box is
 stored separately as `metadata.image_bbox` using
@@ -224,37 +232,26 @@ First, the dataset determines an object's role:
 | The dataset defines prediction targets and context agents | Preserve those native roles exactly. |
 | The dataset does not define agent roles | Every retained object uses `target_agent=true`, `use_as_past=true`, and `use_as_context=true`. |
 
-Second, the dataset checks whether that object has enough consecutive states:
+Second, the dataset checks whether that object has enough consecutive states.
+The full `obs_len` includes `current_state`. Past states form a consecutive
+suffix ending at the current state. Future states form a consecutive prefix
+beginning immediately after it. A temporal gap ends the usable sequence.
 
-```python
-required_obs_len = obs_len if min_obs_len == -1 else min_obs_len
-required_pred_len = pred_len if min_pred_len == -1 else min_pred_len
-```
+For annotated splits, training and its validation loader require the full
+`pred_len` future. Evaluation accepts an available future of one to `pred_len`
+consecutive points by constructing the dataset with `allow_partial_future=True`.
+The reader applies the future requirement to the window and to individual
+objects according to its native role policy.
 
-The observation length includes `current_state`. Past states must form a
-consecutive suffix ending at the current state, and future states must form a
-consecutive prefix beginning immediately after it. A temporal gap ends the
-usable sequence; states beyond that gap are not joined together.
-
-For an annotated split, every object must satisfy both `required_obs_len` and
-`required_pred_len`, regardless of whether it is a prediction target or a
-context agent. An object failing either requirement is excluded from the
-sample. Its role must never be changed merely because its trajectory is short.
-
-For a native annotation-free test split, future labels do not exist. Such a
-reader requires only `required_obs_len` and preserves the dataset's native
-roles. If that dataset has no native roles, every retained object uses all
-three flags above.
-
-`obs_len` and `pred_len` remain the maximum returned lengths. Setting a minimum
-below a maximum permits a shorter consecutive trajectory; it does not change
-the role policy.
+For a native annotation-free test split, the reader requires the full
+`obs_len` and preserves the dataset's native roles. If that dataset has no
+native roles, every retained object uses all three flags above.
 
 ### Map data
 
 `map_data` may be `None` when a dataset has no map. When it is a dictionary,
-it must use the common vector-map contract below. Dataset classes and
-converters are responsible for translating native map formats into this
+it must use the common vector-map contract below. Dataset readers
+are responsible for translating native map formats into this
 structure; model-specific map preprocessors consume it afterward.
 
 ```python
@@ -319,7 +316,7 @@ unknown
 
 The original dataset category must also be preserved in
 `metadata.raw_class`. See [Category mapping](../categories/categories_mapping.md)
-for the XML format, native and converted dataset flows, and validation rules.
+for the XML format, native mapping and validation rules.
 
 ### Sensors
 
@@ -328,10 +325,12 @@ with `load_sensors=true`. See [Sensors](../sensors.md) for the package structure
 supported files, calibration format, and materialized output.
 
 
-### BaseTrajectoryDataset
+### BaseDataset
 
-TrajZoo provides `BaseTrajectoryDataset`, from which a custom dataset should
-inherit. It owns the behavior shared by every trajectory dataset.
+TrajZoo provides `BaseDataset` as the base class for native and custom datasets.
+It handles recording selection, common sampling parameters and temporal-index
+helpers. Each dataset implements its own source loading and canonical sample
+construction.
 
 #### Parameters
 
@@ -341,16 +340,15 @@ inherit. It owns the behavior shared by every trajectory dataset.
 | `pred_len` | Dataset-specific | Maximum future trajectory length as a point count or duration string such as `4.8s`. |
 | `native_fps` | Dataset-specific | Frequency of native trajectory states. `null` allows a recording to provide its own rate. |
 | `sample_fps` | Dataset-specific | Frequency returned by the dataset. `null` preserves the resolved native rate. |
-| `min_obs_len` | `-1` | Minimum accepted observation length. `-1` requires the full `obs_len`. |
-| `min_pred_len` | `-1` | Minimum accepted future length. `-1` requires the full `pred_len`. |
 | `sliding_window` | `1` | Stride between consecutive valid scene anchors. |
 | `sample_fraction` | `1.0` | Deterministic fraction of indexed data to retain. |
 | `sample_seed` | `42` | Seed used for deterministic subsampling. |
 
-Datasets locked to their benchmark timing expose only `native_fps`; they do not
-accept `sample_fps`. Their reader passes the fixed native rate to the shared
-sampling contract internally. Datasets that support temporal resampling expose
-both parameters.
+Some datasets locked to their benchmark timing expose only `native_fps` and
+pass that fixed rate to the shared sampling contract internally. OPV2V,
+DeepAccident and EMT expose both parameters for configuration compatibility,
+but currently accept only `null` or `10.0` and perform no resampling. Readers
+that support temporal resampling accept their documented output rates.
 
 #### Resampling support
 
@@ -365,7 +363,7 @@ both parameters.
 | LevelX (inD, rounD, uniD, exiD) | Yes | Recording-native trajectories are resampled to `sample_fps`. |
 | highD | Yes | Native 25 Hz trajectories are resampled to `sample_fps`. |
 | hetroD | Yes | Recording-native 25/30 Hz trajectories are resampled to `sample_fps`. |
-| Converted `TrajZooDataset` | No | Uses the timeline stored in the converted pickle; it does not interpolate trajectory states. |
+| OPV2V, DeepAccident, EMT | No | Fixed at 10 Hz; `sample_fps` must be `null` or `10.0`. |
 
 For locked datasets, changing `obs_len` or `pred_len` changes the number of
 native-rate points, not their temporal spacing.
@@ -386,17 +384,16 @@ positive integer; for example, `"3s"` is invalid at 2.5 Hz because it produces
 whose native rate is resolved separately for each recording must configure a
 fixed `sample_fps` before duration syntax can be used.
 
-The shared functions in `core/utils/sequence_lengths.py` resolve all four length
-values. After that point, `obs_len`, `pred_len`, `min_obs_len`, and
-`min_pred_len` are integer point counts throughout datasets, dataloaders,
-models, checkpoints, and evaluation. The two minimum lengths additionally
-accept `-1`, meaning that the corresponding full length is required.
+The shared resolver in `core/utils/sequence_lengths.py` converts both lengths
+to integer point counts used throughout datasets, dataloaders, models,
+checkpoints, and evaluation.
 
 #### Functions
 
 | Function | Description |
 | --- | --- |
 | `_validate_parameters()` | Validates the shared parameter values. |
+| `select_sources(...)` | Keeps the requested recording IDs before window construction and exposes the available IDs for splitting. |
 | `select_fraction(items)` | Returns a deterministic fraction of scenarios or recording references. |
 | `_resolve_fps(native_fps=None)` | Resolves fixed or recording-specific native and output frequencies. |
 | `_resampled_timestamps(timestamps, native_fps=None)` | Builds the exact uniform timeline requested by `sample_fps`. |
@@ -407,8 +404,8 @@ accept `-1`, meaning that the corresponding full length is required.
 | `current_scene_indices(num_scenes)` | Returns valid current-scene sample anchors. |
 | `past_scene_indices(current_index)` | Returns up to `obs_len - 1` past-scene indices for one anchor. |
 | `future_scene_indices(num_scenes, current_index)` | Returns up to `pred_len` future-scene indices for one anchor. |
-| `consecutive_agent_past_indices(candidate_indices, is_available)` | Keeps an individual agent's consecutive past suffix and returns `None` when it does not satisfy `required_obs_len`. |
-| `consecutive_agent_future_indices(candidate_indices, is_available)` | Keeps an individual agent's consecutive future prefix and returns `None` when it does not satisfy `required_pred_len`. |
+| `consecutive_agent_past_indices(candidate_indices, is_available)` | Keeps an individual agent's consecutive past suffix and returns `None` when the observations including the current state fall short of `obs_len`. |
+| `consecutive_agent_future_indices(candidate_indices, is_available)` | Keeps an individual agent's consecutive future prefix for the reader's eligibility check. |
 | `__len__()` | Returns the number of entries stored in `samples`. |
 | `__getitem__(index)` | Defines the dataset interface; the custom dataset must implement it. |
 
@@ -421,13 +418,15 @@ implement `__getitem__()` to return the canonical sample defined below. How
 | Strategy | Recommended use | What `samples` stores | What `__getitem__()` does | TrajZoo examples |
 | --- | --- | --- | --- | --- |
 | Lazy indexing | Large native datasets | Lightweight references such as a file path, scenario ID, and current-scene index. | Loads the referenced data and constructs the canonical sample on demand. | Argoverse 1/2, Waymo, nuScenes, SDD, LevelX, highD, hetroD |
-| Eager materialization | Small datasets | Fully constructed canonical samples. | Returns `samples[index]` directly. | ETH/UCY, converted `TrajZooDataset` |
+| Indexed scene windows | Native scene recordings | Lightweight source, observer-scenario and current-scene references, indexed by parsing selected annotations at startup. | Builds a sample from a bounded recording cache; reparses evicted recordings. | OPV2V, DeepAccident, EMT |
+| Eager materialization | Small datasets | Fully constructed canonical samples. | Returns `samples[index]` directly. | ETH/UCY |
 
-Lazy indexing avoids parsing an entire large dataset during initialization and
-prevents overlapping windows from duplicating trajectory data in memory. It
-also lets dataloader workers construct requested samples in parallel. For
-example, an Argoverse lazy reference contains only enough information to locate
-and construct one sample:
+Lightweight references prevent overlapping windows from duplicating trajectory
+data in memory and let dataloader workers construct requested samples in
+parallel. Initialization work depends on the reader: some index paths or
+record headers, while others parse annotations to determine eligible windows.
+For example, an Argoverse lazy reference contains only enough information to
+locate and construct one sample:
 
 ```python
 {
@@ -446,101 +445,32 @@ def __getitem__(self, index):
     return self.samples[index]
 ```
 
-### Choosing between Option 1 and Option 2
+### Self-contained native readers
 
-For a large dataset, Option 1 is recommended. A native dataset class can keep
-only lightweight sample references in memory and load each requested scene on
-demand. This avoids duplicating overlapping trajectory windows and allows
-dataloader workers to perform loading in parallel.
+`OPV2VDataset`, `DeepAccidentDataset` and `EMTDataset` each inherit directly
+from `BaseDataset`. Each dataset module contains its parsing,
+source discovery, window indexing, recording cache and canonical sample
+construction.
 
-Option 2 is suitable for small converted datasets. `TrajZooDataset` loads the
-complete split pickle, validates every stored scenario, constructs every valid
-scene window during initialization, and retains all constructed samples in
-memory. It does not provide lazy loading for trajectories; only referenced
-image and LiDAR files remain unloaded until requested by a dataloader.
+Each native dataset supplies its discovered recording IDs to `BaseDataset`.
+`BaseDataset` reads the training manifest during dataset construction and filters
+the recordings before the native dataset builds windows. Cooperative observer
+views share a physical recording ID. Splitting discovers the available IDs
+without building windows and loads the held-out recordings for export.
 
-## Option 2: Custom converter and TrajZooDataset
+Initialization then parses selected annotations and constructs temporary
+windows to index eligible references, stopping at `max_scenarios` when
+configured. It retains references rather than every overlapping output sample.
+This startup includes annotation parsing. Later requests reuse parsed scenes
+in an LRU cache bounded by `recording_cache_size` (default `1` physical
+recording); an evicted recording is parsed again when requested.
 
-A custom converter transforms a raw dataset into the `trajzoo_v1` format
-accepted by `TrajZooDataset`. The converter must output one `<split>.pkl` file
-per split containing dataset metadata and chronological scenarios, scenes, and
-object states. Place the converter in
-`convert/[dataset_name]/convert_[dataset_name].py`.
-
-Each `<split>.pkl` must follow this structure:
-
-```python
-{
-    "format": "trajzoo_v1", # Required format identifier.
-    "dataset": str,         # Dataset name recorded by the converter.
-    "fps": float,           # Positive trajectory frequency written by the converter.
-    "coordinate_frame": str, # Optional paired declaration of the returned XY frame.
-    "coordinate_units": str, # Optional paired declaration, e.g. "meters" or "pixels".
-    "scenarios": [          # Independent temporal sequences.
-        {
-            "scenario_id": str, # Unique scenario identifier.
-            "scenes": [          # Scenes in chronological order.
-                {
-                    "scene_id": str, # Unique scene identifier.
-                    "timestamp_seconds": float, # Strictly increasing scenario time.
-                    "ego_state": dict | None,    # Ego format defined above.
-                    "sensors_data": dict | None, # Sensor format defined above.
-                    "map_data": dict | None,     # Map format defined above.
-                    "metadata": dict | None,     # Dataset-specific scene data.
-                    "objects": [
-                        {
-                            "track_id": str,    # Stable within the scenario.
-                            "agent_class": str, # Canonical TrajZoo category.
-                            "target_agent": bool,  # Whether this agent is predicted.
-                            "use_as_past": bool,   # Whether its history is model input.
-                            "use_as_context": bool,# Whether it provides scene context.
-                            "metadata": {
-                                "raw_class": str, # Original dataset category.
-                                # Optional [center_x, center_y, width, height].
-                                "image_bbox": list[float] | None,
-                                # Other optional object metadata.
-                            },
-                            "state": {
-                                "center": list[float],          # Required [x, y].
-                                "heading": float | None,        # Optional radians.
-                                "velocity": list[float] | None, # Optional [vx, vy].
-                                # Optional world-frame 3D box:
-                                # [center_x, center_y, center_z, length, width, height].
-                                "bbox": list[float] | None,
-                            },
-                        },
-                    ],
-                },
-            ],
-        },
-    ],
-}
-```
-
-The converter maps each native category through the dataset XML, stores the
-canonical result in `agent_class`, and preserves the native value in
-`metadata.raw_class`. `TrajZooDataset` validates both fields but does not map
-categories.
-
-The coordinate fields, when present, must both be nonempty strings. They are
-authoritative declarations, not transformation requests. The four repository
-converters write them explicitly. For earlier files without these fields,
-`TrajZooDataset` knows the exact converter contracts for `deepaccident`, `opv2v`
-and `v2v4real` (world/meters), and `emt` (image/pixels). Other sources remain
-unknown and must declare their convention before clustering or export; regular
-dataset loading does not invent one.
-
-The converter writes the native trajectory frequency to `fps`. The
-`native_fps` YAML parameter may remain `null`, in which case `TrajZooDataset`
-uses the stored value; an explicit YAML value must match it. Converted
-trajectories are not resampled.
-
-`TrajZooDataset` validates this stored scene format and converts it into the
-canonical windowed sample format documented at the beginning of this page.
-The converted format is annotated-only: every stored object must provide enough
-consecutive observation and future states for the configured minimums. Native
-annotation-free test data must use a native dataset reader rather than an
-incomplete `trajzoo_v1` scenario.
-
-See [Available dataset converters](converters.md) for the converters already
-included with TrajZoo and their dataset-specific behavior.
+OPV2V and DeepAccident preserve ordered, training-only cross-observer
+deduplication, with covered object IDs reset each frame. Their default world
+positions, kinematic features, IDs and sensor paths retain their existing
+conventions; `common_coordinates=true` applies the existing repairs in memory. EMT keeps
+image-plane pixel centers and image boxes, has no metric common-coordinate
+option, and supplies no ego state or measured heading/velocity. All three
+currently run at 10 Hz without resampling. Parsing belongs to each native
+dataset module. See the [native reader guide](sota_datasets.md#opv2v-deepaccident-and-emt)
+for raw layouts, registry parameters and examples.

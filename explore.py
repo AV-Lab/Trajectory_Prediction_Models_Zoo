@@ -17,11 +17,8 @@ from core.training.config import (
     resolve_dataset_sample_fps,
 )
 from core.training.registry import fetch_component
-from core.utils.sequence_lengths import (
-    resolve_minimum_sequence_length,
-    resolve_sequence_length,
-)
-from visualization.adapters import VIZ_MODES
+from core.utils.sequence_lengths import resolve_sequence_length
+from gui.visualization.adapters import VIZ_MODES
 
 
 def build_args(argv=None):
@@ -40,8 +37,6 @@ def build_args(argv=None):
     parser.add_argument("--split", type=str, required=True)
     parser.add_argument("--obs_len", type=str, required=True)
     parser.add_argument("--pred_len", type=str, required=True)
-    parser.add_argument("--min_obs_len", type=str, default=None)
-    parser.add_argument("--min_pred_len", type=str, default=None)
     parser.add_argument("--sliding_window", type=int, default=1)
     parser.add_argument("--max_scenarios", type=int, default=None)
     parser.add_argument("--viz_mode", type=str, default="trajectory", choices=sorted(VIZ_MODES))
@@ -65,14 +60,6 @@ def build_args(argv=None):
     args.pred_len = resolve_sequence_length(
         args.pred_len, sample_fps, "pred_len"
     )
-    if args.min_obs_len is not None:
-        args.min_obs_len = resolve_minimum_sequence_length(
-            args.min_obs_len, sample_fps, "min_obs_len"
-        )
-    if args.min_pred_len is not None:
-        args.min_pred_len = resolve_minimum_sequence_length(
-            args.min_pred_len, sample_fps, "min_pred_len"
-        )
     return args
 
 
@@ -96,8 +83,6 @@ def main():
             split=args.split,
             obs_len=args.obs_len,
             pred_len=args.pred_len,
-            min_obs_len=args.min_obs_len,
-            min_pred_len=args.min_pred_len,
             sliding_window=args.sliding_window,
             load_map=_load_map_for_mode(args.viz_mode),
             load_lidar=_load_lidar_for_mode(args.viz_mode),

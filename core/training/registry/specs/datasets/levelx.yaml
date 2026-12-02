@@ -1,7 +1,7 @@
 component_type: dataset
 name: levelx
 aliases: []
-class_path: core.data.datasets.levelx_dataset.LevelXDataset
+class_path: core.data.datasets.single_vehicle.levelx_dataset.LevelXDataset
 description: Unified native LevelX CSV reader for inD, rounD, uniD, and exiD.
 
 params:
@@ -43,8 +43,6 @@ params:
       - variants: [ind]
         recordings: [30, 31, 32]
         origin: [40.080060675120016, -25.416623842759034]
-  min_obs_len: {type: int, default: -1}
-  min_pred_len: {type: int, default: -1}
   sliding_window: {type: int, default: 1}
   sample_fraction: {type: float, default: 1.0}
   sample_seed: {type: int, default: 42}

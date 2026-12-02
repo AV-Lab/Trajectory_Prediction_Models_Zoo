@@ -5,7 +5,7 @@ import tempfile
 import warnings
 from pathlib import Path
 
-from core.data.datasets.trajectory_cache_dataset import TrajectoryCacheDataset
+from core.cache.trajectory_cache_dataset import TrajectoryCacheDataset
 
 
 DEFAULT_TRAJECTORY_CACHE_ROOT = (

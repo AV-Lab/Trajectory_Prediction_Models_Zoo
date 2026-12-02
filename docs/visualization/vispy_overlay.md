@@ -1,6 +1,6 @@
 # VisPy Overlay
 
-`visualization/vispy_overlay.py` contains `OverlayController`. It draws and
+`gui/visualization/vispy_overlay.py` contains `OverlayController`. It draws and
 manages the two-dimensional interface placed over the visualization canvas.
 
 ## Responsibilities

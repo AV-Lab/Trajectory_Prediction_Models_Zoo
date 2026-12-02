@@ -161,6 +161,7 @@ class TuningObjective:
         )
         pipeline = TrainingPipeline.from_config(config)
         pipeline.fit()
+        del pipeline
 
         checkpoint_path = Path(trial_args.save_dir) / "best.pth"
         if not checkpoint_path.is_file():
@@ -172,7 +173,7 @@ class TuningObjective:
             checkpoint_path=checkpoint_path,
             device=self.args.device,
         )
-        return predictor, pipeline.val_loader
+        return predictor, self._evaluation_loader(config["datasets"]["val"], config["dataloader"])
 
     def _build_analytical_trial(self, component_params):
         """Construct one non-trainable analytical-model trial.
@@ -217,8 +218,6 @@ class TuningObjective:
             "dataset",
             {"name": self.args.dataset, "params": dataset_params},
         )
-        dataset = build_component("dataset", dataset_config)
-
         model_spec = fetch_component("model", self.args.model)
         validate_compatible(
             model_spec, "dataloaders", self.args.dataloader, "dataloader"
@@ -233,13 +232,12 @@ class TuningObjective:
             "dataloader",
             {"name": self.args.dataloader, "params": dataloader_params},
         )
-        dataloader = build_component(
-            "dataloader",
-            dataloader_config,
-            dataset=dataset,
-            shuffle=False,
-        )
-        return predictor, dataloader
+        return predictor, self._evaluation_loader(dataset_config, dataloader_config)
+
+    @staticmethod
+    def _evaluation_loader(dataset_config, dataloader_config):
+        dataset = build_component("dataset", dataset_config, allow_partial_future=True)
+        return build_component("dataloader", dataloader_config, dataset=dataset, shuffle=False)
 
     def _metric_value(self, results, objective):
         """Extract one supported scalar metric from evaluation results.

@@ -1,8 +1,12 @@
 # Trajectory Metrics
 
 Trajectory metrics compare predicted 2D positions with the corresponding
-ground-truth positions. Their implementation is in
-`core/evaluation/metrics/trajectory_metrics.py`.
+ground-truth positions. ADE, FDE, and Hit Rate are implemented in
+`core/evaluation/metrics/unimodal_metrics.py`. Minimum displacement errors
+and their Brier variants are implemented in
+`core/evaluation/metrics/multimodal_metrics.py`.
+The running totals and group summaries are handled by
+`core/evaluation/accumulators/trajectory.py`.
 
 ## Inputs and notation
 
@@ -100,7 +104,7 @@ $$
 }.
 $$
 
-TrajZoo reports `HR@0.5m`, `HR@0.75m`, `HR@1m`, and `HR@2m`. Higher is
+TrajZoo reports `HR@0.5m` and `HR@1m`. Higher is
 better. Because the comparison uses $\leq r$, Hit Rate must not decrease when
 the threshold increases. Prediction track IDs are aligned with the ground
 truth before this calculation; they do not define a separate denominator.

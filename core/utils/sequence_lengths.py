@@ -60,14 +60,3 @@ def resolve_sequence_length(value, sample_fps, name="sequence_length"):
     if points <= 0:
         raise ValueError(f"{name} must resolve to a positive number of points.")
     return points
-
-
-def resolve_minimum_sequence_length(
-    value,
-    sample_fps,
-    name="minimum_sequence_length",
-):
-    """Resolve `-1` or a positive minimum expressed in points or seconds."""
-    if value == -1 or (isinstance(value, str) and value.strip() == "-1"):
-        return -1
-    return resolve_sequence_length(value, sample_fps, name)

@@ -1,6 +1,6 @@
 # VisPy Window
 
-`visualization/vispy_window.py` contains `VispyInspectionWindow`, the main
+`gui/visualization/vispy_window.py` contains `VispyInspectionWindow`, the main
 interactive visualization window. It coordinates the other visualization
 components but does not itself construct trajectory or box geometry.
 

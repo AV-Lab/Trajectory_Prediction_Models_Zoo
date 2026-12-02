@@ -21,6 +21,12 @@
 
 <p align="center"><em>Designed with support from OpenAI Codex and Anthropic Claude.</em></p>
 
+Supported datasets are documented under [native readers](docs/data/datasets/sota_datasets.md).
+OPV2V, DeepAccident and EMT use the registered `opv2v`, `deepaccident` and `emt`
+readers with their raw dataset roots. V2V4Real is
+[excluded from supported datasets](docs/data/datasets/sota_datasets.md#excluded-datasets)
+because the annotation audit did not establish a reliable trajectory reference.
+
 ## Repository structure
 
 ```text
@@ -35,12 +41,13 @@ trajzoo-code/
 │   ├── tuning/           # Hyperparameter tuning
 │   └── utils/            # Shared numerical and data helpers
 ├── gui/
-├── visualization/
-├── convert/              # Standalone raw-dataset conversion tools
-├── clustering/           # Private extension
-├── sampling/             # Private extension: preparation and fixed dataset views
+│   └── visualization/    # Rendering, adapters, overlays and camera controls
+├── curation/             # Private extension: custom dataset preparation
+│   ├── clustering/       # Motion clustering and analysis
+│   ├── sampling/         # Trajectory subsets from motion clusters
+│   └── splitting/        # Random splits and held-out scene exports
 ├── calibration/          # Empty; planned private extension
-├── percepeval/           # Empty; planned private extension
+├── precepteval/          # Empty; planned private extension
 ├── predictor.py          # Public prediction API
 ├── train.py
 ├── evaluate.py
@@ -48,12 +55,23 @@ trajzoo-code/
 ├── explore.py
 ├── inference.py
 ├── docs/
-├── tests/
 ├── assets/
 └── README.md
 ```
 
 Run the root entry points from the repository directory. The public prediction
 API is `from predictor import Predictor`; shared components use the `core`
-package. GUI, visualization, conversion tools, and private extensions remain
+package. Visualization lives inside `gui`; GUI and private extensions remain
 outside `core`.
+
+The OPV2V, DeepAccident and EMT readers index eligible windows from selected raw
+annotations and retain sample references with a bounded recording cache.
+Each inherits directly from `BaseDataset` and owns its parsing,
+indexing, caching and sample construction in its dataset module.
+Reader modules are grouped under `core/data/datasets/single_vehicle/` and
+`core/data/datasets/multi_vehicle/` for cooperative recordings.
+Images and LiDAR remain paths until loaded by a dataloader. See the [OPV2V, DeepAccident and EMT
+reader guide](docs/data/datasets/sota_datasets.md#opv2v-deepaccident-and-emt)
+for roots, splits, timing and cache settings.
+
+Native readers do not rewrite raw data.

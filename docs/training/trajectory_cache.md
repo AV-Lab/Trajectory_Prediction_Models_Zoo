@@ -50,11 +50,9 @@ transform version, separating these entries from default-coordinate entries.
 Default namespaces remain unchanged. Checkpoints also save the resolved
 coordinate and temporal input contract independently of the private cache.
 
-Prepared dataset views select source groups before cache wrappers are
-constructed. Scene namespaces include the dataset view ID, so different
-memberships or extraction settings do not share map-feature namespaces. See
-[sampling preparation](../../sampling/README.md) for creation and
-manifest-reuse options.
+The native dataset applies the recording selection from `--manifest` before
+the training pipeline constructs cache wrappers. See the [split and training
+commands](../../curation/sampling/README.md#prepare-a-split).
 
 Shuffling and batching happen after cache lookup. Cluster-balanced training
 undersampling is no longer supported. Only the source population configured

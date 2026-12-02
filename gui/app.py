@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-from visualization.vispy_window import VispyInspectionWindow
+from .visualization.vispy_window import VispyInspectionWindow
 
 
 def run_gui(inspector):

@@ -69,26 +69,13 @@ class SceneLoader(DataLoader):
     def _dataset_cache_namespace(dataset):
         """Build a stable namespace without making the loader own caching."""
         source = dataset
-        dataset_view = None
         visited = set()
         while (
             getattr(source, "dataset", None) is not None
             and id(source) not in visited
         ):
-            if getattr(source, "view_id", None) is not None:
-                dataset_view = {
-                    "selection_id": source.selection_id,
-                    "view_id": source.view_id,
-                    "view": source.view_name,
-                }
             visited.add(id(source))
             source = source.dataset
-        if getattr(source, "view_id", None) is not None:
-            dataset_view = {
-                "selection_id": source.selection_id,
-                "view_id": source.view_id,
-                "view": source.view_name,
-            }
 
         root = getattr(source, "root", None)
         split = getattr(source, "split", None)
@@ -114,8 +101,7 @@ class SceneLoader(DataLoader):
             for name in (
                 "obs_len",
                 "pred_len",
-                "min_obs_len",
-                "min_pred_len",
+                "required_pred_len",
                 "sliding_window",
                 "native_fps",
                 "sample_fps",
@@ -136,8 +122,6 @@ class SceneLoader(DataLoader):
                 "source_profile": getattr(source, "coordinate_source_profile", None),
                 "transform_version": getattr(source, "coordinate_transform_version", None),
             }
-        if dataset_view is not None:
-            payload["dataset_view"] = dataset_view
         digest = hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
                 "utf-8"

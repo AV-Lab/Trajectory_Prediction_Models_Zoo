@@ -11,10 +11,7 @@ from gui.dataset_explorer import DatasetExplorer
 from predictor import Predictor
 from core.training.config import coerce_component_params, resolve_dataset_sample_fps
 from core.training.registry import fetch_component, list_component_names
-from visualization.adapters import VIZ_MODES
-from core.utils.sequence_lengths import (
-    resolve_minimum_sequence_length,
-)
+from gui.visualization.adapters import VIZ_MODES
 
 
 def _config_model_names():
@@ -38,8 +35,6 @@ def build_args(argv=None):
     parser.add_argument("--split", default="test")
     parser.add_argument("--obs_len", type=str)
     parser.add_argument("--pred_len", type=str)
-    parser.add_argument("--min_obs_len", type=str)
-    parser.add_argument("--min_pred_len", type=str)
     parser.add_argument("--sliding_window", type=int, default=1)
     parser.add_argument("--num_modes", type=int)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -51,11 +46,6 @@ def build_args(argv=None):
             "Observation and prediction lengths will be restored from the "
             "checkpoint."
         )
-        if args.min_obs_len is not None or args.min_pred_len is not None:
-            print(
-                "The provided minimum observation and prediction lengths "
-                "will be used when loading the dataset."
-            )
         if args.params is not None:
             print("The parameter file is ignored when loading a checkpoint.")
     elif args.obs_len is None or args.pred_len is None:
@@ -107,17 +97,6 @@ def main(argv=None):
     data_config = predictor.config.get("data", {})
     obs_len = data_config.get("obs_len", predictor.config.get("obs_len"))
     pred_len = data_config.get("pred_len", predictor.config.get("pred_len"))
-    min_obs_len = None
-    min_pred_len = None
-    if args.min_obs_len is not None:
-        min_obs_len = resolve_minimum_sequence_length(
-            args.min_obs_len, sample_fps, "min_obs_len"
-        )
-    if args.min_pred_len is not None:
-        min_pred_len = resolve_minimum_sequence_length(
-            args.min_pred_len, sample_fps, "min_pred_len"
-        )
-
     explorer = DatasetExplorer(
         predictor=predictor,
         dataset_name=args.dataset,
@@ -125,8 +104,6 @@ def main(argv=None):
         split=args.split,
         obs_len=obs_len,
         pred_len=pred_len,
-        min_obs_len=min_obs_len,
-        min_pred_len=min_pred_len,
         sliding_window=args.sliding_window,
         load_map=_load_map_for_mode(args.viz_mode),
         load_lidar=_load_lidar_for_mode(args.viz_mode),

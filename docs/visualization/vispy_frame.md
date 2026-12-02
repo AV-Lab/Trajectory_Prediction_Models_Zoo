@@ -1,6 +1,6 @@
 # VisPy Frame Preparation
 
-`visualization/vispy_frame.py` contains `FrameDataBuilder`. It converts one
+`gui/visualization/vispy_frame.py` contains `FrameDataBuilder`. It converts one
 inspection result into the NumPy arrays consumed by the VisPy scene.
 
 It does not create VisPy objects and does not handle GUI events.

@@ -1,7 +1,7 @@
 component_type: dataset
 name: nuscenes
 aliases: [nusc, nu_scenes]
-class_path: core.data.datasets.nuscenes_dataset.NuScenesDataset
+class_path: core.data.datasets.single_vehicle.nuscenes_dataset.NuScenesDataset
 description: nuScenes trajectory dataset reader.
 
 params:
@@ -12,8 +12,6 @@ params:
   pred_len: {type: int, default: 20}
   # Fixed native benchmark frequency; do not change.
   native_fps: {type: float, default: 2.0, choices: [2.0]}
-  min_obs_len: {type: int, default: -1}
-  min_pred_len: {type: int, default: -1}
   sliding_window: {type: int, default: 1}
   sample_fraction: {type: float, default: 1.0}
   sample_seed: {type: int, default: 42}

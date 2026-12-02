@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import json
 import math
 import random
+from pathlib import Path
 
 import numpy as np
 
 from torch.utils.data import Dataset
-from core.utils.sequence_lengths import (
-    resolve_minimum_sequence_length,
-    resolve_sequence_length,
-)
+from core.utils.sequence_lengths import resolve_sequence_length
 
 
-class BaseTrajectoryDataset(Dataset):
+class BaseDataset(Dataset):
     """
     Base class that defines shared sampling parameters and scene-index logic.
     Concrete datasets store lazy sample references and build samples on demand.
@@ -44,14 +43,15 @@ class BaseTrajectoryDataset(Dataset):
         self,
         obs_len,
         pred_len,
-        min_obs_len,
-        min_pred_len,
         sliding_window,
         sample_fraction,
         sample_seed,
         native_fps,
         sample_fps,
-        source_selection=None,
+        recording_ids=None,
+        discover_only=False,
+        *,
+        allow_partial_future=False,
     ):
         """
         Initialize the shared dataset configuration.
@@ -61,10 +61,6 @@ class BaseTrajectoryDataset(Dataset):
                 a duration such as `"3.2s"` resolved using `sample_fps`.
             pred_len (int or str): Prediction horizon as a point count, or a
                 duration such as `"4.8s"` resolved using `sample_fps`.
-            min_obs_len (int or str): Minimum accepted observation length as
-                points or seconds. `-1` requires the full `obs_len`.
-            min_pred_len (int or str): Minimum accepted future length as
-                points or seconds. `-1` requires the full `pred_len`.
             sliding_window (int): Stride between consecutive window centers
                 within a scenario. Must be positive.
             sample_fraction (float or None): Fraction of the data to keep, in
@@ -74,14 +70,18 @@ class BaseTrajectoryDataset(Dataset):
                 None means the child dataset must resolve it per recording.
             sample_fps (float or None): Frequency of returned trajectory
                 states. None preserves the resolved native frequency.
-            source_selection (SourceSelection or None): Runtime reservation
-                applied to physical sources before fraction selection and
-                trajectory window construction. None preserves all sources.
+            recording_ids (list[str] or None): Physical recordings to keep
+                before constructing windows. None keeps the full native split.
+            discover_only (bool): Expose recording IDs without constructing windows.
+            allow_partial_future (bool): Accept annotated targets with at least
+                one future state and keep up to `pred_len` consecutive states.
 
         Returns:
             None
         """
-        self.source_selection = source_selection
+        self.recording_ids = None if recording_ids is None else frozenset(recording_ids)
+        self.discover_only = discover_only
+        self.available_recording_ids = ()
         self.source_group_ids = {}
         self.native_fps = (
             None if native_fps is None else float(native_fps)
@@ -102,22 +102,7 @@ class BaseTrajectoryDataset(Dataset):
             sequence_fps,
             "pred_len",
         )
-        self.min_obs_len = resolve_minimum_sequence_length(
-            min_obs_len,
-            sequence_fps,
-            "min_obs_len",
-        )
-        self.min_pred_len = resolve_minimum_sequence_length(
-            min_pred_len,
-            sequence_fps,
-            "min_pred_len",
-        )
-        self.required_obs_len = (
-            self.obs_len if self.min_obs_len == -1 else self.min_obs_len
-        )
-        self.required_pred_len = (
-            self.pred_len if self.min_pred_len == -1 else self.min_pred_len
-        )
+        self.required_pred_len = 1 if allow_partial_future else self.pred_len
         self.sliding_window = int(sliding_window)
         self.sample_fraction = (
             1.0 if sample_fraction is None else float(sample_fraction)
@@ -126,23 +111,43 @@ class BaseTrajectoryDataset(Dataset):
         # Most dataset splits include future ground truth. Readers for
         # observation-only test splits override this after resolving the split.
         self.has_future = True
-        BaseTrajectoryDataset._validate_parameters(self)
+        BaseDataset._validate_parameters(self)
 
-    def select_sources(self, items, source_ids, group_ids=None, source_paths=None):
-        """Apply an optional physical-source reservation before windowing.
+    @staticmethod
+    def read_manifest(path, dataset_name):
+        """Read the native split and training recording IDs from a manifest."""
+        path = Path(path).expanduser()
+        with path.open(encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        if not isinstance(manifest, dict) or manifest.get("dataset") != dataset_name:
+            raise ValueError(f"Split manifest {path} does not match dataset {dataset_name!r}.")
+        split = manifest.get("split")
+        if not isinstance(split, str) or not split.strip():
+            raise ValueError(f"Split manifest {path} requires a native split name.")
+        ids = manifest.get("train")
+        if (not isinstance(ids, list) or not ids
+                or any(not isinstance(value, str) or not value.strip() for value in ids)):
+            raise ValueError(f"Split manifest {path} requires a train list of recording IDs.")
+        return split, ids
 
-        The default path returns the original collection without touching files.
-        """
-        if self.source_selection is None:
-            return items
-        selected = self.source_selection.select(
-            items, root=self.root, source_ids=source_ids,
-            group_ids=group_ids, source_paths=source_paths,
-        )
-        self.source_group_ids = {
-            entry["source_id"]: entry["group_id"]
-            for entry in self.source_selection.inventory
-        }
+    def select_sources(self, items, source_ids, group_ids=None):
+        """Discover and select whole physical recordings before windowing."""
+        source_ids = list(source_ids)
+        group_ids = source_ids if group_ids is None else list(group_ids)
+        self.available_recording_ids = tuple(dict.fromkeys(group_ids))
+        if self.discover_only:
+            return []
+
+        allowed = self.recording_ids
+        if allowed is not None:
+            missing = allowed.difference(self.available_recording_ids)
+            if missing:
+                raise ValueError(f"Selected recording IDs are absent from the dataset: {sorted(missing)}.")
+        selected = []
+        for item, source_id, group_id in zip(items, source_ids, group_ids, strict=True):
+            if allowed is None or group_id in allowed:
+                selected.append(item)
+                self.source_group_ids[source_id] = group_id
         return selected
 
     # ------------------------------------------------------------------ #
@@ -162,12 +167,6 @@ class BaseTrajectoryDataset(Dataset):
             raise ValueError("obs_len must be at least 2.")
         if self.pred_len < 1:
             raise ValueError("pred_len must be at least 1.")
-        if self.min_obs_len != -1 and not 2 <= self.min_obs_len <= self.obs_len:
-            raise ValueError("min_obs_len must be -1 or between 2 and obs_len.")
-        if self.min_pred_len != -1 and not (
-            1 <= self.min_pred_len <= self.pred_len
-        ):
-            raise ValueError("min_pred_len must be -1 or between 1 and pred_len.")
         if self.sliding_window <= 0:
             raise ValueError("sliding_window must be positive.")
         if self.sample_fraction <= 0.0 or self.sample_fraction > 1.0:
@@ -276,11 +275,11 @@ class BaseTrajectoryDataset(Dataset):
         Raises:
             ValueError: If timestamps, shapes, values, or bounds are invalid.
         """
-        source_times = BaseTrajectoryDataset._validated_timestamps(
+        source_times = BaseDataset._validated_timestamps(
             source_times,
             "source_times",
         )
-        sample_times = BaseTrajectoryDataset._validated_timestamps(
+        sample_times = BaseDataset._validated_timestamps(
             sample_times,
             "sample_times",
             allow_empty=True,
@@ -290,7 +289,7 @@ class BaseTrajectoryDataset(Dataset):
             raise ValueError("positions must have shape [N, D].")
         if not np.all(np.isfinite(positions)):
             raise ValueError("positions must contain only finite values.")
-        BaseTrajectoryDataset._validate_sample_bounds(
+        BaseDataset._validate_sample_bounds(
             source_times,
             sample_times,
         )
@@ -326,11 +325,11 @@ class BaseTrajectoryDataset(Dataset):
         Raises:
             ValueError: If timestamps, lengths, dimensions, or bounds differ.
         """
-        source_times = BaseTrajectoryDataset._validated_timestamps(
+        source_times = BaseDataset._validated_timestamps(
             source_times,
             "source_times",
         )
-        sample_times = BaseTrajectoryDataset._validated_timestamps(
+        sample_times = BaseDataset._validated_timestamps(
             sample_times,
             "sample_times",
             allow_empty=True,
@@ -338,7 +337,7 @@ class BaseTrajectoryDataset(Dataset):
         values = list(values)
         if len(values) != source_times.size:
             raise ValueError("values must align one-to-one with source_times.")
-        BaseTrajectoryDataset._validate_sample_bounds(
+        BaseDataset._validate_sample_bounds(
             source_times,
             sample_times,
         )
@@ -398,11 +397,11 @@ class BaseTrajectoryDataset(Dataset):
         Raises:
             ValueError: If timestamps, lengths, values, or bounds are invalid.
         """
-        source_times = BaseTrajectoryDataset._validated_timestamps(
+        source_times = BaseDataset._validated_timestamps(
             source_times,
             "source_times",
         )
-        sample_times = BaseTrajectoryDataset._validated_timestamps(
+        sample_times = BaseDataset._validated_timestamps(
             sample_times,
             "sample_times",
             allow_empty=True,
@@ -410,7 +409,7 @@ class BaseTrajectoryDataset(Dataset):
         headings = list(headings)
         if len(headings) != source_times.size:
             raise ValueError("headings must align one-to-one with source_times.")
-        BaseTrajectoryDataset._validate_sample_bounds(
+        BaseDataset._validate_sample_bounds(
             source_times,
             sample_times,
         )
@@ -554,8 +553,8 @@ class BaseTrajectoryDataset(Dataset):
         Return the list of current-scene indices for a scenario of
         `num_scenes` scenes.
 
-        Each returned index `c` has enough scenes before it for
-        `required_obs_len`. Splits with future ground truth also require
+        Each returned index includes `obs_len` observation scenes ending with
+        the current scene. Splits with future ground truth also require
         `required_pred_len` scenes after it; observation-only splits do not.
 
         Args:
@@ -567,13 +566,12 @@ class BaseTrajectoryDataset(Dataset):
                 any valid window.
 
         Example:
-            With `num_scenes=20`, `obs_len=5`, `pred_len=3`, and both minimum
-            lengths set to `-1`, this returns `[4, 5, ..., 16]`. With
-            `min_obs_len=2` and `min_pred_len=1`, it returns `[1, 2, ..., 18]`
-            when `sliding_window=1`. When `has_future=False`, every anchor from
+            With `num_scenes=20`, `obs_len=5`, `pred_len=3`, and stride 1,
+            this returns `[4, 5, ..., 16]`. With partial futures it returns
+            `[4, 5, ..., 18]`. When `has_future=False`, every anchor from
             the first valid observation through the final scene is returned.
         """
-        required_past = self.required_obs_len - 1
+        required_past = self.obs_len - 1
         required_future = self.required_pred_len if self.has_future else 0
         if num_scenes < required_past + 1 + required_future:
             return []
@@ -603,8 +601,8 @@ class BaseTrajectoryDataset(Dataset):
         Example:
             With `num_scenes=20`, `current_index=10`, and `pred_len=3`, this
             returns `[11, 12, 13]`. With `current_index=18` and
-            `min_pred_len=1`, it returns `[19]`; with `min_pred_len=-1`, it
-            returns None because the full three-scene future is unavailable.
+            partial futures enabled, it returns `[19]`. A full three-scene
+            future requirement makes that anchor unavailable.
         """
         stop = min(num_scenes, current_index + 1 + self.pred_len)
         indices = list(range(current_index + 1, stop))
@@ -619,19 +617,17 @@ class BaseTrajectoryDataset(Dataset):
             current_index (int): Index of the current (observation) scene.
 
         Returns:
-            list[int] or None: Up to `obs_len - 1` scene indices immediately
+            list[int] or None: Exactly `obs_len - 1` scene indices immediately
                 before `current_index`, in chronological order, or None when
-                the minimum observation length is unavailable.
+                the full observation is unavailable.
 
         Example:
             With `obs_len=5`, `current_index=10`, this returns `[6, 7, 8, 9]`.
-            With `current_index=1` and `min_obs_len=2`, it returns `[0]`; with
-            `min_obs_len=-1`, it returns None because the full five-scene
-            observation is unavailable.
+            With `obs_len=5` and `current_index=1`, it returns None.
         """
         first_index = max(0, current_index - (self.obs_len - 1))
         indices = list(range(first_index, current_index))
-        if len(indices) + 1 < self.required_obs_len:
+        if len(indices) + 1 < self.obs_len:
             return None
         return indices
 
@@ -640,8 +636,8 @@ class BaseTrajectoryDataset(Dataset):
 
         The current state is not included in ``candidate_indices`` and must be
         checked by the dataset before calling this method. Because
-        ``required_obs_len`` includes the current state, the returned suffix
-        must contain at least ``required_obs_len - 1`` indices.
+        ``obs_len`` includes the current state, the returned suffix must
+        contain ``obs_len - 1`` indices.
 
         Args:
             candidate_indices (Iterable): Ordered past scene identifiers.
@@ -650,7 +646,7 @@ class BaseTrajectoryDataset(Dataset):
 
         Returns:
             list or None: Consecutive suffix immediately preceding the current
-                state, or None when it does not satisfy ``required_obs_len``.
+                state, or None when it does not satisfy ``obs_len``.
         """
         kept_indices = []
         for index in reversed(list(candidate_indices)):
@@ -658,7 +654,7 @@ class BaseTrajectoryDataset(Dataset):
                 break
             kept_indices.append(index)
         kept_indices.reverse()
-        if len(kept_indices) + 1 < self.required_obs_len:
+        if len(kept_indices) + 1 < self.obs_len:
             return None
         return kept_indices
 

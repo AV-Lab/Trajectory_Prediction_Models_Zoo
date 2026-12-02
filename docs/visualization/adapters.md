@@ -4,7 +4,7 @@ Visualization adapters convert canonical TrajZoo sample fields into the small,
 renderer-ready structures used by the GUI. They do not modify dataset samples
 or define a second data contract.
 
-The adapters are located in `visualization/adapters/`.
+The adapters are located in `gui/visualization/adapters/`.
 
 | File | Input | Output | Responsibility |
 | --- | --- | --- | --- |

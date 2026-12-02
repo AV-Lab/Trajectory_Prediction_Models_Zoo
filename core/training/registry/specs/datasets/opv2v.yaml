@@ -1,0 +1,61 @@
+component_type: dataset
+name: opv2v
+aliases: []
+class_path: core.data.datasets.multi_vehicle.opv2v_dataset.OPV2VDataset
+description: Native OPV2V scene reader; no conversion step required.
+params:
+  root:
+    type: str
+    required: true
+  split:
+    type: str
+    required: true
+    choices:
+    - train
+    - valid
+    - test
+  obs_len:
+    type: int
+    default: 10
+  pred_len:
+    type: int
+    default: 20
+  native_fps:
+    type: any
+    default: 10.0
+  sample_fps:
+    type: any
+    default: null
+  sliding_window:
+    type: int
+    default: 1
+  sample_fraction:
+    type: float
+    default: 1.0
+  sample_seed:
+    type: int
+    default: 42
+  max_scenarios:
+    type: any
+    default: null
+  load_map:
+    type: bool
+    default: false
+  common_coordinates:
+    type: bool
+    default: false
+  recording_cache_size:
+    type: int
+    default: 1
+  camera_sensors:
+    type: list
+    default:
+    - camera0
+    - camera1
+    - camera2
+    - camera3
+metadata:
+  allow_extra_params: false
+  storage: native
+  coordinate_unit: meters
+  split_unit: physical_recording

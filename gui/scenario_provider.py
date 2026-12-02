@@ -3,7 +3,7 @@
 
 from collections import defaultdict
 
-from visualization.adapters import build_visualization_context
+from .visualization.adapters import build_visualization_context
 
 from .validate_viz_mode import validate_viz_mode_support
 

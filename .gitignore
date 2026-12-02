@@ -35,7 +35,6 @@ wandb/
 *.ckpt
 
 # Converted datasets and large raw dataset files
-convert/**/converted/
 core/data/raw/
 cache/
 *.pkl

@@ -1,7 +1,7 @@
 component_type: dataset
 name: highd
 aliases: []
-class_path: core.data.datasets.levelx_dataset.HighDDataset
+class_path: core.data.datasets.single_vehicle.levelx_dataset.HighDDataset
 description: Native trajectory-only highD highway dataset reader.
 
 params:
@@ -16,8 +16,6 @@ params:
   split_seed: {type: int, default: 42}
   split_ratios: {type: list, default: [0.7, 0.15, 0.15]}
   recording_cache_size: {type: int, default: 2}
-  min_obs_len: {type: int, default: -1}
-  min_pred_len: {type: int, default: -1}
   sliding_window: {type: int, default: 1}
   sample_fraction: {type: float, default: 1.0}
   sample_seed: {type: int, default: 42}

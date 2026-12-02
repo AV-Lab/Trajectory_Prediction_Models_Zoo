@@ -1,6 +1,6 @@
 component_type: dataset
 name: waymo
-class_path: core.data.datasets.waymo_dataset.WaymoMotionDataset
+class_path: core.data.datasets.single_vehicle.waymo_dataset.WaymoMotionDataset
 description: Waymo Open Motion dataset reader.
 
 params:
@@ -12,8 +12,6 @@ params:
   # Fixed native benchmark frequency; do not change.
   native_fps: {type: float, default: 10.0, choices: [10.0]}
   common_coordinates: {type: bool, default: false}
-  min_obs_len: {type: int, default: -1}
-  min_pred_len: {type: int, default: -1}
   sliding_window: {type: int, default: 1}
   sample_fraction: {type: float, default: 1.0}
   sample_seed: {type: int, default: 42}

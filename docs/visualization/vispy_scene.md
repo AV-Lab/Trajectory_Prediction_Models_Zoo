@@ -1,6 +1,6 @@
 # VisPy Scene
 
-`visualization/vispy_scene.py` contains `SceneVisualLayer`. This class owns the
+`gui/visualization/vispy_scene.py` contains `SceneVisualLayer`. This class owns the
 actual VisPy image, marker, and line objects displayed in the canvas.
 
 ## Visuals
