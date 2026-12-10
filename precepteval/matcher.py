@@ -4,6 +4,7 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 from core.data.dataset_compatibility import checkpoint_input_contract
+from core.data.datasets.multi_vehicle.deepaccident_dataset import safe_id
 from core.evaluation import evaluate_metrics
 from core.training.config import coerce_component_params
 from core.training.registry import build_component, fetch_component, validate_compatible
@@ -16,6 +17,26 @@ from .replays.replay_tracker_predictor import replay_tracker_predictor
 
 MODES = ("predictor", "tracker_predictor", "detector_tracker_predictor")
 MATCH_IOU = 0.7
+FORECAST_ID_COLUMNS = ("recording_id", "frame_id", "observer_id", "gt_id")
+
+
+def _observer_sources(dataset):
+    """Look up the native recording and observer behind each scene scenario."""
+    dataset_name = getattr(dataset, "dataset_name", None)
+    if dataset_name == "opv2v":
+        return {
+            f"{recording_id}#{observer.name}": (recording_id, observer.name)
+            for recording_id, source in dataset._sources.items()
+            for observer in source["scenario_dir"].iterdir()
+            if observer.is_dir()
+        }
+    if dataset_name == "deepaccident":
+        return {
+            safe_id(f"{recording_id}#{observer_id}"): (recording_id, observer_id)
+            for recording_id, source in dataset._sources.items()
+            for observer_id in source["agent_map"]
+        }
+    return {}
 
 
 # CoLTP evaluation/matching.py.
@@ -144,6 +165,7 @@ def run_evaluation(
     if num_workers is not None:
         loader_params["num_workers"] = num_workers
 
+    observer_sources = _observer_sources(dataset)
     tracked = {}
     if any(mode != "predictor" for mode in modes):
         checkpoint = checkpoint_input_contract(predictor.config) or {}
@@ -199,8 +221,15 @@ def run_evaluation(
         results, calibration = evaluate_metrics(
             predictor, dataloader, predictor.model.pred_len,
             sample_fps=sample_fps, distance_unit=distance_unit, include_forecast_scores=True,
-            target_resolver=resolver, allow_empty=True,
+            include_forecast_keys=bool(observer_sources), target_resolver=resolver, allow_empty=True,
         )
+        score_keys = results.pop("forecast_score_keys", None)
+        if score_keys is not None:
+            forecast_ids = []
+            for scenario_id, frame_id, gt_id in score_keys:
+                recording_id, observer_id = observer_sources[scenario_id]
+                forecast_ids.append((recording_id, frame_id, observer_id, gt_id))
+            results["forecast_ids"] = forecast_ids
         if eligible_count is None:
             eligible_count = available = results["num_tracks"]
         results.update({

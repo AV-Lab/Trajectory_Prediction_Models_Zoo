@@ -17,6 +17,7 @@ class UncertaintyEstimationAccumulator:
         scores = forecast_scores(prediction, target, mask)
         if scores is not None:
             self.scores.append(scores.detach().cpu())
+        return scores is not None
 
     def compute(self, *, include_forecast_scores=False):
         if not self.scores:

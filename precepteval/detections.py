@@ -6,6 +6,8 @@ from pathlib import Path
 
 import numpy as np
 
+from core.utils.transformation import rotation_matrix_from_quaternion
+
 
 _WAYMO_REFLECT_LOCAL_Y = {"opv2v": True, "deepaccident": False}
 _TRACKER_LABELS = {
@@ -35,8 +37,8 @@ def load_detection_reader(detection_format, path, *, dataset=None, frame_ids=Non
     For KITTI, path is a directory of per-frame detection text files. Pass the
     rectified-camera-to-world pose for each frame.
 
-    For nuScenes, path is the native detection results JSON and frame_id is a
-    sample token. The file is loaded once and its boxes are already global.
+    For nuScenes, path is PerceptLoop's local LIDAR_TOP JSON export and frame_id
+    is a sample token. Pass the keyframe's LiDAR-to-world pose.
     """
     path = Path(path)
     if detection_format == "waymo":
@@ -55,11 +57,10 @@ def _required_pose(pose):
     return matrix
 
 
-def _world_box(obj_id, label, center, size, forward, score, pose=None):
-    if pose is not None:
-        rotation = pose[:3, :3]
-        center = rotation @ center + pose[:3, 3]
-        forward = rotation @ forward
+def _world_box(obj_id, label, center, size, forward, score, pose):
+    rotation = pose[:3, :3]
+    center = rotation @ center + pose[:3, 3]
+    forward = rotation @ forward
     x, y, z = map(float, center)
     dx, dy, dz = map(float, size)
     return {
@@ -127,20 +128,27 @@ def _kitti_reader(directory):
 
 def _nuscenes_reader(path):
     with path.open() as file:
-        results = json.load(file)["results"]
+        archive = json.load(file)
+    if not archive.get("meta", {}).get("frame", "").startswith("LIDAR_TOP"):
+        raise ValueError("Use a nuScenes detection export in the local LIDAR_TOP frame.")
+    results = archive["results"]
 
     def read(frame_id, sensor_to_world=None):
+        if frame_id not in results:
+            raise FileNotFoundError(f"No nuScenes detections for sample {frame_id!r} in {path}.")
+        pose = _required_pose(sensor_to_world)
         boxes = []
         for index, entry in enumerate(results[frame_id]):
             label = _TRACKER_LABELS.get(entry["detection_name"].lower())
             if label is None:
                 continue
             width, length, height = entry["size"]
-            w, x, y, z = entry["rotation"]
-            forward = [w*w + x*x - y*y - z*z, 2*(x*y + w*z), 0.0]
+            rotation = rotation_matrix_from_quaternion(entry["rotation"])
+            if rotation is None or not np.isfinite(rotation).all():
+                raise ValueError(f"Invalid nuScenes box rotation for sample {frame_id!r}.")
             boxes.append(_world_box(
                 index, label, entry["translation"], [length, width, height],
-                forward, entry["detection_score"],
+                rotation[:, 0], entry["detection_score"], pose,
             ))
         return boxes
 

@@ -1,6 +1,7 @@
 """Evaluate a checkpoint on ground-truth or tracked histories."""
 
 import argparse
+import csv
 import math
 from pathlib import Path
 
@@ -11,11 +12,31 @@ from core.data.dataset_compatibility import (
     resolve_dataset_input_contract,
     validate_input_contract,
 )
+from core.evaluation.metrics.uncertainty_estimation import FORECAST_SCORE_COLUMNS
 from core.training.registry import list_component_names
 from evaluate import _build_dataset, _save_results, print_metrics_summary
 from predictor import Predictor
 
-from .matcher import MODES, run_evaluation
+from .matcher import FORECAST_ID_COLUMNS, MODES, run_evaluation
+
+
+def _save_identified_scores(results, output_dir):
+    """Save the PerceptEval score rows with their native forecast identities."""
+    forecast_ids = results.pop("forecast_ids", None)
+    if forecast_ids is None:
+        return
+
+    scores = results.pop("forecast_scores")
+    if len(scores) != len(forecast_ids):
+        raise ValueError("Forecast score and identity counts differ.")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    path = output_dir / "forecast_scores.csv"
+    with path.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow((*FORECAST_SCORE_COLUMNS, *FORECAST_ID_COLUMNS))
+        writer.writerows((*score, *ids) for score, ids in zip(scores, forecast_ids, strict=True))
+    results["forecast_scores_path"] = str(path)
 
 
 def main(argv=None):
@@ -68,6 +89,7 @@ def main(argv=None):
             "input_contract": contract,
         })
         output_dir = args.output_dir / mode if len(modes) > 1 else args.output_dir
+        _save_identified_scores(results, output_dir)
         _save_results(results, calibration, output_dir)
         print(f"\n{mode}")
         print_metrics_summary(results)

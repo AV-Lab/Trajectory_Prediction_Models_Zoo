@@ -34,6 +34,23 @@ def _prediction_objects(batch):
     raise ValueError(f"Unsupported evaluation batch layout: {layout!r}.")
 
 
+def _scored_forecast_keys(batch, targets, mask):
+    """Identify score rows by input scenario and frame, and matched GT track."""
+    scenes = zip(batch["scenario_ids"], batch["scene_ids"], strict=True)
+    if batch["layout"] == "scene":
+        scenes = (
+            scene_key
+            for scene_key, objects in zip(scenes, batch["objects"], strict=True)
+            for obj in objects
+            if obj["use_as_past"]
+        )
+    return [
+        (*scene_key, target["track_id"])
+        for scene_key, target, valid in zip(scenes, targets, mask.any(dim=-1).tolist(), strict=True)
+        if valid
+    ]
+
+
 def _ground_truth(objects, pred_len):
     """Build target tensors and labels from GT objects in forecast order."""
     targets = torch.zeros(len(objects), pred_len, 2, dtype=torch.float32)
@@ -87,7 +104,8 @@ def _progress(dataloader):
 @torch.no_grad()
 def evaluate_metrics(
     predictor, dataloader, pred_len, sample_fps=None, distance_unit="meters",
-    *, include_forecast_scores=False, target_resolver=None, allow_empty=False,
+    *, include_forecast_scores=False, include_forecast_keys=False, target_resolver=None,
+    allow_empty=False,
 ):
     """Evaluate trajectory accuracy and optional predictive uncertainty.
 
@@ -100,6 +118,8 @@ def evaluate_metrics(
             not computed.
         distance_unit (str): Only metre-space trajectories receive motion tags.
         include_forecast_scores (bool): Include per-forecast scores for export.
+        include_forecast_keys (bool): Include scenario, scene, and matched GT IDs
+            for the exported score rows.
         target_resolver (callable or None): Resolve each model-facing object to
             its matched GT object, or None to leave that forecast unscored.
         allow_empty (bool): Return zero-track metrics when no targets are scored.
@@ -111,6 +131,7 @@ def evaluate_metrics(
     trajectory_metrics = TrajectoryMetricsAccumulator()
     uncertainty_metrics = UncertaintyMetricsAccumulator(sample_fps=sample_fps)
     uncertainty_estimation = UncertaintyEstimationAccumulator()
+    forecast_keys = []
     tagger = TrajectoryTagger()
     num_batches = 0
     predictor_runtime = 0.0
@@ -137,7 +158,9 @@ def evaluate_metrics(
         uncertainty_metrics.update(
             prediction, target, mask, categories, raw_classes
         )
-        uncertainty_estimation.update(prediction, target, mask)
+        recorded_scores = uncertainty_estimation.update(prediction, target, mask)
+        if include_forecast_scores and include_forecast_keys and recorded_scores:
+            forecast_keys.extend(_scored_forecast_keys(batch, objects, mask))
         num_batches += 1
 
     if num_batches == 0 and not allow_empty:
@@ -159,6 +182,8 @@ def evaluate_metrics(
             "partial_futures": "Only available points within the evaluated horizon; padding excluded.",
         },
     }
+    if include_forecast_keys and "forecast_scores" in results:
+        results["forecast_score_keys"] = forecast_keys
     trajectory_categories = trajectory_metrics.compute_by_category()
     uncertainty_categories = uncertainty_metrics.compute_by_category()
     results["by_category"] = {
